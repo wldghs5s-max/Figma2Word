@@ -5,26 +5,21 @@ import {
   CanvasElement,
   CanvasElementType,
   CanvasTextRun,
+  CanvasTableData,
+  CanvasTableCell,
   CanvasResource,
   CanvasStyle,
   CanvasPadding,
+  CanvasBounds,
 } from "../types.js";
-import { SvgPath, vmlToSvgPath } from "../geometry/svgPathParser.js";
+import { SvgPath } from "../geometry/svgPathParser.js";
 
-/**
- * Parses XML attributes of an opening or self-closing XML tag into a key-value record,
- * regardless of attribute order or whitespace.
- */
-export function parseXmlAttributes(tagStr: string): Record<string, string> {
-  const attrs: Record<string, string> = {};
-  if (!tagStr) return attrs;
-  const attrRegex = /([a-zA-Z0-9_:-]+)\s*=\s*(["'])([\s\S]*?)\2/g;
-  let match: RegExpExecArray | null;
-  while ((match = attrRegex.exec(tagStr)) !== null) {
-    attrs[match[1]] = match[3];
-  }
-  return attrs;
-}
+import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
+import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
+import { wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
+import { imageFormat } from "../utils/imageMetadata.js";
+export { parseXmlAttributes } from "./wordXml.js";
 
 function parseVmlStyle(styleStr: string): Record<string, string> {
   const result: Record<string, string> = {};
@@ -40,10 +35,397 @@ function parseVmlStyle(styleStr: string): Record<string, string> {
   return result;
 }
 
-function parsePt(ptStr?: string): number {
-  if (!ptStr) return 0;
-  const num = parseFloat(ptStr.replace("pt", "").trim());
-  return isNaN(num) ? 0 : num;
+function parsePt(valStr?: string): number {
+  if (!valStr) return 0;
+  const s = valStr.trim().toLowerCase();
+  const num = parseFloat(s);
+  if (isNaN(num)) return 0;
+  if (s.endsWith("in")) return num * 72;
+  if (s.endsWith("cm")) return num * 28.3464567;
+  if (s.endsWith("mm")) return num * 2.83464567;
+  if (s.endsWith("px")) return num * 0.75;
+  if (s.endsWith("emu")) return num / 12700;
+  return num;
+}
+
+interface PartialParagraphStyle {
+  numId?: string;
+  listLevel?: number;
+  fontFamily?: string;
+  fontSizePt?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  color?: string;
+  align?: "left" | "center" | "right" | "justify";
+  spaceBeforePt?: number;
+  spaceAfterPt?: number;
+  keepLines?: boolean;
+  widowControl?: boolean;
+  lineHeightPt?: number;
+  lineHeightRule?: "exact" | "atLeast" | "auto";
+  lineHeightPct?: number;
+}
+
+
+function isWordToggleEnabled(xml: string, tagName: string): boolean | undefined {
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?\\/?>`);
+  const m = xml.match(re);
+  if (!m) return undefined;
+  const attrs = parseXmlAttributes(m[0]);
+  const val = attrs["w:val"]?.toLowerCase();
+  if (val === "0" || val === "false" || val === "off" || val === "none") return false;
+  return true;
+}
+
+function resolveWordAlign(pXml: string): "left" | "center" | "right" | "justify" | undefined {
+  const jcMatch = pXml.match(/<w:jc\b[\s\S]*?>/);
+  if (!jcMatch) return undefined;
+  const jc = parseXmlAttributes(jcMatch[0])["w:val"];
+  if (jc === "center" || jc === "right" || jc === "justify" || jc === "left") return jc;
+  if (jc === "both") return "justify";
+  return undefined;
+}
+
+function paragraphBreakProperties(pPr: string): Pick<PartialParagraphStyle, "keepLines" | "widowControl"> {
+  const keepLines = isWordToggleEnabled(pPr, "w:keepLines");
+  const widowControl = isWordToggleEnabled(pPr, "w:widowControl");
+  return { ...(keepLines !== undefined && { keepLines }), ...(widowControl !== undefined && { widowControl }) };
+}
+
+function wordCellMargins(xml: string, rtl: boolean): CanvasPadding {
+  const result: CanvasPadding = {};
+  for (const [tag, side] of xml.matchAll(/<w:(top|bottom|left|right|start|end)\b[^>]*>/g)) {
+    const attrs = parseXmlAttributes(tag);
+    const value = attrs["w:type"] === "nil" ? 0 : Number(attrs["w:w"]) / 20;
+    if (attrs["w:type"] && !["nil", "dxa"].includes(attrs["w:type"])) continue;
+    if (!Number.isFinite(value) || value < 0) continue;
+    const edge = side === "start" ? (rtl ? "right" : "left") : side === "end" ? (rtl ? "left" : "right") : side;
+    result[edge as keyof CanvasPadding] = value;
+  }
+  return result;
+}
+
+function parseParagraphSpacing(
+  xml: string
+): {
+  spaceBeforePt?: number;
+  spaceAfterPt?: number;
+  lineHeightPt?: number;
+  lineHeightRule?: "exact" | "atLeast" | "auto";
+  lineHeightPct?: number;
+} {
+  const spMatch = xml.match(/<w:spacing\b[\s\S]*?>/);
+  if (!spMatch) return {};
+  const attrs = parseXmlAttributes(spMatch[0]);
+  const res: {
+    spaceBeforePt?: number;
+    spaceAfterPt?: number;
+    lineHeightPt?: number;
+    lineHeightRule?: "exact" | "atLeast" | "auto";
+    lineHeightPct?: number;
+  } = {};
+  if (attrs["w:before"]) {
+    const v = parseInt(attrs["w:before"], 10);
+    if (!isNaN(v)) res.spaceBeforePt = v / 20;
+  }
+  if (attrs["w:after"]) {
+    const v = parseInt(attrs["w:after"], 10);
+    if (!isNaN(v)) res.spaceAfterPt = v / 20;
+  }
+  if (attrs["w:line"]) {
+    const v = parseInt(attrs["w:line"], 10);
+    const rule = attrs["w:lineRule"] || "auto";
+    if (!isNaN(v) && v > 0) {
+      if (rule === "exact") {
+        res.lineHeightPt = v / 20;
+        res.lineHeightRule = "exact";
+      } else if (rule === "atLeast") {
+        res.lineHeightPt = v / 20;
+        res.lineHeightRule = "atLeast";
+      } else {
+        // OOXML auto spacing uses 240ths of a single line (~120% in OWPML PERCENT scale).
+        res.lineHeightRule = "auto";
+        res.lineHeightPct = Math.max(110, Math.round((v / 240) * 120));
+      }
+    }
+  }
+  return res;
+}
+
+/** Only a break in the outer paragraph advances the document's page. */
+function splitParagraphAtPageBreaks(pXml: string): string[] {
+  if (!pXml.includes("<w:br") || !pXml.includes("page")) return [pXml];
+  const opening = pXml.match(/^<w:p(?:\s[^>]*)?>/)?.[0];
+  if (!opening) return [pXml];
+  const inner = pXml.slice(opening.length, -"</w:p>".length);
+  const props = inner.match(/^\s*<w:pPr\b[^>]*\/>|^\s*<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/)?.[0] ?? "";
+  const content = inner.slice(props.length);
+  const pages: string[] = [];
+  let embeddedDepth = 0;
+  let runPrefix = "";
+  let cursor = 0;
+  let prefix = opening + props;
+  for (const token of content.matchAll(/<\/?w:(pict|drawing|r|br)\b[^>]*>/g)) {
+    const [tag, name] = token;
+    const closing = tag.startsWith("</");
+    if (name === "pict" || name === "drawing") {
+      if (!tag.endsWith("/>")) embeddedDepth += closing ? -1 : 1;
+      continue;
+    }
+    if (embeddedDepth) continue;
+    if (name === "r") {
+      runPrefix = "";
+      if (!closing && !tag.endsWith("/>")) {
+        const after = token.index + tag.length;
+        const runProps = content.slice(after).match(/^\s*<w:rPr\b[^>]*\/>|^\s*<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/);
+        runPrefix = tag + (runProps?.[0] ?? "");
+      }
+    } else if (!closing && parseXmlAttributes(tag)["w:type"] === "page") {
+      pages.push(prefix + content.slice(cursor, token.index) + (runPrefix ? "</w:r>" : "") + "</w:p>");
+      cursor = token.index + tag.length;
+      prefix = opening + props + runPrefix;
+    }
+  }
+  if (!pages.length) return [pXml];
+  pages.push(prefix + content.slice(cursor) + "</w:p>");
+  return pages;
+}
+
+/** Split around pictures while keeping both halves of an enclosing text run valid. */
+function* paragraphParts(xml: string) {
+  let cursor = 0;
+  let runPrefix = "";
+  for (const object of xml.matchAll(/<w:(pict|drawing)\b[^>]*>[\s\S]*?<\/w:\1>/g)) {
+    const chunk = runPrefix + xml.slice(cursor, object.index);
+    const lastRun = [...chunk.matchAll(/<\/?w:r(?:\s[^>]*)?\/?>/g)].at(-1);
+    const open = lastRun && !lastRun[0].startsWith("</") && !lastRun[0].endsWith("/>");
+    runPrefix = "";
+    if (open) {
+      const runBody = chunk.slice(lastRun.index + lastRun[0].length);
+      runPrefix = lastRun[0] + (runBody.match(/^\s*<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/)?.[0] ?? "");
+    }
+    yield { kind: "text", xml: open ? chunk + "</w:r>" : chunk };
+    yield { kind: object[1], xml: object[0] };
+    cursor = object.index + object[0].length;
+  }
+  yield { kind: "text", xml: runPrefix + xml.slice(cursor) };
+}
+
+function estimateSingleLineRunWidthPt(runs: CanvasTextRun[]): number {
+  let w = 0;
+  for (const r of runs) {
+    const fs = r.fontSizePt || 10;
+    for (const ch of r.text) {
+      const code = ch.charCodeAt(0);
+      const isCjk =
+        (code >= 0x1100 && code <= 0x11ff) ||
+        (code >= 0x3130 && code <= 0x318f) ||
+        (code >= 0xac00 && code <= 0xd7a3) ||
+        (code >= 0x4e00 && code <= 0x9fff);
+      w += isCjk ? fs * 1.02 : fs * 0.56;
+    }
+  }
+  return w;
+}
+
+interface WordStyleSheet {
+  defaults: PartialParagraphStyle;
+  styles: Map<string, PartialParagraphStyle>;
+  defaultParagraphId?: string;
+}
+
+function parseStylesXml(stylesXml?: string): WordStyleSheet {
+  const defaults: PartialParagraphStyle = { fontFamily: "Pretendard", fontSizePt: 10, color: "#000000" };
+  const rawStyles = new Map<string, PartialParagraphStyle & { basedOn?: string }>();
+  if (!stylesXml) return { defaults, styles: new Map() };
+  let defaultParagraphId: string | undefined;
+
+  const extractStyleProps = (block: string): PartialParagraphStyle => {
+    const out: PartialParagraphStyle = {};
+    const rPr = block.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
+    const pPr = block.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
+    const rFonts = rPr.match(/<w:rFonts\b[\s\S]*?>/)?.[0];
+    if (rFonts) {
+      const fa = parseXmlAttributes(rFonts);
+      const ff = fa["w:eastAsia"] || fa["w:ascii"] || fa["w:hAnsi"];
+      if (ff) out.fontFamily = ff;
+    }
+    const sz = rPr.match(/<w:sz\b[\s\S]*?>/)?.[0];
+    if (sz) {
+      const val = parseInt(parseXmlAttributes(sz)["w:val"] || "", 10);
+      if (!isNaN(val) && val > 0) out.fontSizePt = val / 2;
+    }
+    const colorTag = rPr.match(/<w:color\b[\s\S]*?>/)?.[0];
+    if (colorTag) {
+      const col = parseXmlAttributes(colorTag)["w:val"];
+      if (col && col.toLowerCase() !== "auto") out.color = col.startsWith("#") ? col : `#${col}`;
+    }
+    const b = isWordToggleEnabled(rPr, "w:b");
+    if (b !== undefined) out.bold = b;
+    const it = isWordToggleEnabled(rPr, "w:i");
+    if (it !== undefined) out.italic = it;
+    const underline = isWordToggleEnabled(rPr, "w:u");
+    if (underline !== undefined) out.underline = underline;
+    const strike = isWordToggleEnabled(rPr, "w:strike");
+    if (strike !== undefined) out.strike = strike;
+    const jc = resolveWordAlign(pPr);
+    if (jc) out.align = jc;
+    Object.assign(out, parseParagraphSpacing(pPr));
+    Object.assign(out, paragraphBreakProperties(pPr));
+    Object.assign(out, wordListProperties(pPr));
+    return out;
+  };
+
+  const docDefMatch = stylesXml.match(/<w:docDefaults\b[\s\S]*?<\/w:docDefaults>/);
+  if (docDefMatch) {
+    Object.assign(defaults, extractStyleProps(docDefMatch[0]));
+  }
+
+  const styleRegex = /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g;
+  let m: RegExpExecArray | null;
+  while ((m = styleRegex.exec(stylesXml)) !== null) {
+    const attrs = parseXmlAttributes(`<w:style ${m[1]}>`);
+    const styleId = attrs["w:styleId"];
+    if (!styleId) continue;
+    if (attrs["w:type"] === "paragraph" && /^(1|true|on)$/i.test(attrs["w:default"] || "")) {
+      defaultParagraphId = styleId;
+    }
+    const body = m[2];
+    const props = extractStyleProps(body);
+    const basedOnTag = body.match(/<w:basedOn\b[\s\S]*?>/)?.[0];
+    const basedOn = basedOnTag ? parseXmlAttributes(basedOnTag)["w:val"] : undefined;
+    rawStyles.set(styleId, { ...props, basedOn });
+  }
+
+  const resolved = new Map<string, PartialParagraphStyle>();
+  const resolveStyle = (id: string, visiting = new Set<string>()): PartialParagraphStyle => {
+    if (resolved.has(id)) return resolved.get(id)!;
+    if (visiting.has(id)) return {};
+    visiting.add(id);
+    const entry = rawStyles.get(id);
+    if (!entry) return {};
+    const base = entry.basedOn ? resolveStyle(entry.basedOn, visiting) : {};
+    const merged: PartialParagraphStyle = { ...base, ...entry };
+    resolved.set(id, merged);
+    return merged;
+  };
+  for (const id of rawStyles.keys()) resolveStyle(id);
+
+  // Ensure common Word built-in heading fallbacks when styles.xml omits explicit size
+  const h1 = resolved.get("Heading1");
+  if (!h1 || !h1.fontSizePt) resolved.set("Heading1", { ...defaults, bold: true, fontSizePt: 18, ...h1 });
+  const h2 = resolved.get("Heading2");
+  if (!h2 || !h2.fontSizePt) resolved.set("Heading2", { ...defaults, bold: true, fontSizePt: 14, ...h2 });
+  const h3 = resolved.get("Heading3");
+  if (!h3 || !h3.fontSizePt) resolved.set("Heading3", { ...defaults, bold: true, fontSizePt: 12, ...h3 });
+
+  return { defaults, styles: resolved, defaultParagraphId };
+}
+
+interface BodyBlock {
+  kind: "p" | "tbl" | "sectPr";
+  xml: string;
+}
+
+function extractTopLevelBodyBlocks(bodyContent: string): BodyBlock[] {
+  return outerWordElements<BodyBlock["kind"]>(bodyContent, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
+}
+
+function outerWordElements<K extends string>(bodyContent: string, tokenRegex: RegExp): { kind: K; xml: string }[] {
+  const blocks: { kind: K; xml: string }[] = [];
+  let depth = 0;
+  let start = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRegex.exec(bodyContent)) !== null) {
+    const tagStr = match[0];
+    const kind = match[1] as K;
+    if (tagStr.endsWith("/>")) {
+      if (depth === 0) blocks.push({ kind, xml: tagStr });
+    } else if (tagStr.startsWith("</")) {
+      depth--;
+      if (depth === 0) blocks.push({ kind, xml: bodyContent.slice(start, tokenRegex.lastIndex) });
+    } else {
+      if (depth === 0) start = match.index;
+      depth++;
+    }
+  }
+  return blocks;
+}
+
+function estimateTextBlockHeightPt(runs: CanvasTextRun[], maxWidthPt: number, defaultLineHeightPt?: number): number {
+  const width = Math.max(12, maxWidthPt);
+  let totalHeight = 0;
+  const lines: Array<{ widthPt: number; lineHeightPt: number }> = [{ widthPt: 0, lineHeightPt: 0 }];
+
+  for (const run of runs) {
+    const fs = run.fontSizePt || 10;
+    const lh = run.lineHeightPt || defaultLineHeightPt || Math.max(12, fs * 1.35);
+    const parts = run.text.split(/\r\n|\r|\n/);
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) lines.push({ widthPt: 0, lineHeightPt: lh });
+      let runW = 0;
+      for (const ch of parts[i]) {
+        const code = ch.charCodeAt(0);
+        const isCjk =
+          (code >= 0x1100 && code <= 0x11ff) ||
+          (code >= 0x3130 && code <= 0x318f) ||
+          (code >= 0xac00 && code <= 0xd7a3) ||
+          (code >= 0x4e00 && code <= 0x9fff);
+        runW += isCjk ? fs * 1.02 : fs * 0.56;
+      }
+      const cur = lines[lines.length - 1];
+      cur.widthPt += runW;
+      cur.lineHeightPt = Math.max(cur.lineHeightPt, lh);
+    }
+  }
+
+  for (const line of lines) {
+    const wrappedLines = Math.max(1, Math.ceil(line.widthPt / width));
+    totalHeight += wrappedLines * (line.lineHeightPt || defaultLineHeightPt || 14);
+  }
+  return Math.max(14, Math.ceil((totalHeight + 4) * 100) / 100);
+}
+
+function parsePageSizeAndMargins(
+  sectXml: string,
+  fallbackSize: { width: number; height: number },
+  fallbackMargin: { top: number; right: number; bottom: number; left: number }
+): {
+  size: { width: number; height: number };
+  margin: { top: number; right: number; bottom: number; left: number };
+} {
+  let size = { ...fallbackSize };
+  const pgSzMatch = sectXml.match(/<w:pgSz\b[\s\S]*?>/);
+  if (pgSzMatch) {
+    const pgAttrs = parseXmlAttributes(pgSzMatch[0]);
+    const wTwips = parseInt(pgAttrs["w:w"] || "0", 10);
+    const hTwips = parseInt(pgAttrs["w:h"] || "0", 10);
+    if (wTwips > 0 && hTwips > 0) {
+      size = {
+        width: Math.round((wTwips / 20) * 100) / 100,
+        height: Math.round((hTwips / 20) * 100) / 100,
+      };
+    }
+  }
+  let margin = { ...fallbackMargin };
+  const pgMarMatch = sectXml.match(/<w:pgMar\b[\s\S]*?>/);
+  if (pgMarMatch) {
+    const mAttrs = parseXmlAttributes(pgMarMatch[0]);
+    const top = parseInt(mAttrs["w:top"] || "", 10);
+    const right = parseInt(mAttrs["w:right"] || "", 10);
+    const bottom = parseInt(mAttrs["w:bottom"] || "", 10);
+    const left = parseInt(mAttrs["w:left"] || "", 10);
+    margin = {
+      top: !isNaN(top) ? Math.round((top / 20) * 100) / 100 : margin.top,
+      right: !isNaN(right) ? Math.round((right / 20) * 100) / 100 : margin.right,
+      bottom: !isNaN(bottom) ? Math.round((bottom / 20) * 100) / 100 : margin.bottom,
+      left: !isNaN(left) ? Math.round((left / 20) * 100) / 100 : margin.left,
+    };
+  }
+  return { size, margin };
 }
 
 function parseCoordPair(coordStr?: string): [number, number] {
@@ -52,6 +434,46 @@ function parseCoordPair(coordStr?: string): [number, number] {
   const x = parsePt(parts[0]);
   const y = parsePt(parts[1]);
   return [x, y];
+}
+
+function anchorPosition(
+  position: RegExpMatchArray, pageSize: number, startMargin: number, endMargin: number,
+  objectSize: number, flowPosition: number
+): number {
+  const relativeTo = parseXmlAttributes(position[1]).relativeFrom;
+  let origin = flowPosition;
+  let extent = 0;
+  switch (relativeTo) {
+    case "page": origin = 0; extent = pageSize; break;
+    case "margin":
+    case "column": origin = startMargin; extent = pageSize - startMargin - endMargin; break;
+    case "leftMargin":
+    case "topMargin": origin = 0; extent = startMargin; break;
+    case "rightMargin":
+    case "bottomMargin": origin = pageSize - endMargin; extent = endMargin; break;
+  }
+  const offset = position[2].match(/<wp:posOffset>\s*(-?\d+)\s*<\/wp:posOffset>/);
+  if (offset) return origin + Number(offset[1]) / 12700;
+  const alignment = position[2].match(/<wp:align>\s*(\w+)\s*<\/wp:align>/)?.[1];
+  if (extent && alignment === "center") return origin + (extent - objectSize) / 2;
+  if (extent && (alignment === "right" || alignment === "bottom")) return origin + extent - objectSize;
+  return origin;
+}
+
+/** Boundaries crossed by a vertical merge cannot start a new table fragment. */
+function* tableRowGroups(table: CanvasTableData) {
+  for (let start = 0; start < table.rowCount;) {
+    let end = start + 1;
+    let height = 0;
+    for (let r = start; r < end; r++) {
+      height += table.rowHeightsPt![r];
+      for (const cell of table.cells[r]) {
+        end = Math.max(end, Math.min(table.rowCount, r + (cell.rowSpan ?? 1)));
+      }
+    }
+    yield { start, end, height };
+    start = end;
+  }
 }
 
 export class DocxCanvasParser {
@@ -104,228 +526,484 @@ export class DocxCanvasParser {
     }
 
     const docXml = await docXmlFile.async("string");
+    const stylesXmlFile = zip.file("word/styles.xml");
+    const stylesXml = stylesXmlFile ? await stylesXmlFile.async("string") : undefined;
+    const styleSheet = parseStylesXml(stylesXml);
+
     const warnings: string[] = [];
     const notices: string[] = [];
 
-    // Diagnostic Scope Checks (F-14):
-    if (docXml.includes("<w:tbl")) {
-      warnings.push("[SCOPE_NOTICE] Document contains native Word tables (<w:tbl>). Canvas 2D engine targets absolute canvas layouts; flow tables are preserved only as background/container cards.");
-    }
-    if (docXml.includes("<c:chart") || (docXml.includes("<w:drawing") && docXml.includes("chart"))) {
-      warnings.push("[SCOPE_NOTICE] Document contains embedded ChartML (<c:chart>). Embedded office charts are outside Canvas IR shape scope.");
-    }
-    if (docXml.includes("<w:object") || docXml.includes("<o:OLEObject")) {
-      warnings.push("[SCOPE_NOTICE] Document contains embedded OLE objects. OLE binary packages are outside Canvas IR scope.");
-    }
-
     // 1. Load relationships for images with attribute-order agnostic XML parsing
-    const relsMap = new Map<string, string>(); // rId -> targetPath
-    const relsFile = zip.file("word/_rels/document.xml.rels");
-    if (relsFile) {
+    const resources: Record<string, CanvasResource> = Object.create(null);
+    const resourcesByPart = new Map<string, string>();
+    const partTypes = new Map<string, string>();
+    const extensionTypes = new Map<string, string>();
+    const contentTypes = await zip.file("[Content_Types].xml")?.async("string") ?? "";
+    for (const [tag] of contentTypes.matchAll(/<(?:Override|Default)\b[^>]*>/g)) {
+      const attrs = parseXmlAttributes(tag);
+      if (attrs.PartName) partTypes.set(unescapeXmlEntities(attrs.PartName), attrs.ContentType);
+      if (attrs.Extension) extensionTypes.set(attrs.Extension.toLowerCase(), attrs.ContentType);
+    }
+    let duplicateNameIndex = 0;
+    let hasChartRel = false;
+    let numberingPart = "word/numbering.xml";
+    let settingsPart = "word/settings.xml";
+    const runningParts = new Map<string, string>();
+    const readRelationships = async (sourcePart: string) => {
+      const relsMap = new Map<string, string>();
+      const folder = sourcePart.slice(0, sourcePart.lastIndexOf("/") + 1);
+      const filename = sourcePart.slice(folder.length);
+      const relsFile = zip.file(folder + "_rels/" + filename + ".rels");
+      if (!relsFile) return relsMap;
       const relsXml = await relsFile.async("string");
       const relTagRegex = /<Relationship\b[\s\S]*?>/g;
       let rMatch: RegExpExecArray | null;
       while ((rMatch = relTagRegex.exec(relsXml)) !== null) {
         const attrs = parseXmlAttributes(rMatch[0]);
+        if (attrs.Type?.includes("drawingml/2006/chart")) {
+          hasChartRel = true;
+        }
         if (attrs.Id && attrs.Target) {
           // Security & Scope: Skip external relationships
           if (attrs.TargetMode === "External") {
             notices.push(`Skipped external relationship: ${attrs.Id} -> ${attrs.Target}`);
             continue;
           }
-          // Sanitize target path against directory traversal
-          const cleanTarget = attrs.Target
-            .replace(/\\/g, "/")
-            .replace(/^(\.\.\/)+/, "")
-            .replace(/^(\.\/)+/, "");
-          relsMap.set(attrs.Id, cleanTarget);
+          const target = unescapeXmlEntities(attrs.Target).replace(/\\/g, "/");
+          const kind = attrs.Type?.split("/").pop();
+          const parts = target.startsWith("/") ? [] : folder.split("/").filter(Boolean);
+          for (const segment of target.split("/")) {
+            if (!segment || segment === ".") continue;
+            if (segment === "..") parts.pop();
+            else parts.push(segment);
+          }
+          let part = parts.join("/");
+          if (!zip.file(part) && target.startsWith("word/")) part = target;
+          if (sourcePart === "word/document.xml") {
+            if (kind === "numbering") numberingPart = part;
+            if (kind === "settings") settingsPart = part;
+            if (kind === "header" || kind === "footer") runningParts.set(attrs.Id, part);
+          }
+          if (kind !== "image" && !(attrs.Type === undefined && target.includes("media/"))) continue;
+          const file = zip.file(part);
+          if (!file) {
+            warnings.push(`Missing embedded image part for relationship ${attrs.Id}.`);
+            continue;
+          }
+          let id = resourcesByPart.get(part);
+          if (!id) {
+            const name = part.slice(part.lastIndexOf("/") + 1);
+            id = name;
+            while (Object.hasOwn(resources, id)) id = `${++duplicateNameIndex}_${name}`;
+            const ext = name.split(".").pop()?.toLowerCase() ?? "";
+            const data = await file.async("uint8array");
+            const { mimeType } = imageFormat(data, partTypes.get("/" + part) ?? extensionTypes.get(ext), name);
+            resources[id] = { id, name, mimeType, data };
+            resourcesByPart.set(part, id);
+          }
+          relsMap.set(attrs.Id, id);
         }
       }
+      return relsMap;
+    };
+    const relsMap = await readRelationships("word/document.xml");
+    const numberingXml = await zip.file(numberingPart)?.async("string") ?? "";
+    const numbering = new WordNumbering(numberingXml);
+    // Diagnostic Scope Checks (F-14):
+    if (docXml.includes("<w:tbl")) {
+      warnings.push("[SCOPE_NOTICE] Document contains native Word tables (<w:tbl>). Flow tables are converted into editable Canvas tables via flow-to-canvas layout.");
+    }
+    if (docXml.includes("<c:chart") || hasChartRel) {
+      warnings.push("[SCOPE_NOTICE] Document contains embedded ChartML (<c:chart>). Embedded office charts are outside Canvas IR shape scope.");
+    }
+    if (docXml.includes("<w:object") || docXml.includes("<o:OLEObject")) {
+      warnings.push("[SCOPE_NOTICE] Document contains embedded OLE objects. OLE binary packages are outside Canvas IR scope.");
     }
 
-    // 2. Load media resources
-    const resources: Record<string, CanvasResource> = {};
-    for (const [rId, target] of relsMap.entries()) {
-      if (target.includes("media/")) {
-        const zipPath = target.startsWith("word/") ? target : `word/${target}`;
-        const imgFile = zip.file(zipPath);
-        if (imgFile) {
-          const imgData = await imgFile.async("uint8array");
-          const resId = target.split("/").pop() || target;
-          const extIdx = resId.lastIndexOf(".");
-          const ext = extIdx !== -1 ? resId.substring(extIdx).toLowerCase() : "";
-          let mimeType = "image/png";
-          if (ext === ".jpg" || ext === ".jpeg") mimeType = "image/jpeg";
-          else if (ext === ".gif") mimeType = "image/gif";
-          else if (ext === ".svg") mimeType = "image/svg+xml";
-
-          resources[resId] = {
-            id: resId,
-            name: resId,
-            mimeType,
-            data: imgData,
-          };
-        }
-      }
-    }
-
-    // 3. Split paragraphs in w:body using depth tracking to avoid inner textbox paragraphs
+    // 3. Parse top-level w:body blocks (<w:p> and <w:tbl>) in strict document order
     const pages: CanvasPage[] = [];
     const bodyMatch = docXml.match(/<w:body[\s>]([\s\S]*?)<\/w:body>/);
     const bodyContent = bodyMatch ? bodyMatch[1] : docXml;
 
-    // Check for unsupported elements in DOCX body (Scope Definition)
-    if (bodyContent.includes("<w:tbl")) {
-      warnings.push("Native Word table (<w:tbl>) detected in DOCX body. VML Canvas engine specializes in absolute positioned canvas layouts; native flow tables are not parsed into canvas elements.");
-    }
     if (bodyContent.includes("<w:drawing") || bodyContent.includes("<wp:anchor") || bodyContent.includes("<wp:inline")) {
-      warnings.push("DrawingML (<w:drawing>) detected in DOCX body. VML Canvas engine specializes in absolute VML shapes (<v:*>); DrawingML shapes were skipped.");
+      warnings.push("DrawingML (<w:drawing>) processed for Canvas IR; embedded raster images are preserved while non-image DrawingML diagrams remain outside shape scope.");
     }
 
-    const paragraphs: string[] = [];
-    let pDepth = 0;
-    let pStartIndex = -1;
-    const tagRegex = /<\/?w:p(?:\s[^>]*?)?(\/?)>/g;
-    let tMatch: RegExpExecArray | null;
+    const bodyBlocks = extractTopLevelBodyBlocks(bodyContent);
 
-    while ((tMatch = tagRegex.exec(bodyContent)) !== null) {
-      const fullTag = tMatch[0];
-      const isSelfClosing = fullTag.endsWith("/>") || tMatch[1] === "/";
-      const isClosing = fullTag.startsWith("</");
-
-      if (!isClosing && !isSelfClosing) {
-        if (pDepth === 0) {
-          pStartIndex = tMatch.index;
-        }
-        pDepth++;
-      } else if (isClosing) {
-        pDepth--;
-        if (pDepth === 0 && pStartIndex !== -1) {
-          paragraphs.push(
-            bodyContent.substring(pStartIndex, tMatch.index + fullTag.length)
-          );
-          pStartIndex = -1;
-        }
-      } else if (isSelfClosing && pDepth === 0) {
-        paragraphs.push(tMatch[0]);
+    // A section's paper and margins are declared at its end, after the text they govern.
+    const defaultSize = { width: 595.28, height: 841.89 };
+    const defaultMargin = { top: 72, right: 72, bottom: 72, left: 72 };
+    const finalProperties = bodyBlocks.at(-1)?.kind === "sectPr" ? bodyBlocks.pop()!.xml : "";
+    let inherited = { size: defaultSize, margin: defaultMargin };
+    let running: RunningContent | undefined;
+    const sections = [];
+    for (const [end, block] of bodyBlocks.entries()) {
+      if (block.kind !== "p") continue;
+      const properties = block.xml.match(/^<w:p\b[^>]*>\s*<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1];
+      const section = properties?.match(/<w:sectPr\b[^>]*\/>|<w:sectPr\b[\s\S]*?<\/w:sectPr>/)?.[0];
+      if (section) {
+        inherited = parsePageSizeAndMargins(section, inherited.size, inherited.margin);
+        running = sectionRunningContent(section, running);
+        sections.push({ end, ...inherited, running });
       }
     }
-
-    // Extract body-level final <w:sectPr> default page size
-    let defaultPageWidthPt = 595.28;
-    let defaultPageHeightPt = 841.89;
-    const allSectPrMatches = Array.from(bodyContent.matchAll(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/g));
-    if (allSectPrMatches.length > 0) {
-      const lastSectXml = allSectPrMatches[allSectPrMatches.length - 1][0];
-      const pgSzMatch = lastSectXml.match(/<w:pgSz\b[\s\S]*?>/);
-      if (pgSzMatch) {
-        const pgAttrs = parseXmlAttributes(pgSzMatch[0]);
-        const wTwips = parseInt(pgAttrs["w:w"] || "0", 10);
-        const hTwips = parseInt(pgAttrs["w:h"] || "0", 10);
-        if (wTwips > 0 && hTwips > 0) {
-          defaultPageWidthPt = Math.round((wTwips / 20) * 100) / 100;
-          defaultPageHeightPt = Math.round((hTwips / 20) * 100) / 100;
-        }
-      }
-    }
+    sections.push({ end: bodyBlocks.length, ...parsePageSizeAndMargins(finalProperties, inherited.size, inherited.margin),
+      running: sectionRunningContent(finalProperties, running) });
+    let sectionIndex = 0;
+    let section = sections[sectionIndex];
 
     let pageNumber = 1;
     let currentElements: CanvasElement[] = [];
     let currentBgColor: string | undefined;
-    let currentSectionSize: { width: number; height: number } | undefined;
+    let flowCursorY = section.margin.top;
+    let nextFlowZ = 10;
+    const pageSections: number[] = [];
 
-    const flushPage = (overrideSize?: { width: number; height: number }) => {
-      if (currentElements.length > 0 || currentBgColor || pages.length === 0) {
-        const sz = overrideSize || currentSectionSize || {
-          width: defaultPageWidthPt,
-          height: defaultPageHeightPt,
-        };
+    const getActivePageSpec = () => ({ ...section.size, margin: section.margin });
+
+    const flushPage = (forceEmpty = false) => {
+      if (forceEmpty || currentElements.length > 0 || currentBgColor || pages.length === 0) {
+        const reconstructed = this.reconstructVmlTables(currentElements);
+        pageSections.push(sectionIndex);
         pages.push({
           pageNumber,
-          bounds: { x: 0, y: 0, width: sz.width, height: sz.height },
+          bounds: { x: 0, y: 0, ...section.size },
           backgroundColor: currentBgColor,
-          elements: [...currentElements].sort((a, b) => a.zIndex - b.zIndex),
+          elements: [...reconstructed].sort((a, b) => a.zIndex - b.zIndex),
         });
         currentElements = [];
         currentBgColor = undefined;
-        currentSectionSize = undefined;
+        flowCursorY = section.margin.top;
+        nextFlowZ = 10;
         pageNumber++;
       }
     };
 
-    for (let pIdx = 0; pIdx < paragraphs.length; pIdx++) {
-      const pStr = paragraphs[pIdx];
-
-      // Strip inner <v:textbox> content when checking top-level paragraph properties
-      const pTopLevel = pStr.replace(/<v:textbox\b[\s\S]*?<\/v:textbox>/g, "");
-
-      // Check if this paragraph starts a new page
-      const hasPageBreak =
-        pTopLevel.includes("<w:pageBreakBefore/>") ||
-        (pTopLevel.includes("<w:pageBreakBefore") &&
-          !pTopLevel.includes('<w:pageBreakBefore w:val="0"'));
-      if (hasPageBreak && pIdx > 0) {
+    const ensureVerticalSpace = (blockHeightPt: number) => {
+      const spec = getActivePageSpec();
+      const maxBottom = Math.max(spec.margin.top + 40, spec.height - spec.margin.bottom);
+      if (currentElements.length > 0 && flowCursorY + blockHeightPt > maxBottom) {
         flushPage();
       }
+    };
 
-      // Check for raw top-level body text outside of <w:pict>
-      const hasPict = pStr.includes("<w:pict");
-      const hasDirectText = pTopLevel.includes("<w:t>") || pTopLevel.includes("<w:t ");
-      if (hasDirectText && !hasPict) {
-        warnings.push(`Page ${pageNumber}: Top-level paragraph contains flow text outside <w:pict>. Only VML canvas textboxes are converted into canvas elements.`);
-      }
+    const isInlineVmlShape = (shapeXml: string): boolean => {
+      if (/^<v:line\b/i.test(shapeXml)) return false;
+      const openTag = shapeXml.match(/<v:[a-zA-Z0-9_:-]+[^>]*>/)?.[0] || shapeXml;
+      const st = parseVmlStyle(parseXmlAttributes(openTag)["style"] || "");
+      return st["position"] !== "absolute" && st["margin-left"] === undefined && st["margin-top"] === undefined;
+    };
 
-      // Extract all pict shapes inside this paragraph (self-closing or paired tags)
-      const shapeRegex =
-        /<v:(rect|roundrect|shape|line|oval|polyline)\b[^>]*\/>|<v:(rect|roundrect|shape|line|oval|polyline)\b[\s\S]*?<\/v:\2>/g;
-      const shapes = Array.from(pStr.matchAll(shapeRegex)).map((m) => m[0]);
+    for (let bIdx = 0; bIdx < bodyBlocks.length; bIdx++) {
+      const block = bodyBlocks[bIdx];
 
-      for (const sStr of shapes) {
-        // Recover background color from full-page background rects (id="bg_N") and skip adding as normal element
-        if (sStr.includes('id="bg_')) {
-          const bgAttrs = parseXmlAttributes(sStr);
-          if (bgAttrs["fillcolor"] && bgAttrs["filled"] !== "f") {
-            currentBgColor = bgAttrs["fillcolor"];
-          }
+      if (block.kind === "tbl") {
+        const spec = getActivePageSpec();
+        const contentW = Math.max(100, spec.width - spec.margin.left - spec.margin.right);
+        const tblElem = this.parseNativeWordTable(
+          block.xml,
+          spec.margin.left,
+          contentW,
+          flowCursorY,
+          nextFlowZ,
+          styleSheet,
+          numbering,
+          bIdx
+        );
+        if (!tblElem?.tableData) continue;
+        const table = tblElem.tableData;
+        const pageBottom = spec.height - spec.margin.bottom;
+        if (flowCursorY + tblElem.bounds.height <= pageBottom) {
+          ensureVerticalSpace(tblElem.bounds.height);
+          tblElem.bounds.y = flowCursorY;
+          tblElem.zIndex = nextFlowZ++;
+          currentElements.push(tblElem);
+          flowCursorY += tblElem.bounds.height + 10;
           continue;
         }
 
-        const elem = this.parseVmlShape(sStr, relsMap, resources, pageNumber, currentElements.length);
-        if (elem) {
-          currentElements.push(elem);
+        let firstRow = 0;
+        let height = 0;
+        let copiedHeaders = 0;
+        const headerCount = table.headerRowCount ?? 0;
+        const heights = table.rowHeightsPt!;
+        const headerHeight = heights.slice(0, headerCount).reduce((a, b) => a + b, 0);
+        const groups = Array.from(tableRowGroups(table));
+        const firstBodyGroup = groups.find(group => group.start === headerCount);
+        if (firstBodyGroup && headerHeight + firstBodyGroup.height <= pageBottom - spec.margin.top) {
+          ensureVerticalSpace(headerHeight + firstBodyGroup.height);
+        }
+        const appendRows = (end: number) => {
+          const rows = [...table.cells.slice(0, copiedHeaders), ...table.cells.slice(firstRow, end)];
+          currentElements.push({
+            ...tblElem,
+            id: firstRow === 0 ? tblElem.id : `${tblElem.id}_row_${firstRow}`,
+            zIndex: nextFlowZ++,
+            bounds: { ...tblElem.bounds, y: flowCursorY, height },
+            tableData: {
+              ...table, rowCount: rows.length,
+              headerRowCount: firstRow < headerCount ? Math.min(end, headerCount) - firstRow : copiedHeaders,
+              rowHeightsPt: [...heights.slice(0, copiedHeaders), ...heights.slice(firstRow, end)],
+              cells: rows.map((row, i) => row.map(cell => ({ ...cell, row: i }))),
+            },
+          });
+          flowCursorY += height + 10;
+          firstRow = end;
+          height = 0;
+          copiedHeaders = 0;
+        };
+        for (const group of groups) {
+          if (flowCursorY + height + group.height > pageBottom) {
+            if (height > 0) appendRows(group.start);
+            if (currentElements.length > 0) flushPage();
+            // A header merged vertically into a data row cannot be copied independently.
+            if (firstBodyGroup && firstRow >= headerCount && headerHeight + group.height <= pageBottom - flowCursorY) {
+              copiedHeaders = headerCount;
+              height = headerHeight;
+            }
+          }
+          if (group.height > pageBottom - spec.margin.top) {
+            warnings.push(`Table ${bIdx}, rows ${group.start + 1}–${group.end} exceed the page height as an indivisible row group.`);
+          }
+          height += group.height;
+        }
+        appendRows(table.rowCount);
+        continue;
+      }
+
+      const rawParagraph = block.xml;
+      const rawTop = rawParagraph
+        .replace(/<v:textbox\b[\s\S]*?<\/v:textbox>/g, "")
+        .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, "");
+
+      const hasPageBreakBefore = isWordToggleEnabled(rawTop, "w:pageBreakBefore");
+      if (hasPageBreakBefore && bIdx > 0 && currentElements.length > 0) {
+        flushPage();
+      }
+
+      const paragraphStyle = this.resolveParagraphStyle(rawTop, styleSheet);
+      const listLabel = numbering.next(paragraphStyle);
+      const pSegments = splitParagraphAtPageBreaks(rawParagraph);
+      for (let segIdx = 0; segIdx < pSegments.length; segIdx++) {
+        if (segIdx > 0) {
+          flushPage(true);
+        }
+
+        const pStr = pSegments[segIdx];
+        const shapeRegex =
+          /<v:(rect|roundrect|shape|line|oval|polyline)\b[^>]*\/>|<v:(rect|roundrect|shape|line|oval|polyline)\b[\s\S]*?<\/v:\2>/g;
+        const shapes = Array.from(pStr.matchAll(shapeRegex)).map((m) => m[0]);
+        const hasInlineVml = shapes.some((s) => !s.includes('id="bg_') && isInlineVmlShape(s));
+
+        if (hasInlineVml || pStr.includes("<wp:inline")) {
+          const spec = getActivePageSpec();
+          const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
+          const pStyle = paragraphStyle;
+          const row: CanvasElement[] = [];
+          let rowWidth = 0;
+          let before = pStyle.spaceBeforePt ?? 0;
+          let partIdx = 0;
+          const nextPartId = () => `inline_${bIdx}_${segIdx}_${partIdx++}`;
+
+          const placeRow = () => {
+            if (!row.length) return;
+            const height = Math.max(...row.map(e => e.bounds.height));
+            ensureVerticalSpace(before + height);
+            const freeWidth = Math.max(0, contentW - rowWidth);
+            let x = spec.margin.left;
+            if (pStyle.align === "right") x += freeWidth;
+            if (pStyle.align === "center") x += freeWidth / 2;
+            for (const element of row) {
+              element.bounds.x = x;
+              element.bounds.y = flowCursorY + before;
+              element.zIndex = nextFlowZ++;
+              currentElements.push(element);
+              x += element.bounds.width;
+            }
+            flowCursorY += before + height;
+            before = 0;
+            row.length = 0;
+            rowWidth = 0;
+          };
+          const addInline = (element: CanvasElement) => {
+            if (rowWidth + element.bounds.width > contentW) placeRow();
+            row.push(element);
+            rowWidth += element.bounds.width;
+          };
+          let pendingLabel = segIdx === 0 ? listLabel : undefined;
+          for (const part of paragraphParts(pStr)) {
+            if (part.kind === "text") {
+              const runs = this.extractRunsFromParagraphXml(part.xml, pStyle, styleSheet);
+              prependListLabel(runs, pendingLabel);
+              pendingLabel = undefined;
+              if (!runs.length) continue;
+              const width = Math.min(contentW, Math.max(1, estimateSingleLineRunWidthPt(runs) + 4));
+              addInline({
+                id: nextPartId(), type: "text", style: {}, zIndex: 0,
+                bounds: { x: 0, y: 0, width, height: estimateTextBlockHeightPt(runs, width, pStyle.lineHeightPt) },
+                textRuns: runs, verticalAlign: "top", textAutoResize: "HEIGHT",
+              });
+            } else if (part.kind === "drawing") {
+              const elements = this.parseDrawingElements(
+                part.xml, spec, flowCursorY, relsMap, nextFlowZ, bIdx
+              );
+              for (const element of elements) {
+                element.id = nextPartId();
+                if (part.xml.includes("<wp:inline")) addInline(element);
+                else {
+                  nextFlowZ++;
+                  currentElements.push(element);
+                }
+              }
+            } else {
+              for (const [shape] of part.xml.matchAll(shapeRegex)) {
+                if (shape.includes('id="bg_')) {
+                  const attrs = parseXmlAttributes(shape);
+                  if (attrs.fillcolor && attrs.filled !== "f") currentBgColor = attrs.fillcolor;
+                  continue;
+                }
+                const element = this.parseVmlShape(shape, relsMap, pageNumber, partIdx++, styleSheet);
+                if (!element) continue;
+                if (isInlineVmlShape(shape)) addInline(element);
+                else currentElements.push(element);
+              }
+            }
+          }
+          placeRow();
+          flowCursorY += pStyle.spaceAfterPt ?? 0;
+        } else {
+          // 3a. Absolute VML shapes (<w:pict>)
+          for (const sStr of shapes) {
+            if (sStr.includes('id="bg_')) {
+              const bgAttrs = parseXmlAttributes(sStr);
+              if (bgAttrs["fillcolor"] && bgAttrs["filled"] !== "f") {
+                currentBgColor = bgAttrs["fillcolor"];
+              }
+              continue;
+            }
+            const elem = this.parseVmlShape(sStr, relsMap, pageNumber, currentElements.length, styleSheet);
+            if (elem) {
+              currentElements.push(elem);
+            }
+          }
+
+          // 3b. DrawingML images (<w:drawing>)
+          if (pStr.includes("<w:drawing")) {
+            const spec = getActivePageSpec();
+            const drawings = this.parseDrawingElements(pStr, spec, flowCursorY, relsMap, nextFlowZ, bIdx);
+            currentElements.push(...drawings);
+            nextFlowZ += drawings.length;
+          }
+
+          // 3c. Flow text outside <w:pict> / <w:drawing> (including when mixed with absolute VML shapes)
+          const pFlowOnly = pStr
+            .replace(/<w:pict\b[\s\S]*?<\/w:pict>/g, "")
+            .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, "");
+          const spec = getActivePageSpec();
+          const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
+          const parsedFlow = this.parseFlowParagraph(
+            pFlowOnly,
+            spec.margin.left,
+            contentW,
+            flowCursorY,
+            nextFlowZ,
+            styleSheet,
+            pageNumber,
+            bIdx * 100 + segIdx,
+            segIdx === 0 ? listLabel : undefined
+          );
+          if (parsedFlow.element) {
+            const element = parsedFlow.element;
+            const bottom = spec.height - spec.margin.bottom;
+            const printable = bottom - spec.margin.top;
+            const before = parsedFlow.spaceBeforePt;
+            const required = before + element.bounds.height;
+            const widowControl = paragraphStyle.widowControl ?? true;
+            const lines = parsedFlow.lines;
+            // A two- or three-line paragraph cannot split into two lines on both pages.
+            const minLines = widowControl ? (lines.length <= 3 ? lines.length : 2) : 1;
+            const minimum = paragraphStyle.keepLines && required <= printable
+              ? required : before + wordTextHeight(lines.slice(0, minLines));
+            ensureVerticalSpace(minimum);
+            if (flowCursorY + required <= bottom || lines.length === 1) {
+              element.bounds.y = flowCursorY + before;
+              element.zIndex = nextFlowZ++;
+              currentElements.push(element);
+              flowCursorY += required;
+            } else {
+              flowCursorY += before;
+              let index = 0;
+              for (const part of wordTextPages(element.textRuns!, lines, bottom - flowCursorY, printable, widowControl)) {
+                if (index > 0) flushPage();
+                currentElements.push({
+                  ...element, id: index ? element.id + "_part_" + index : element.id,
+                  bounds: { ...element.bounds, y: flowCursorY, height: part.height },
+                  zIndex: nextFlowZ++, textRuns: part.runs,
+                });
+                flowCursorY += part.height;
+                index++;
+              }
+            }
+            flowCursorY += parsedFlow.spaceAfterPt;
+          } else if (
+            shapes.length === 0 &&
+            !pStr.includes("<w:drawing") &&
+            pSegments.length === 1 &&
+            bIdx < bodyBlocks.length - 1 &&
+            parsedFlow.emptyAdvancePt > 0
+          ) {
+            flowCursorY += parsedFlow.emptyAdvancePt;
+          }
         }
       }
 
-      // Check if this paragraph ends a section with an inline <w:sectPr>
-      const inlineSectMatch = pTopLevel.match(/<w:sectPr\b[\s\S]*?<\/w:sectPr>/);
-      if (inlineSectMatch) {
-        const pgSzMatch = inlineSectMatch[0].match(/<w:pgSz\b[\s\S]*?>/);
-        let inlineSize: { width: number; height: number } | undefined;
-        if (pgSzMatch) {
-          const pgAttrs = parseXmlAttributes(pgSzMatch[0]);
-          const wTwips = parseInt(pgAttrs["w:w"] || "0", 10);
-          const hTwips = parseInt(pgAttrs["w:h"] || "0", 10);
-          if (wTwips > 0 && hTwips > 0) {
-            inlineSize = {
-              width: Math.round((wTwips / 20) * 100) / 100,
-              height: Math.round((hTwips / 20) * 100) / 100,
-            };
-          }
-        }
-        if (pIdx < paragraphs.length - 1) {
-          flushPage(inlineSize);
-        } else if (inlineSize) {
-          currentSectionSize = inlineSize;
-        }
+      if (bIdx === section.end && bIdx < bodyBlocks.length - 1) {
+        flushPage(true);
+        section = sections[++sectionIndex];
+        flowCursorY = section.margin.top;
       }
     }
 
     // Flush last page
-    flushPage();
+    flushPage(true);
+
+    if (runningParts.size > 0) {
+      const settings = await zip.file(settingsPart)?.async("string") ?? "";
+      const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
+      const cache = new Map<string, { blocks: BodyBlock[]; images: Map<string, string> }>();
+      const sectionPageCounts = sections.map(() => 0);
+      for (const index of pageSections) sectionPageCounts[index]++;
+      let displayedPage = 0;
+      for (const [i, page] of pages.entries()) {
+        const index = pageSections[i];
+        const first = i === 0 || pageSections[i - 1] !== index;
+        const { running, margin } = sections[index];
+        displayedPage = first && running.start !== undefined ? running.start : displayedPage + 1;
+        const variant = first && running.firstPageDifferent ? "first" : evenOdd && displayedPage % 2 === 0 ? "even" : "default";
+        for (const kind of ["header", "footer"] as const) {
+          const id = running[kind][variant];
+          if (!id) continue;
+          const part = runningParts.get(id);
+          if (!part || !zip.file(part)) {
+            if (first) warnings.push("Missing " + kind + " part for relationship " + id);
+            continue;
+          }
+          if (!cache.has(part)) {
+            cache.set(part, { blocks: extractTopLevelBodyBlocks(await zip.file(part)!.async("string")), images: await readRelationships(part) });
+          }
+          const story = cache.get(part)!;
+          const fields = { PAGE: displayedPage, NUMPAGES: pages.length, SECTION: index + 1, SECTIONPAGES: sectionPageCounts[index] };
+          const blocks = story.blocks.map(b => ({ ...b, xml: expandPageFields(b.xml, fields, running.format) }));
+          const elements = this.layoutRunningContent(blocks, page, margin, kind, running, styleSheet, numberingXml, story.images);
+          page.elements.push(...elements);
+        }
+      }
+    }
 
     const firstPage = pages[0];
-    const docWidthPt = firstPage ? firstPage.bounds.width : defaultPageWidthPt;
-    const docHeightPt = firstPage ? firstPage.bounds.height : defaultPageHeightPt;
+    const docWidthPt = firstPage.bounds.width;
+    const docHeightPt = firstPage.bounds.height;
     const docOrientation = docWidthPt > docHeightPt ? "landscape" : "portrait";
 
     return {
@@ -351,9 +1029,9 @@ export class DocxCanvasParser {
   private parseVmlShape(
     shapeXml: string,
     relsMap: Map<string, string>,
-    resources: Record<string, CanvasResource>,
     pageIdx: number,
-    elemIdx: number
+    elemIdx: number,
+    styleSheet: WordStyleSheet
   ): CanvasElement | null {
     const tagMatch = shapeXml.match(/<v:(rect|roundrect|shape|line|oval|polyline)\b/);
     if (!tagMatch) return null;
@@ -403,8 +1081,8 @@ export class DocxCanvasParser {
     }
 
     // Coordinates for Rect / Shape / Roundrect
-    const x = parsePt(styleMap["margin-left"]);
-    const y = parsePt(styleMap["margin-top"]);
+    const x = parsePt(styleMap.left) + parsePt(styleMap["margin-left"]);
+    const y = parsePt(styleMap.top) + parsePt(styleMap["margin-top"]);
     const width = parsePt(styleMap["width"]);
     const height = parsePt(styleMap["height"]);
 
@@ -456,8 +1134,42 @@ export class DocxCanvasParser {
       }
     }
 
+    let fillOpacity: number | undefined;
+    let gradient: CanvasStyle["gradient"];
+    const vFillMatch = shapeXml.match(/<v:fill\b[^>]*>/);
+    if (vFillMatch) {
+      const fAttrs = parseXmlAttributes(vFillMatch[0]);
+      if (filled && fAttrs.type === "gradient") {
+        const stops = [];
+        for (const entry of (fAttrs.colors ?? "").split(";")) {
+          const stop = entry.trim().match(/^([\d.]+)(%|f)?\s+(#[a-f\d]{6})$/i);
+          if (!stop) continue;
+          const unit = stop[2] === "%" ? 100 : stop[2] === "f" ? 65536 : 1;
+          const position = Number(stop[1]) / unit;
+          if (position >= 0 && position <= 1) stops.push({ position, color: stop[3] });
+        }
+        stops.sort((a, b) => a.position - b.position);
+        const first = fAttrs.color || fillColor;
+        if (first && stops[0]?.position !== 0) stops.unshift({ position: 0, color: first });
+        if (fAttrs.color2 && stops.at(-1)?.position !== 1) stops.push({ position: 1, color: fAttrs.color2 });
+        if (stops.length >= 2) gradient = { type: "linear", angle: Number(fAttrs.angle ?? 0), stops };
+      }
+      if (fAttrs["opacity"]) {
+        const op = parseFloat(fAttrs["opacity"]);
+        if (!isNaN(op)) fillOpacity = op;
+      }
+    }
+
+    let rotation: number | undefined;
+    if (styleMap["rotation"]) {
+      const rot = parseFloat(styleMap["rotation"]);
+      if (!isNaN(rot) && rot !== 0) rotation = rot;
+    }
+
     const style: CanvasStyle = {
       fillColor,
+      gradient,
+      fillOpacity,
       strokeColor,
       strokeWidth,
       strokeDashed,
@@ -471,8 +1183,7 @@ export class DocxCanvasParser {
       const imgAttrs = parseXmlAttributes(imgTagMatch[0]);
       const rId = imgAttrs["r:id"] || imgAttrs["id"];
       if (rId) {
-        const target = relsMap.get(rId);
-        const resId = target ? (target.split("/").pop() || target) : rId;
+        const resId = relsMap.get(rId);
 
         const parseVmlCrop = (val?: string): number => {
           if (!val) return 0;
@@ -496,6 +1207,7 @@ export class DocxCanvasParser {
           type: "image",
           bounds: { x, y, width, height },
           zIndex,
+          rotation,
           style,
           imageRef: resId,
           imageScaleMode: hasCrop ? "CROP" : "FILL",
@@ -530,121 +1242,24 @@ export class DocxCanvasParser {
       }
     }
 
-    const textRuns: CanvasTextRun[] = [];
-    let align: "left" | "center" | "right" | "justify" = "left";
-
-    const jcTagMatch = shapeXml.match(/<w:jc\b[\s\S]*?>/);
-    if (jcTagMatch) {
-      const jcAttrs = parseXmlAttributes(jcTagMatch[0]);
-      const jc = jcAttrs["w:val"];
-      if (jc === "center" || jc === "right" || jc === "justify") {
-        align = jc;
-      }
-    }
-
-    // Check paragraph line spacing inside <w:pPr>
-    let lineHeightPt: number | undefined;
-    const pPrMatch = shapeXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/);
-    const spacingTagMatch = (pPrMatch ? pPrMatch[0] : shapeXml).match(/<w:spacing\b[^>]*w:line=[^>]*>/);
-    if (spacingTagMatch) {
-      const spAttrs = parseXmlAttributes(spacingTagMatch[0]);
-      if (spAttrs["w:line"] && spAttrs["w:lineRule"] === "exact") {
-        lineHeightPt = parseInt(spAttrs["w:line"], 10) / 20;
-      }
-    }
+    const align: "left" | "center" | "right" | "justify" = resolveWordAlign(shapeXml) || "left";
 
     const pRegex = /<w:p[\s>][\s\S]*?<\/w:p>/g;
     const paragraphs = Array.from(shapeXml.matchAll(pRegex)).map((m) => m[0]);
     const parasToProcess = paragraphs.length > 0 ? paragraphs : [shapeXml];
+    const textRuns: CanvasTextRun[] = [];
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
-      if (pIdx > 0 && textRuns.length > 0) {
+      const pRuns = this.extractRunsFromParagraphXml(pXml, this.resolveParagraphStyle(pXml, styleSheet), styleSheet);
+      if (pRuns.length === 0) continue;
+      if (textRuns.length > 0) {
         const lastRun = textRuns[textRuns.length - 1];
         if (!lastRun.text.endsWith("\n")) {
           lastRun.text += "\n";
         }
       }
-
-      const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
-      const runs = Array.from(pXml.matchAll(rRegex)).map((m) => m[0]);
-
-      for (const rXml of runs) {
-        const tokenRegex = /<w:t[^>]*>([\s\S]*?)<\/w:t>|<w:br\b[^>]*\/?>|<w:cr\b[^>]*\/?>/g;
-        let text = "";
-        let tokenMatch: RegExpExecArray | null;
-        let hasContent = false;
-        while ((tokenMatch = tokenRegex.exec(rXml)) !== null) {
-          hasContent = true;
-          if (tokenMatch[1] !== undefined) {
-            text += tokenMatch[1]
-              .replace(/&amp;/g, "&")
-              .replace(/&lt;/g, "<")
-              .replace(/&gt;/g, ">")
-              .replace(/&quot;/g, '"')
-              .replace(/&apos;/g, "'");
-          } else {
-            text += "\n";
-          }
-        }
-
-        if (hasContent && text.length > 0) {
-          const rFontsMatch = rXml.match(/<w:rFonts\b[\s\S]*?>/);
-          let fontFamily = "Pretendard";
-          if (rFontsMatch) {
-            const fAttrs = parseXmlAttributes(rFontsMatch[0]);
-            fontFamily = fAttrs["w:eastAsia"] || fAttrs["w:ascii"] || "Pretendard";
-          }
-
-          const szMatch = rXml.match(/<w:sz\b[\s\S]*?>/);
-          let fontSizePt = 10;
-          if (szMatch) {
-            const szAttrs = parseXmlAttributes(szMatch[0]);
-            if (szAttrs["w:val"]) {
-              fontSizePt = parseInt(szAttrs["w:val"], 10) / 2;
-            }
-          }
-
-          const colorMatch = rXml.match(/<w:color\b[\s\S]*?>/);
-          let color = "#000000";
-          if (colorMatch) {
-            const cAttrs = parseXmlAttributes(colorMatch[0]);
-            if (cAttrs["w:val"]) {
-              color = `#${cAttrs["w:val"]}`;
-            }
-          }
-
-          let letterSpacingPt: number | undefined;
-          const rSpMatch = rXml.match(/<w:spacing\b[^>]*w:val=[^>]*>/);
-          if (rSpMatch) {
-            const rSpAttrs = parseXmlAttributes(rSpMatch[0]);
-            if (rSpAttrs["w:val"]) {
-              const twips = parseInt(rSpAttrs["w:val"], 10);
-              if (!isNaN(twips)) {
-                letterSpacingPt = Math.round((twips / 20) * 100) / 100;
-              }
-            }
-          }
-
-          const bold = rXml.includes("<w:b/>") || rXml.includes("<w:b ");
-          const italic = rXml.includes("<w:i/>") || rXml.includes("<w:i ");
-          const underline = rXml.includes("<w:u ") || rXml.includes("<w:u/>");
-          const strike = rXml.includes("<w:strike ") || rXml.includes("<w:strike/>");
-
-          textRuns.push({
-            text,
-            fontFamily,
-            fontSizePt,
-            fontWeight: bold ? 700 : 400,
-            italic: italic || undefined,
-            underline: underline || undefined,
-            strike: strike || undefined,
-            color,
-            lineHeightPt,
-            letterSpacingPt,
-          });
-        }
-      }
+      textRuns.push(...pRuns);
     }
 
     const hasText = textRuns.length > 0;
@@ -658,14 +1273,36 @@ export class DocxCanvasParser {
     let vectorPoints: { x: number; y: number }[] | undefined;
     let vectorSubpaths: { points: { x: number; y: number }[]; closed: boolean }[] | undefined;
     let vectorPath: string | undefined;
+    let originalBounds: CanvasBounds | undefined;
+    let clipBounds: CanvasBounds | undefined;
     if (type === "vector" && attrs["path"]) {
-      vectorPath = attrs["path"];
-      const cleanPath = vmlToSvgPath(vectorPath);
-      const parsed = SvgPath.parse(cleanPath);
-      const wHwpu = Math.max(10, Math.round(width * 100));
-      const hHwpu = Math.max(10, Math.round(height * 100));
-      vectorPoints = parsed.toHwpxPolygonPoints(wHwpu, hHwpu);
-      vectorSubpaths = parsed.toHwpxSubpathsWithClosed(wHwpu, hHwpu);
+      const parsed = SvgPath.fromVml(attrs["path"]);
+      const extent = parsed.getBounds();
+      const [originX, originY] = parseCoordPair(attrs.coordorigin);
+      const [coordW, coordH] = parseCoordPair(attrs.coordsize);
+      let space = extent;
+      if (coordW > 0 && coordH > 0 && width > 0 && height > 0) {
+        const minX = Math.min(originX, extent.minX);
+        const minY = Math.min(originY, extent.minY);
+        const maxX = Math.max(originX + coordW, extent.maxX);
+        const maxY = Math.max(originY + coordH, extent.maxY);
+        space = { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+        if (space.width > coordW || space.height > coordH) {
+          // Keep the full path in its original coordinate system. Both renderers
+          // already use originalBounds and clipBounds for a cropped vector.
+          originalBounds = {
+            x: x + (minX - originX) * width / coordW,
+            y: y + (minY - originY) * height / coordH,
+            width: space.width * width / coordW, height: space.height * height / coordH,
+          };
+          clipBounds = { x, y, width, height };
+        }
+      }
+      vectorPath = parsed.commands.length ? parsed.toVmlPath(1000, 1000, space) : attrs["path"];
+      const wHwpu = Math.max(10, Math.round((originalBounds?.width ?? width) * 100));
+      const hHwpu = Math.max(10, Math.round((originalBounds?.height ?? height) * 100));
+      vectorSubpaths = parsed.toHwpxSubpathsWithClosed(wHwpu, hHwpu, 6, space);
+      vectorPoints = vectorSubpaths.flatMap(subpath => subpath.points);
     }
 
     return {
@@ -674,14 +1311,772 @@ export class DocxCanvasParser {
       type,
       bounds: { x, y, width, height },
       zIndex,
+      rotation,
       style,
       innerPaddingPt,
       textRuns: hasText ? textRuns : undefined,
       paragraphAlign: align,
       verticalAlign,
       vectorPath,
+      originalBounds,
+      clipBounds,
       vectorPoints,
       vectorSubpaths,
     };
+  }
+
+  private extractRunsFromParagraphXml(
+    pXml: string,
+    paragraphStyle: PartialParagraphStyle,
+    styleSheet: WordStyleSheet
+  ): CanvasTextRun[] {
+    const out: CanvasTextRun[] = [];
+    const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
+    const runs = Array.from(pXml.matchAll(rRegex)).map((m) => m[0]);
+
+    for (const rXml of runs) {
+      const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|tab)\b[^>]*>/g;
+      let text = "";
+      let tokenMatch: RegExpExecArray | null;
+      let hasContent = false;
+      while ((tokenMatch = tokenRegex.exec(rXml)) !== null) {
+        hasContent = true;
+        if (tokenMatch[1] !== undefined) {
+          text += unescapeXmlEntities(tokenMatch[1]);
+        } else if (tokenMatch[0].startsWith("<w:tab")) {
+          text += "    ";
+        } else if (!tokenMatch[0].startsWith("<w:t") && !/w:type\s*=\s*["'](?:page|column)["']/i.test(tokenMatch[0])) {
+          text += "\n";
+        }
+      }
+
+      if (!hasContent || text.length === 0) continue;
+
+      const styleRef = rXml.match(/<w:rStyle\b[^>]*>/)?.[0];
+      const runStyle = styleRef && styleSheet.styles.get(parseXmlAttributes(styleRef)["w:val"]);
+      const inherited = runStyle ? { ...paragraphStyle, ...runStyle } : paragraphStyle;
+
+      const rFontsMatch = rXml.match(/<w:rFonts\b[\s\S]*?>/);
+      let fontFamily = inherited?.fontFamily || "Pretendard";
+      if (rFontsMatch) {
+        const fAttrs = parseXmlAttributes(rFontsMatch[0]);
+        fontFamily = fAttrs["w:eastAsia"] || fAttrs["w:ascii"] || fAttrs["w:hAnsi"] || fontFamily;
+      }
+
+      const szMatch = rXml.match(/<w:sz\b[\s\S]*?>/) || rXml.match(/<w:szCs\b[\s\S]*?>/);
+      let fontSizePt = inherited?.fontSizePt ?? 10;
+      if (szMatch) {
+        const szAttrs = parseXmlAttributes(szMatch[0]);
+        if (szAttrs["w:val"]) {
+          const parsedSz = parseInt(szAttrs["w:val"], 10) / 2;
+          if (!isNaN(parsedSz) && parsedSz > 0) fontSizePt = parsedSz;
+        }
+      }
+
+      const colorMatch = rXml.match(/<w:color\b[\s\S]*?>/);
+      let color = inherited?.color || "#000000";
+      if (colorMatch) {
+        const cAttrs = parseXmlAttributes(colorMatch[0]);
+        if (cAttrs["w:val"] && cAttrs["w:val"].toLowerCase() !== "auto") {
+          color = cAttrs["w:val"].startsWith("#") ? cAttrs["w:val"] : `#${cAttrs["w:val"]}`;
+        }
+      }
+
+      let letterSpacingPt: number | undefined;
+      const rSpMatch = rXml.match(/<w:spacing\b[^>]*w:val=[^>]*>/);
+      if (rSpMatch) {
+        const twips = parseInt(parseXmlAttributes(rSpMatch[0])["w:val"] || "", 10);
+        if (!isNaN(twips)) letterSpacingPt = Math.round((twips / 20) * 100) / 100;
+      }
+
+      const boldFlag = isWordToggleEnabled(rXml, "w:b");
+      const bold = boldFlag !== undefined ? boldFlag : Boolean(inherited?.bold);
+      const italicFlag = isWordToggleEnabled(rXml, "w:i");
+      const italic = italicFlag !== undefined ? italicFlag : Boolean(inherited?.italic);
+      const underline = isWordToggleEnabled(rXml, "w:u") ?? inherited.underline;
+      const strike = isWordToggleEnabled(rXml, "w:strike") ?? inherited.strike;
+
+      out.push({
+        text,
+        fontFamily,
+        fontSizePt,
+        fontWeight: bold ? 700 : 400,
+        italic: italic || undefined,
+        underline: underline || undefined,
+        strike: strike || undefined,
+        color,
+        lineHeightPt: inherited.lineHeightPt,
+        lineHeightRule: inherited?.lineHeightRule,
+        lineHeightPct: inherited?.lineHeightPct,
+        letterSpacingPt,
+      });
+    }
+
+    return out;
+  }
+
+  private resolveParagraphStyle(
+    pXml: string,
+    styleSheet: WordStyleSheet
+  ): PartialParagraphStyle {
+    const pPrXml = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
+    const pStyleTag = pPrXml.match(/<w:pStyle\b[\s\S]*?>/)?.[0];
+    const styleId = pStyleTag ? parseXmlAttributes(pStyleTag)["w:val"] : "";
+    const namedStyle = styleSheet.styles.get(styleId) ?? styleSheet.styles.get(styleSheet.defaultParagraphId ?? "");
+    const base: PartialParagraphStyle = { ...styleSheet.defaults, ...namedStyle };
+
+    const jc = resolveWordAlign(pPrXml);
+    if (jc) base.align = jc;
+    const spacing = parseParagraphSpacing(pPrXml);
+    return { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml) };
+  }
+
+  private layoutRunningContent(
+    blocks: BodyBlock[], page: CanvasPage, margin: Required<CanvasPadding>, kind: "header" | "footer",
+    running: RunningContent, styles: WordStyleSheet, numberingXml: string, images: Map<string, string>
+  ): CanvasElement[] {
+    const elements: CanvasElement[] = [];
+    const width = Math.max(24, page.bounds.width - margin.left - margin.right);
+    const numbering = new WordNumbering(numberingXml);
+    const spec = { width: page.bounds.width, height: page.bounds.height, margin };
+    const fixed = new Set<CanvasElement>();
+    let cursor = 0;
+    let bottom = 0;
+    for (const [i, block] of blocks.entries()) {
+      if (block.kind === "tbl") {
+        const table = this.parseNativeWordTable(block.xml, margin.left, width, cursor, 0, styles, numbering, i);
+        if (table) {
+          elements.push(table);
+          cursor += table.bounds.height;
+          bottom = cursor;
+        }
+        continue;
+      }
+      const paragraph = block.xml.replace(/<w:(drawing|pict)\b[^>]*>[\s\S]*?<\/w:\1>/g, "");
+      const style = this.resolveParagraphStyle(paragraph, styles);
+      const label = numbering.next(style);
+      const inline = block.xml.includes("<wp:inline");
+      if (!inline) {
+        const flow = this.parseFlowParagraph(paragraph, margin.left, width, cursor, 0, styles, page.pageNumber, i, label);
+        if (flow.element) {
+          elements.push(flow.element);
+          bottom = flow.element.bounds.y + flow.element.bounds.height;
+          cursor = bottom + flow.spaceAfterPt;
+        } else if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) {
+          cursor += flow.emptyAdvancePt;
+          bottom = cursor;
+        }
+      }
+      if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
+      const row: CanvasElement[] = [];
+      let pendingLabel = label;
+      for (const part of paragraphParts(block.xml)) {
+        if (part.kind === "drawing") {
+          const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i);
+          if (part.xml.includes("<wp:inline")) row.push(...pictures);
+          else for (const picture of pictures) {
+            elements.push(picture);
+            if (/<wp:positionV\b[^>]*relativeFrom=["'](?:page|margin|topMargin|bottomMargin)["']/.test(part.xml)) fixed.add(picture);
+          }
+        } else if (inline && part.kind === "text") {
+          const runs = this.extractRunsFromParagraphXml(part.xml, style, styles);
+          prependListLabel(runs, pendingLabel);
+          pendingLabel = undefined;
+          if (!runs.length) continue;
+          const w = Math.min(width, estimateSingleLineRunWidthPt(runs) + 4);
+          row.push({ id: "", type: "text", zIndex: 0, style: {}, textRuns: runs,
+            bounds: { x: 0, y: 0, width: w, height: estimateTextBlockHeightPt(runs, w, style.lineHeightPt) } });
+        }
+      }
+      if (row.length) {
+        const remaining = Math.max(0, width - row.reduce((w, e) => w + e.bounds.width, 0));
+        let x = margin.left + (style.align === "right" ? remaining : style.align === "center" ? remaining / 2 : 0);
+        const top = cursor + (style.spaceBeforePt ?? 0);
+        for (const element of row) {
+          element.bounds.x = x;
+          element.bounds.y = top;
+          x += element.bounds.width;
+        }
+        elements.push(...row);
+        bottom = top + Math.max(...row.map(e => e.bounds.height));
+        cursor = bottom + (style.spaceAfterPt ?? 0);
+      }
+    }
+    const offset = kind === "header" ? running.headerPt : page.bounds.height - running.footerPt - bottom;
+    for (const [index, element] of elements.entries()) {
+      element.id = kind + "_" + page.pageNumber + "_" + index;
+      if (!fixed.has(element)) element.bounds.y += offset;
+    }
+    return elements;
+  }
+
+  private parseFlowParagraph(
+    pXml: string,
+    marginLeftPt: number,
+    contentWidthPt: number,
+    cursorY: number,
+    zIndex: number,
+    styleSheet: WordStyleSheet,
+    pageNumber: number,
+    blockIdx: number,
+    listLabel?: WordListLabel
+  ): {
+    element: CanvasElement | null;
+    lines: ReturnType<typeof wordTextLines>;
+    spaceBeforePt: number;
+    spaceAfterPt: number;
+    emptyAdvancePt: number;
+  } {
+    const style = this.resolveParagraphStyle(pXml, styleSheet);
+    // Native flow with no inherited spacing uses the same single line as w:line="240".
+    if (!style.lineHeightRule && style.lineHeightPt === undefined) {
+      style.lineHeightRule = "auto";
+      style.lineHeightPct = 120;
+    }
+    const runs = this.extractRunsFromParagraphXml(pXml, style, styleSheet);
+    prependListLabel(runs, listLabel);
+    const spaceBeforePt = style.spaceBeforePt ?? 0;
+    const spaceAfterPt = style.spaceAfterPt ?? 0;
+
+    if (runs.length === 0) {
+      return {
+        element: null,
+        lines: [],
+        spaceBeforePt: 0,
+        spaceAfterPt: 0,
+        emptyAdvancePt: (style.fontSizePt || 10) * 1.1 + spaceAfterPt,
+      };
+    }
+
+    const pPrXml = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
+    const indent = parseXmlAttributes(pPrXml.match(/<w:ind\b[^>]*>/)?.[0] ?? "");
+    const left = Number(indent["w:start"] ?? indent["w:left"] ?? listLabel?.leftTwips ?? 0);
+    const hanging = listLabel ? Number(indent["w:hanging"] ?? listLabel.hangingTwips) : 0;
+    const indentLeftPt = Math.max(0, Math.min(contentWidthPt * 0.5, (left - hanging) / 20)) || 0;
+
+    const boxW = Math.max(24, contentWidthPt - indentLeftPt);
+    const lines = wordTextLines(runs, boxW);
+    const estH = wordTextHeight(lines);
+
+    return {
+      lines,
+      element: {
+        id: `flow_p_${pageNumber}_${blockIdx}`,
+        name: `Flow Paragraph ${blockIdx}`,
+        type: "text",
+        bounds: { x: marginLeftPt + indentLeftPt, y: cursorY + spaceBeforePt, width: boxW, height: estH },
+        zIndex,
+        style: {},
+        textRuns: runs,
+        paragraphAlign: style.align || "left",
+        verticalAlign: "top",
+        textAutoResize: "HEIGHT",
+      },
+      spaceBeforePt,
+      spaceAfterPt,
+      emptyAdvancePt: 0,
+    };
+  }
+
+  private parseDrawingElements(
+    pXml: string,
+    page: { width: number; height: number; margin: { left: number; right: number; top: number; bottom: number } },
+    cursorY: number,
+    relsMap: Map<string, string>,
+    zIndexBase: number,
+    blockIdx: number
+  ): CanvasElement[] {
+    const drawings = Array.from(pXml.matchAll(/<w:drawing\b[\s\S]*?<\/w:drawing>/g)).map((m) => m[0]);
+    const elements: CanvasElement[] = [];
+    const contentWidthPt = page.width - page.margin.left - page.margin.right;
+
+    for (let dIdx = 0; dIdx < drawings.length; dIdx++) {
+      const dXml = drawings[dIdx];
+      const blipMatch = dXml.match(/<a:blip\b[\s\S]*?>/);
+      if (!blipMatch) continue;
+      const blipAttrs = parseXmlAttributes(blipMatch[0]);
+      const rId = blipAttrs["r:embed"] || blipAttrs["r:link"];
+      if (!rId) continue;
+
+      const resId = relsMap.get(rId);
+      if (!resId) continue;
+
+      const extMatch = dXml.match(/<wp:extent\b[\s\S]*?>/);
+      let widthPt = 180;
+      let heightPt = 120;
+      if (extMatch) {
+        const extAttrs = parseXmlAttributes(extMatch[0]);
+        const cx = parseInt(extAttrs["cx"] || "0", 10);
+        const cy = parseInt(extAttrs["cy"] || "0", 10);
+        if (cx > 0) widthPt = Math.round((cx / 12700) * 100) / 100;
+        if (cy > 0) heightPt = Math.round((cy / 12700) * 100) / 100;
+      }
+
+      const anchorTag = dXml.match(/<wp:anchor\b[^>]*>/)?.[0];
+      if (!anchorTag && widthPt > contentWidthPt && contentWidthPt > 10) {
+        const ratio = contentWidthPt / widthPt;
+        widthPt = Math.round(contentWidthPt * 100) / 100;
+        heightPt = Math.round(heightPt * ratio * 100) / 100;
+      }
+
+      let imageCrop: CanvasElement["imageCrop"];
+      const srcRectMatch = dXml.match(/<a:srcRect\b[\s\S]*?>/);
+      if (srcRectMatch) {
+        const sr = parseXmlAttributes(srcRectMatch[0]);
+        const frac = (v?: string) => (v ? Math.max(0, Math.min(0.95, parseInt(v, 10) / 100000)) : 0);
+        const top = frac(sr["t"]);
+        const bottom = frac(sr["b"]);
+        const left = frac(sr["l"]);
+        const right = frac(sr["r"]);
+        if (top > 0 || bottom > 0 || left > 0 || right > 0) {
+          imageCrop = { top, bottom, left, right };
+        }
+      }
+
+      let xPt = page.margin.left;
+      let yPt = cursorY;
+      if (anchorTag) {
+        const h = dXml.match(/(<wp:positionH\b[^>]*>)([\s\S]*?)<\/wp:positionH>/);
+        const v = dXml.match(/(<wp:positionV\b[^>]*>)([\s\S]*?)<\/wp:positionV>/);
+        if (h) xPt = anchorPosition(h, page.width, page.margin.left, page.margin.right, widthPt, xPt);
+        if (v) yPt = anchorPosition(v, page.height, page.margin.top, page.margin.bottom, heightPt, yPt);
+      }
+
+      elements.push({
+        id: `drawing_img_${blockIdx}_${dIdx}`,
+        name: `Image ${resId}`,
+        type: "image",
+        bounds: { x: xPt, y: yPt, width: widthPt, height: heightPt },
+        zIndex: anchorTag && /^(1|true|on)$/i.test(parseXmlAttributes(anchorTag).behindDoc) ? 1 : zIndexBase + dIdx,
+        style: {},
+        imageRef: resId,
+        imageScaleMode: imageCrop ? "CROP" : "FIT",
+        imageCrop,
+      });
+    }
+
+    return elements;
+  }
+
+  private parseNativeWordTable(
+    tblXml: string,
+    marginLeftPt: number,
+    maxWidthPt: number,
+    cursorY: number,
+    zIndex: number,
+    styleSheet: WordStyleSheet,
+    numbering: WordNumbering,
+    blockIdx: number
+  ): CanvasElement | null {
+    const firstRow = tblXml.search(/<w:tr\b/);
+    if (firstRow < 0) return null;
+    const properties = tblXml.slice(0, firstRow);
+    const tblPrXml = properties.match(/<w:tblPr\b[\s\S]*?<\/w:tblPr>/)?.[0] || "";
+    const tblGridXml = properties.match(/<w:tblGrid\b[\s\S]*?<\/w:tblGrid>/)?.[0] || "";
+    const rtl = isWordToggleEnabled(tblPrXml, "w:bidiVisual") ?? false;
+    const tableMargins = tblPrXml.match(/<w:tblCellMar\b[^>]*>[\s\S]*?<\/w:tblCellMar>/)?.[0] ?? "";
+    const padding = { left: 5.4, right: 5.4, top: 0, bottom: 0, ...wordCellMargins(tableMargins, rtl) };
+
+    const rawColWidthsPt = Array.from(tblGridXml.matchAll(/<w:gridCol\b[\s\S]*?>/g))
+      .map((m) => Number(parseXmlAttributes(m[0])["w:w"] ?? 0) / 20);
+
+    const count = (properties: string, name: string, fallback: number) => {
+      const tag = properties.match(new RegExp("<w:" + name + "\\b[^>]*>"))?.[0] ?? "";
+      const n = Number(parseXmlAttributes(tag)["w:val"] ?? fallback);
+      return Number.isSafeInteger(n) && n >= fallback ? n : fallback;
+    };
+    const rows = outerWordElements(tblXml, /<\/?w:(tr)(?:\s[^>]*?)?\/?>/g).map(({ xml }) => {
+      const firstCell = xml.search(/<w:tc\b/);
+      const trPr = xml.slice(0, firstCell < 0 ? xml.length : firstCell);
+      const cells = outerWordElements(xml, /<\/?w:(tc)(?:\s[^>]*?)?\/?>/g).map(({ xml }) => {
+        const tcPr = xml.match(/^<w:tc\b[^>]*>\s*(<w:tcPr\b[^>]*\/>|<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>)/)?.[1] ?? "";
+        return { xml, tcPr, span: count(tcPr, "gridSpan", 1) };
+      });
+      return { trPr, before: count(trPr, "gridBefore", 0), after: count(trPr, "gridAfter", 0), cells };
+    });
+
+    let defaultBorderColor = "#CBD5E1";
+    let defaultBorderWidth = 0.75;
+    const tblBordersXml = tblPrXml.match(/<w:tblBorders\b[\s\S]*?<\/w:tblBorders>/)?.[0];
+    if (tblBordersXml) {
+      const sampleBorder =
+        tblBordersXml.match(/<w:(top|insideH|left)\b[\s\S]*?>/)?.[0] || "";
+      if (sampleBorder) {
+        const bAttrs = parseXmlAttributes(sampleBorder);
+        if (bAttrs["w:val"] === "none" || bAttrs["w:val"] === "nil") {
+          defaultBorderWidth = 0;
+        } else {
+          if (bAttrs["w:color"]) {
+            defaultBorderColor = bAttrs["w:color"].toLowerCase() === "auto" ? "#000000" : `#${bAttrs["w:color"]}`;
+          }
+          if (bAttrs["w:sz"]) {
+            const sz = parseInt(bAttrs["w:sz"], 10);
+            if (!isNaN(sz) && sz > 0) defaultBorderWidth = Math.max(0.5, sz / 8);
+          }
+        }
+      }
+    }
+
+    const colCount = rows.reduce((n, row) => Math.max(n, row.before + row.after +
+      row.cells.reduce((width, cell) => width + cell.span, 0)), rawColWidthsPt.length);
+    if (colCount === 0) return null;
+    // Reject an unrepresentable grid before allocating rectangular occupancy arrays in the renderers.
+    if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
+    const knownWidths = rawColWidthsPt.filter(w => Number.isFinite(w) && w > 0);
+    const typicalWidth = knownWidths.length ? knownWidths.reduce((a, b) => a + b, 0) / knownWidths.length : maxWidthPt / colCount;
+    const colWidthsPt = Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
+    const totalRawW = colWidthsPt.reduce((a, b) => a + b, 0);
+    if (totalRawW > maxWidthPt && totalRawW > 0) {
+      const ratio = maxWidthPt / totalRawW;
+      for (let i = 0; i < colWidthsPt.length; i++) {
+        colWidthsPt[i] = Math.round(colWidthsPt[i] * ratio * 100) / 100;
+      }
+    }
+
+    const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
+    const cells: CanvasTableCell[][] = [];
+    const rowHeightsPt: number[] = [];
+
+    for (const [r, row] of rows.entries()) {
+      const trPrXml = row.trPr;
+      const trHMatch = trPrXml.match(/<w:trHeight\b[\s\S]*?>/);
+      const explicitRowHPt = trHMatch
+        ? Math.max(0, parseInt(parseXmlAttributes(trHMatch[0])["w:val"] || "0", 10) / 20)
+        : 0;
+
+      const rowCells: CanvasTableCell[] = [];
+      let colCursor = row.before;
+      activeVMerge.fill(null, 0, colCursor);
+      let maxRowCellContentH = explicitRowHPt || 24;
+
+      for (const {xml: tcXml, tcPr: tcPrXml, span: colSpan} of row.cells) {
+        const vMergeMatch = tcPrXml.match(/<w:vMerge\b([^>]*)\/?>/);
+        const vMergeVal = vMergeMatch ? parseXmlAttributes(`<w:vMerge ${vMergeMatch[1]}>`)["w:val"] : undefined;
+        const isVMergeContinue = Boolean(vMergeMatch && vMergeVal !== "restart");
+
+        if (isVMergeContinue && activeVMerge[colCursor]?.col === colCursor &&
+          (activeVMerge[colCursor]?.colSpan ?? 1) === colSpan) {
+          const anchor = activeVMerge[colCursor]!;
+          anchor.rowSpan = (anchor.rowSpan || 1) + 1;
+          colCursor += colSpan;
+          continue;
+        }
+
+        let spannedW = 0;
+        for (let dc = 0; dc < colSpan && colCursor + dc < colCount; dc++) {
+          spannedW += colWidthsPt[colCursor + dc];
+        }
+
+        const shdMatch = tcPrXml.match(/<w:shd\b[\s\S]*?>/);
+        let backgroundColor: string | undefined;
+        if (shdMatch) {
+          const fill = parseXmlAttributes(shdMatch[0])["w:fill"];
+          if (fill && fill.toLowerCase() !== "auto") {
+            backgroundColor = fill.startsWith("#") ? fill : `#${fill}`;
+          }
+        }
+
+        let borderColor = defaultBorderColor;
+        let borderWidth = defaultBorderWidth;
+        const tcBordersXml = tcPrXml.match(/<w:tcBorders\b[\s\S]*?<\/w:tcBorders>/)?.[0];
+        if (tcBordersXml) {
+          const tb = tcBordersXml.match(/<w:(top|bottom|left|right)\b[\s\S]*?>/)?.[0];
+          if (tb) {
+            const ba = parseXmlAttributes(tb);
+            if (ba["w:val"] === "none" || ba["w:val"] === "nil") borderWidth = 0;
+            else {
+              if (ba["w:color"]) {
+                borderColor = ba["w:color"].toLowerCase() === "auto" ? "#000000" : `#${ba["w:color"]}`;
+              }
+              if (ba["w:sz"]) {
+                const sz = parseInt(ba["w:sz"], 10);
+                if (!isNaN(sz) && sz > 0) borderWidth = Math.max(0.5, sz / 8);
+              }
+            }
+          }
+        }
+
+        const vAlignMatch = tcPrXml.match(/<w:vAlign\b[\s\S]*?>/);
+        let verticalAlign: "top" | "center" | "bottom" = "top";
+        if (vAlignMatch) {
+          const va = parseXmlAttributes(vAlignMatch[0])["w:val"];
+          if (va === "top" || va === "bottom" || va === "center") verticalAlign = va;
+        }
+
+        const cellMargins = tcPrXml.match(/<w:tcMar\b[^>]*>[\s\S]*?<\/w:tcMar>/)?.[0] ?? "";
+        const insets = { ...padding, ...wordCellMargins(cellMargins, rtl) };
+        const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
+        const cellParagraphs: CanvasTextRun[][] = [];
+        const flatRuns: CanvasTextRun[] = [];
+        let cellAlign: "left" | "center" | "right" | "justify" = "left";
+        let estCellTextH = 0;
+
+        for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
+          const pXml = tcParaXmls[pIdx];
+          const pStyle = this.resolveParagraphStyle(pXml, styleSheet);
+          if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
+          const pRuns = this.extractRunsFromParagraphXml(pXml, pStyle, styleSheet);
+          prependListLabel(pRuns, numbering.next(pStyle));
+          cellParagraphs.push(pRuns);
+          if (pRuns.length > 0) {
+            if (flatRuns.length > 0) flatRuns[flatRuns.length - 1] = { ...flatRuns[flatRuns.length - 1], text: `${flatRuns[flatRuns.length - 1].text}\n` };
+            flatRuns.push(...pRuns);
+            estCellTextH += estimateTextBlockHeightPt(pRuns, Math.max(12, spannedW - insets.left - insets.right), pStyle.lineHeightPt);
+          } else {
+            estCellTextH += 12;
+          }
+        }
+
+        const neededCellH = Math.max(22, Math.ceil(estCellTextH + insets.top + insets.bottom));
+        if (!vMergeMatch) {
+          maxRowCellContentH = Math.max(maxRowCellContentH, neededCellH);
+        }
+
+        const cellObj: CanvasTableCell = {
+          row: r,
+          col: colCursor,
+          colSpan: colSpan > 1 ? colSpan : undefined,
+          rowSpan: undefined,
+          widthPt: Math.round(spannedW * 100) / 100,
+          heightPt: neededCellH,
+          innerPaddingPt: insets,
+          backgroundColor,
+          borderColor,
+          borderWidth,
+          textRuns: flatRuns,
+          paragraphs: cellParagraphs.length > 1 ? cellParagraphs : undefined,
+          align: cellAlign,
+          verticalAlign,
+        };
+
+        rowCells.push(cellObj);
+        for (let dc = 0; dc < colSpan && colCursor + dc < colCount; dc++) {
+          activeVMerge[colCursor + dc] = vMergeVal === "restart" ? cellObj : null;
+        }
+        colCursor += colSpan;
+      }
+
+      activeVMerge.fill(null, colCursor);
+      const fixedHeight = trHMatch && parseXmlAttributes(trHMatch[0])["w:hRule"] === "exact";
+      rowHeightsPt.push(fixedHeight && explicitRowHPt > 0 ? explicitRowHPt : maxRowCellContentH);
+      cells.push(rowCells);
+    }
+
+    // Backfill heightPt for each cell (summing rowHeights across its rowSpan)
+    for (let r = 0; r < cells.length; r++) {
+      for (const cell of cells[r]) {
+        const rs = cell.rowSpan || 1;
+        let hSum = 0;
+        for (let dr = 0; dr < rs && r + dr < rowHeightsPt.length; dr++) {
+          hSum += rowHeightsPt[r + dr];
+        }
+        cell.heightPt = Math.round(hSum * 100) / 100;
+      }
+    }
+
+    const tableTotalW = Math.round(colWidthsPt.reduce((a, b) => a + b, 0) * 100) / 100;
+    const tableTotalH = Math.round(rowHeightsPt.reduce((a, b) => a + b, 0) * 100) / 100;
+    const tblAlign = resolveWordAlign(tblPrXml) || "left";
+    let tableX = marginLeftPt;
+    if (tblAlign === "center" && tableTotalW < maxWidthPt) {
+      tableX = marginLeftPt + (maxWidthPt - tableTotalW) / 2;
+    } else if (tblAlign === "right" && tableTotalW < maxWidthPt) {
+      tableX = marginLeftPt + (maxWidthPt - tableTotalW);
+    }
+
+    const firstBodyRow = rows.findIndex(row => !isWordToggleEnabled(row.trPr, "w:tblHeader"));
+    const tableData: CanvasTableData = {
+      rowCount: cells.length,
+      headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
+      colCount,
+      colWidthsPt,
+      rowHeightsPt,
+      cells,
+    };
+
+    return {
+      id: `flow_tbl_${blockIdx}`,
+      name: `Table ${blockIdx}`,
+      type: "table",
+      bounds: { x: tableX, y: cursorY, width: tableTotalW, height: tableTotalH },
+      zIndex,
+      style: { strokeColor: defaultBorderColor, strokeWidth: defaultBorderWidth },
+      tableData,
+    };
+  }
+
+  private reconstructVmlTables(elements: CanvasElement[]): CanvasElement[] {
+    const groups = new Map<string, Array<{ idx: number; elem: CanvasElement }>>();
+    const cellIdPattern = /^(.+)_c_(\d+)_(\d+)$/;
+
+    elements.forEach((el, idx) => {
+      const m = el.id.match(cellIdPattern);
+      if (!m) return;
+      const tableId = m[1];
+      if (!groups.has(tableId)) groups.set(tableId, []);
+      groups.get(tableId)!.push({ idx, elem: el });
+    });
+
+    const consumedIndices = new Set<number>();
+    const tableElements: CanvasElement[] = [];
+
+    for (const [tableId, members] of groups.entries()) {
+      if (members.length < 2) continue;
+
+      const clusterEdges = (vals: number[]): number[] => {
+        const sorted = [...vals].sort((a, b) => a - b);
+        const edges: number[] = [];
+        for (const v of sorted) {
+          if (edges.length === 0 || Math.abs(v - edges[edges.length - 1]) > 0.75) {
+            edges.push(Math.round(v * 100) / 100);
+          }
+        }
+        return edges;
+      };
+
+      const colLeftEdges = clusterEdges(members.map((m) => m.elem.bounds.x));
+      const rowTopEdges = clusterEdges(members.map((m) => m.elem.bounds.y));
+      if (colLeftEdges.length === 0 || rowTopEdges.length === 0) continue;
+
+      const lastColX = colLeftEdges[colLeftEdges.length - 1];
+      const maxRight = Math.max(
+        ...members
+          .filter((m) => Math.abs(m.elem.bounds.x - lastColX) <= 1.0)
+          .map((m) => m.elem.bounds.x + m.elem.bounds.width),
+        lastColX + 10
+      );
+      const lastRowY = rowTopEdges[rowTopEdges.length - 1];
+      const maxBottom = Math.max(
+        ...members
+          .filter((m) => Math.abs(m.elem.bounds.y - lastRowY) <= 1.0)
+          .map((m) => m.elem.bounds.y + m.elem.bounds.height),
+        lastRowY + 10
+      );
+
+      const colEdges = [...colLeftEdges, Math.round(maxRight * 100) / 100];
+      const rowEdges = [...rowTopEdges, Math.round(maxBottom * 100) / 100];
+
+      const colCount = colEdges.length - 1;
+      const rowCount = rowEdges.length - 1;
+      const colWidthsPt = Array.from({ length: colCount }, (_, c) =>
+        Math.max(1, Math.round((colEdges[c + 1] - colEdges[c]) * 100) / 100)
+      );
+      const rowHeightsPt = Array.from({ length: rowCount }, (_, r) =>
+        Math.max(1, Math.round((rowEdges[r + 1] - rowEdges[r]) * 100) / 100)
+      );
+
+      const nearestEdgeIndex = (val: number, edges: number[]): number => {
+        let best = 0;
+        let bestDist = Infinity;
+        for (let i = 0; i < edges.length - 1; i++) {
+          const d = Math.abs(edges[i] - val);
+          if (d < bestDist) {
+            bestDist = d;
+            best = i;
+          }
+        }
+        return best;
+      };
+
+      const rowsBucket: CanvasTableCell[][] = Array.from({ length: rowCount }, () => []);
+      const occupied: boolean[][] = Array.from({ length: rowCount }, () => Array(colCount).fill(false));
+      let minZ = Infinity;
+      let fallbackName = `Table ${tableId}`;
+
+      for (const { idx, elem } of members) {
+        consumedIndices.add(idx);
+        minZ = Math.min(minZ, elem.zIndex);
+        if (elem.name) {
+          const nMatch = elem.name.match(/^(.*?)_Cell_\d+_\d+$/);
+          if (nMatch?.[1]) fallbackName = nMatch[1];
+        }
+
+        const cStart = nearestEdgeIndex(elem.bounds.x, colEdges);
+        const rStart = nearestEdgeIndex(elem.bounds.y, rowEdges);
+        if (occupied[rStart][cStart]) continue;
+
+        let colSpan = 1;
+        const elemRight = elem.bounds.x + elem.bounds.width;
+        while (
+          cStart + colSpan < colCount &&
+          elemRight > colEdges[cStart + colSpan] + colWidthsPt[cStart + colSpan] * 0.45
+        ) {
+          colSpan++;
+        }
+
+        let rowSpan = 1;
+        const elemBottom = elem.bounds.y + elem.bounds.height;
+        while (
+          rStart + rowSpan < rowCount &&
+          elemBottom > rowEdges[rStart + rowSpan] + rowHeightsPt[rStart + rowSpan] * 0.45
+        ) {
+          rowSpan++;
+        }
+        for (let dr = 0; dr < rowSpan && rStart + dr < rowCount; dr++) {
+          for (let dc = 0; dc < colSpan && cStart + dc < colCount; dc++) {
+            occupied[rStart + dr][cStart + dc] = true;
+          }
+        }
+
+        // Split multi-line runs cleanly on \n for HWPX cell paragraphs
+        const cellParagraphs: CanvasTextRun[][] = [[]];
+        for (const run of elem.textRuns || []) {
+          const lines = run.text.split(/\r\n|\r|\n/);
+          for (let i = 0; i < lines.length; i++) {
+            if (i > 0) cellParagraphs.push([]);
+            if (lines[i].length > 0 || lines.length === 1) {
+              cellParagraphs[cellParagraphs.length - 1].push({ ...run, text: lines[i] });
+            }
+          }
+        }
+        const nonEmptyParas = cellParagraphs.filter((p) => p.length > 0);
+
+        rowsBucket[rStart].push({
+          row: rStart,
+          col: cStart,
+          colSpan: colSpan > 1 ? colSpan : undefined,
+          rowSpan: rowSpan > 1 ? rowSpan : undefined,
+          widthPt: Math.round(elem.bounds.width * 100) / 100,
+          heightPt: Math.round(elem.bounds.height * 100) / 100,
+          innerPaddingPt: elem.innerPaddingPt,
+          backgroundColor: elem.style.fillColor,
+          borderColor: elem.style.strokeColor,
+          borderWidth: elem.style.strokeWidth !== undefined ? elem.style.strokeWidth : 0,
+          textRuns: elem.textRuns || [],
+          paragraphs: nonEmptyParas.length > 1 ? nonEmptyParas : undefined,
+          align: elem.paragraphAlign || "left",
+          verticalAlign: elem.verticalAlign || (rStart === 0 ? "center" : "top"),
+        });
+      }
+
+      for (const row of rowsBucket) {
+        row.sort((a, b) => a.col - b.col);
+      }
+
+      tableElements.push({
+        id: tableId,
+        name: fallbackName,
+        type: "table",
+        bounds: {
+          x: colEdges[0],
+          y: rowEdges[0],
+          width: Math.round((colEdges[colEdges.length - 1] - colEdges[0]) * 100) / 100,
+          height: Math.round((rowEdges[rowEdges.length - 1] - rowEdges[0]) * 100) / 100,
+        },
+        zIndex: minZ === Infinity ? 1 : minZ,
+        style: {},
+        tableData: {
+          rowCount,
+          colCount,
+          colWidthsPt,
+          rowHeightsPt,
+          cells: rowsBucket,
+        },
+      });
+    }
+
+    const result = elements.filter((_, idx) => !consumedIndices.has(idx));
+    result.push(...tableElements);
+    return result;
   }
 }

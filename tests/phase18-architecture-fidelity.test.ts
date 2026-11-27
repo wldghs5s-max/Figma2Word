@@ -191,8 +191,8 @@ describe("Phase 18: Architecture Hardening & Real-World Fidelity Suite", () => {
       const headerXml = await hwpxZip.file("Contents/header.xml")!.async("string");
       const secXml = await hwpxZip.file("Contents/section0.xml")!.async("string");
 
-      // HWPX custom paraPr with FIXED 1800 HWPUNIT lineSpacing
-      expect(headerXml).toContain('<hh:lineSpacing type="FIXED" value="1800" unit="HWPUNIT"/>');
+      // HWPX custom paraPr: FIXED lineSpacing uses 1/200 pt (pt * 200) in Hancom OWPML (verified in HwpViewer 13.0)
+      expect(headerXml).toContain('<hh:lineSpacing type="FIXED" value="3600" unit="HWPUNIT"/>');
       // HWPX charPr with underline, strikeout, and -5% letter spacing (-0.6 / 12 = -5%)
       expect(headerXml).toContain('<hh:underline type="BOTTOM" shape="SOLID"');
       expect(headerXml).toContain('<hh:strikeout shape="CONTINUOUS"');

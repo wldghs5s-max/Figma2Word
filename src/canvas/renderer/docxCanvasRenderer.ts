@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -54,6 +55,143 @@ export function resolveEastAsiaFont(fontFamily?: string): { ascii: string; eastA
     return { ascii: f, eastAsia: f };
   }
   return { ascii: f, eastAsia: "맑은 고딕" };
+}
+
+const EAST_ASIAN_CHAR_REGEX = /[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3\u4E00-\u9FFF]/;
+
+/**
+ * Returns true when `resolveEastAsiaFont` maps East Asian text to a substituted font
+ * rather than preserving the declared Figma font family verbatim.
+ */
+export function isEastAsiaFontSubstituted(fontFamily?: string): boolean {
+  const { eastAsia } = resolveEastAsiaFont(fontFamily);
+  if (!fontFamily || !fontFamily.trim()) return true;
+  return eastAsia !== fontFamily.trim();
+}
+
+/**
+ * Returns true when an individual run contains East Asian characters whose rendered
+ * `w:eastAsia` font undergoes fallback substitution in Word.
+ */
+export function doesRunNeedEastAsiaScale(run: { text?: string; fontFamily?: string }): boolean {
+  return Boolean(
+    run.text &&
+      EAST_ASIAN_CHAR_REGEX.test(run.text) &&
+      isEastAsiaFontSubstituted(run.fontFamily)
+  );
+}
+
+/**
+ * Estimates single-line rendered width (in pt) under Windows Malgun Gothic fallback metrics
+ * at the exact half-point quantized font size emitted to Word XML.
+ */
+export function estimateWordMalgunLineWidthPt(
+  runs: Array<{ text: string; fontSizeHalfPt: number; fontWeight?: number; letterSpacingPt?: number }>
+): number {
+  let widthPt = 0;
+  for (const run of runs) {
+    if (!run.text) continue;
+    const fsPt = run.fontSizeHalfPt / 2;
+    const isBold = (run.fontWeight || 400) >= 600;
+    const lsPt = run.letterSpacingPt || 0;
+    for (let i = 0; i < run.text.length; i++) {
+      const ch = run.text[i];
+      const code = ch.charCodeAt(0);
+      let em = 0.65;
+      if (
+        (code >= 0x1100 && code <= 0x11ff) ||
+        (code >= 0x3130 && code <= 0x318f) ||
+        (code >= 0xac00 && code <= 0xd7a3) ||
+        (code >= 0x4e00 && code <= 0x9fff)
+      ) {
+        em = 1.0;
+      } else if (ch === " ") {
+        em = 0.352;
+      } else if (code >= 48 && code <= 57) {
+        em = isBold ? 0.579 : 0.551;
+      } else if (ch === ">" || ch === "<" || ch === "~" || ch === "+" || ch === "=") {
+        em = isBold ? 0.719 : 0.701;
+      } else if (ch === "%") {
+        em = isBold ? 0.876 : 0.836;
+      } else if (ch === "›" || ch === "‹" || ch === "(" || ch === ")" || ch === "[" || ch === "]") {
+        em = isBold ? 0.358 : 0.315;
+      } else if (ch === "/" || ch === "-") {
+        em = isBold ? 0.43 : 0.40;
+      } else if (ch === "·" || ch === "." || ch === "," || ch === ":" || ch === ";" || ch === "!" || ch === "|") {
+        em = isBold ? 0.262 : 0.219;
+      } else if (code >= 65 && code <= 90) {
+        em = ch === "M" || ch === "W" ? 0.92 : isBold ? 0.70 : 0.67;
+      } else if (code >= 97 && code <= 122) {
+        em = isBold ? 0.55 : 0.53;
+      } else if (code > 0x2000) {
+        em = 0.95;
+      }
+      widthPt += fsPt * em + lsPt;
+    }
+  }
+  return widthPt;
+}
+
+/**
+ * Computes an OpenXML horizontal glyph scale percentage (<w:w w:val="..."/>) in [85..100]
+ * when CJK font substitution (e.g. Inter -> 맑은 고딕) and half-point rounding cause a
+ * single-line label or tight cell to overflow its Figma bounding width.
+ */
+export function computeEastAsiaTextScalePct(
+  elem: CanvasElement,
+  isSingleLine: boolean,
+  hasHardNewline: boolean,
+  hasStroke: boolean,
+  isTableCell: boolean
+): number {
+  const runs = elem.textRuns;
+  if (!runs || runs.length === 0 || elem.bounds.width <= 0) return 100;
+
+  // Exclude explicit newlines unconditionally, including WIDTH_AND_HEIGHT text boxes.
+  if (hasHardNewline) return 100;
+
+  // Only scale when at least one run has East Asian glyphs whose font actually substitutes.
+  if (!runs.some(doesRunNeedEastAsiaScale)) return 100;
+
+  const isAutoWidth = elem.textAutoResize === "WIDTH_AND_HEIGHT" && elem.singleLine !== false;
+  const isEligible = isAutoWidth || isSingleLine;
+  if (!isEligible) return 100;
+
+  const pad = elem.innerPaddingPt || {};
+  const padLeft = pad.left ?? 0;
+  const padRight = pad.right ?? 0;
+  const borderConsume = isTableCell && hasStroke ? (elem.style?.strokeWidth || 1) + 1.0 : 0;
+  const availW = Math.max(1, elem.bounds.width - padLeft - padRight - borderConsume);
+
+  type MeasuredRun = { text: string; fontSizeHalfPt: number; fontWeight?: number; letterSpacingPt?: number };
+  const allLineRuns: MeasuredRun[] = [];
+  const scalableLineRuns: MeasuredRun[] = [];
+  for (const r of runs) {
+    if (!r.text) continue;
+    const entry: MeasuredRun = {
+      text: r.text,
+      fontSizeHalfPt: Math.round((r.fontSizePt || 10) * 2),
+      fontWeight: r.fontWeight,
+      letterSpacingPt: r.letterSpacingPt,
+    };
+    allLineRuns.push(entry);
+    if (doesRunNeedEastAsiaScale(r)) {
+      scalableLineRuns.push(entry);
+    }
+  }
+
+  const totalLineW = estimateWordMalgunLineWidthPt(allLineRuns);
+  if (totalLineW <= availW + 0.15) return 100;
+
+  // Preserve intentional auto-wrapped multi-line fixed-width paragraphs/cells
+  if (!isAutoWidth && totalLineW > availW * 1.25) return 100;
+
+  const scalableLineW = estimateWordMalgunLineWidthPt(scalableLineRuns);
+  if (scalableLineW <= 0) return 100;
+  const fixedLineW = Math.max(0, totalLineW - scalableLineW);
+  const targetScale = (availW - fixedLineW) / scalableLineW;
+
+  return Math.max(85, Math.min(99, Math.floor(targetScale * 100)));
 }
 
 /**
@@ -303,24 +441,18 @@ export class DocxCanvasRenderer {
   }
 
   private buildContentTypesXml(doc: CanvasDocument): string {
-    const mediaExtensions = new Set<string>(["png", "jpeg", "jpg"]);
-    let defaultEntries = "";
-    for (const ext of mediaExtensions) {
-      const mime = ext === "png" ? "image/png" : "image/jpeg";
-      defaultEntries += `<Default Extension="${ext}" ContentType="${mime}"/>`;
-    }
-
+    const mediaTypes = new Map([["png", "image/png"], ["jpeg", "image/jpeg"], ["jpg", "image/jpeg"]]);
     let overrideEntries = "";
     for (const [resId, res] of Object.entries(doc.resources || {})) {
-      const extIdx = resId.lastIndexOf(".");
-      const hasExt = extIdx !== -1 && extIdx > 0;
-      if (!hasExt) {
-        let mime = res.mimeType || "image/png";
-        if (mime.includes("jpeg") || mime.includes("jpg")) mime = "image/jpeg";
-        else if (mime.includes("png")) mime = "image/png";
-        overrideEntries += `\n  <Override PartName="/word/media/${resId}" ContentType="${mime}"/>`;
+      const ext = resId.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();
+      const { mimeType } = imageFormat(res.data, res.mimeType, res.name);
+      if (ext && ext !== "xml" && ext !== "rels" && (!mediaTypes.has(ext) || mediaTypes.get(ext) === mimeType)) {
+        mediaTypes.set(ext, mimeType);
+      } else {
+        overrideEntries += `\n  <Override PartName="/word/media/${escapeXml(resId)}" ContentType="${mimeType}"/>`;
       }
     }
+    const defaultEntries = [...mediaTypes].map(([ext, mime]) => `<Default Extension="${ext}" ContentType="${mime}"/>`).join("");
 
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -406,7 +538,7 @@ export class DocxCanvasRenderer {
   <Relationship Id="rIdSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>`;
 
     for (const [resId, rId] of imageRelMap.entries()) {
-      rels += `\n  <Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${resId}"/>`;
+      rels += `\n  <Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${escapeXml(resId)}"/>`;
     }
 
     rels += "\n</Relationships>";
@@ -602,7 +734,8 @@ export class DocxCanvasRenderer {
     elemIdx: number,
     elem: CanvasElement,
     imageRelMap: Map<string, string>,
-    resources?: Record<string, CanvasResource>
+    resources?: Record<string, CanvasResource>,
+    isTableCell: boolean = false
   ): string {
     const shapeId = `s_${pageIdx}_${elemIdx}`;
     const { x, y, width, height } = elem.bounds;
@@ -714,9 +847,10 @@ export class DocxCanvasRenderer {
       let subIdx = 0;
 
       for (let r = 0; r < rowCount; r++) {
+        const cellsByColumn = new Map(td.cells[r]?.map((cell, i) => [cell.col ?? i, cell]));
         for (let c = 0; c < colCount; c++) {
           if (occupied[r][c]) continue;
-          const cell = td.cells[r]?.find((cellItem) => cellItem.col === c) || td.cells[r]?.[c];
+          const cell = cellsByColumn.get(c);
           if (!cell) continue;
 
           const colSpan = Math.max(1, cell.colSpan || 1);
@@ -742,6 +876,21 @@ export class DocxCanvasRenderer {
                 )
               : cell.textRuns;
 
+          const hasMultiParagraphCell = Boolean(cell.paragraphs && cell.paragraphs.length > 1);
+          const maxCellFontPt = (cellTextRuns || []).reduce(
+            (max, tr) => Math.max(max, tr.fontSizePt || 10),
+            0
+          );
+          const hasTightSingleCellHeight = Boolean(
+            cell.heightPt > 0 && maxCellFontPt > 0 && cell.heightPt <= maxCellFontPt * 1.6
+          );
+          // Withhold cell scaling unless single-line intent is verifiable from source/IR.
+          const cellSingleLine =
+            !hasMultiParagraphCell &&
+            (cell.singleLine === true ||
+              (cell.singleLine !== false &&
+                (cell.textAutoResize === "WIDTH_AND_HEIGHT" || hasTightSingleCellHeight)));
+
           const cellElem: CanvasElement = {
             id: `${elem.id}_c_${r}_${c}`,
             name: `${elem.name || "Table"}_Cell_${r}_${c}`,
@@ -754,10 +903,13 @@ export class DocxCanvasRenderer {
               strokeWidth: cell.borderWidth !== undefined ? cell.borderWidth : 1,
             },
             textRuns: cellTextRuns,
+            innerPaddingPt: cell.innerPaddingPt,
+            textAutoResize: !hasMultiParagraphCell ? cell.textAutoResize : undefined,
+            singleLine: cellSingleLine,
             paragraphAlign: cell.align,
             verticalAlign: cell.verticalAlign || (r === 0 ? "center" : "top"),
           };
-          renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, resources));
+          renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, resources, true));
           subIdx++;
         }
       }
@@ -906,40 +1058,7 @@ export class DocxCanvasRenderer {
       let imgBoxH = height;
 
       const res = resources && elem.imageRef ? resources[elem.imageRef] : undefined;
-      let imgW = 0;
-      let imgH = 0;
-      if (res && res.data && res.data.length > 24) {
-        const d = res.data;
-        const readU32 = (off: number) =>
-          ((d[off] << 24) >>> 0) + (d[off + 1] << 16) + (d[off + 2] << 8) + d[off + 3];
-        const readU16 = (off: number) =>
-          (d[off] << 8) | d[off + 1];
-
-        // PNG check: 89 50 4E 47
-        if (
-          d[0] === 0x89 &&
-          d[1] === 0x50 &&
-          d[2] === 0x4e &&
-          d[3] === 0x47
-        ) {
-          imgW = readU32(16);
-          imgH = readU32(20);
-        } else if (d[0] === 0xff && d[1] === 0xd8) {
-          // Basic JPEG SOF0/SOF2 marker parser
-          let offset = 2;
-          while (offset < d.length - 8) {
-            const marker = readU16(offset);
-            offset += 2;
-            if (marker === 0xffc0 || marker === 0xffc2) {
-              imgH = readU16(offset + 3);
-              imgW = readU16(offset + 5);
-              break;
-            }
-            const len = readU16(offset);
-            offset += len;
-          }
-        }
-      }
+      const { width: imgW, height: imgH } = imageDimensions(res?.data);
 
       let clipCropTop = 0;
       let clipCropBottom = 0;
@@ -1223,6 +1342,39 @@ export class DocxCanvasRenderer {
     let textboxContentXml = "";
     if (isText && elem.textRuns) {
       const jcVal = elem.paragraphAlign || "left";
+      const pad = elem.innerPaddingPt || {};
+      const padTop = pad.top ?? 0;
+      const padRight = pad.right ?? 0;
+      const padBottom = pad.bottom ?? 0;
+      const padLeft = pad.left ?? 0;
+      const insetAttr = `inset="${padLeft.toFixed(2)}pt,${padTop.toFixed(2)}pt,${padRight.toFixed(2)}pt,${padBottom.toFixed(2)}pt"`;
+
+      const firstLineHeight = elem.textRuns.find((r) => r.lineHeightPt)?.lineHeightPt;
+      const maxFontSize = Math.max(...elem.textRuns.map((r) => r.fontSizePt || 12));
+      const isPureText = elem.type === "text" && !hasFill && !hasStroke;
+
+      const hasHardNewline = elem.textRuns.some((r) => r.text && /[\r\n]/.test(r.text));
+      const isSingleLine = Boolean(
+        !hasHardNewline &&
+        (elem.singleLine === true ||
+          (elem.singleLine !== false &&
+            (elem.textAutoResize === "WIDTH_AND_HEIGHT" ||
+              (elem.bounds.height > 0 &&
+                firstLineHeight &&
+                elem.bounds.height <= firstLineHeight * 1.45) ||
+              (elem.bounds.height > 0 &&
+                maxFontSize &&
+                elem.bounds.height <= maxFontSize * 1.6))))
+      );
+
+      const textScalePct = computeEastAsiaTextScalePct(
+        elem,
+        isSingleLine,
+        hasHardNewline,
+        hasStroke,
+        isTableCell
+      );
+
       const runsXml: string[] = [];
 
       for (const run of elem.textRuns) {
@@ -1242,6 +1394,10 @@ export class DocxCanvasRenderer {
             : 0;
         const letterSpacingXml =
           letterSpacingTwips !== 0 ? `<w:spacing w:val="${letterSpacingTwips}"/>` : "";
+        const textScaleXml =
+          textScalePct < 100 && doesRunNeedEastAsiaScale(run)
+            ? `<w:w w:val="${textScalePct}"/>`
+            : "";
 
         const lines = run.text.split(/\r\n|\r|\n/);
         const textParts = lines.map((l) => `<w:t xml:space="preserve">${escapeXml(l)}</w:t>`);
@@ -1254,6 +1410,7 @@ export class DocxCanvasRenderer {
     <w:szCs w:val="${fontSizeHalfPt}"/>
     <w:color w:val="${colorHex}"/>
     ${letterSpacingXml}
+    ${textScaleXml}
     ${boldXml}
     ${italicXml}
     ${uXml}
@@ -1262,17 +1419,6 @@ export class DocxCanvasRenderer {
   ${textXml}
 </w:r>`);
       }
-
-      const pad = elem.innerPaddingPt || {};
-      const padTop = pad.top ?? 0;
-      const padRight = pad.right ?? 0;
-      const padBottom = pad.bottom ?? 0;
-      const padLeft = pad.left ?? 0;
-      const insetAttr = `inset="${padLeft.toFixed(2)}pt,${padTop.toFixed(2)}pt,${padRight.toFixed(2)}pt,${padBottom.toFixed(2)}pt"`;
-
-      const firstLineHeight = elem.textRuns.find((r) => r.lineHeightPt)?.lineHeightPt;
-      const maxFontSize = Math.max(...elem.textRuns.map((r) => r.fontSizePt || 12));
-      const isPureText = elem.type === "text" && !hasFill && !hasStroke;
 
       // Auto-fit height for pure text elements (or elements with auto-resize), fixed height for cards/buttons
       // For vertically centered elements (v-text-anchor:middle), keep fixed height so Word anchors to middle
@@ -1285,17 +1431,6 @@ export class DocxCanvasRenderer {
         shouldFitHeight && !hasFill && !hasStroke
           ? "mso-fit-shape-to-text:t"
           : "mso-fit-shape-to-text:f";
-
-      const hasHardNewline = elem.textRuns.some((r) => r.text && /[\r\n]/.test(r.text));
-      const isSingleLine =
-        !hasHardNewline &&
-        (elem.textAutoResize === "WIDTH_AND_HEIGHT" ||
-          (elem.bounds.height > 0 &&
-            firstLineHeight &&
-            elem.bounds.height <= firstLineHeight * 1.45) ||
-          (elem.bounds.height > 0 &&
-            maxFontSize &&
-            elem.bounds.height <= maxFontSize * 1.6));
 
       const isTightLine = !!(firstLineHeight && firstLineHeight < maxFontSize * 1.25);
       const isVerticallyCenteredSingleLine = elem.verticalAlign === "center" && isSingleLine;

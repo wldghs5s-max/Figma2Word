@@ -226,13 +226,13 @@ describe("Phase 24: HWPX Layout Engine Integrity & Verification Suite", () => {
       return ls && getAttribute(ls, "type") === "FIXED";
     });
 
-    // Multiline element with lineHeightPt 14.62 should generate FIXED 1462 HWPUNIT
+    // Multiline element with lineHeightPt 14.62 should generate FIXED 2924 HWPUNIT (pt * 200 in Hancom OWPML)
     expect(fixedLinespacings.length).toBeGreaterThanOrEqual(1);
-    const fixed1462 = fixedLinespacings.find((p) => {
+    const fixed2924 = fixedLinespacings.find((p) => {
       const ls = findDescendants(p, (n) => n.name.endsWith("lineSpacing"))[0];
-      return ls && getAttribute(ls, "value") === "1462";
+      return ls && getAttribute(ls, "value") === "2924";
     });
-    expect(fixed1462).toBeDefined();
+    expect(fixed2924).toBeDefined();
   });
 
   // 9. Parser coordinate transformation tracking

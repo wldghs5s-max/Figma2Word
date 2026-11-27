@@ -1,3 +1,4 @@
+import { figmaTextRuns } from "./figmaTextRuns.js";
 import {
   CanvasBounds,
   CanvasTableCell,
@@ -45,87 +46,104 @@ function figmaColorToHex(c?: FigmaColor): string {
   return `${r}${g}${b}`.toUpperCase();
 }
 
-/**
- * Recursively collects all text runs from a cell node.
- */
-function extractCellTextRuns(node: FigmaNode, scale: number): CanvasTextRun[] {
-  const runs: CanvasTextRun[] = [];
-
-  const visit = (n: FigmaNode) => {
-    if (n.visible === false) return;
-    if (n.type === "TEXT" && n.characters) {
-      const fs = (n.style?.fontSize || 12) * scale;
-      const lh = n.style?.lineHeightPx ? n.style.lineHeightPx * scale : undefined;
-      const ls = n.style?.letterSpacing ? n.style.letterSpacing * scale : undefined;
-      const fwRaw = n.style?.fontWeight;
-      let fw = 400;
-      if (typeof fwRaw === "number") fw = fwRaw;
-      else if (typeof fwRaw === "string") {
-        if (fwRaw.toLowerCase() === "bold") fw = 700;
-        else {
-          const parsed = parseInt(fwRaw, 10);
-          if (!isNaN(parsed)) fw = parsed;
-        }
-      }
-      const italic = n.style?.italic || false;
-      const underline = (n.style as any)?.textDecoration === "UNDERLINE";
-      const strike = (n.style as any)?.textDecoration === "STRIKETHROUGH";
-
-      let color = "000000";
-      if (n.fills && n.fills.length > 0) {
-        const solid = n.fills.find((f: any) => f.type === "SOLID" && f.visible !== false);
-        if (solid && solid.color) {
-          color = figmaColorToHex(solid.color);
-        }
-      }
-
-      runs.push({
-        text: n.characters,
-        fontFamily: n.style?.fontFamily || "맑은 고딕",
-        fontSizePt: Math.round(fs * 10) / 10,
-        fontWeight: fw,
-        italic,
-        underline,
-        strike,
-        color: `#${color}`,
-        lineHeightPt: lh ? Math.round(lh * 10) / 10 : undefined,
-        letterSpacingPt: ls ? Math.round(ls * 100) / 100 : undefined,
-      });
-    }
-
-    if (n.children) {
-      for (const child of n.children) {
-        visit(child);
-      }
-    }
-  };
-
-  visit(node);
-  return runs;
+/** Detection counts text nodes independently of the number of style changes in each cell. */
+function cellTextNodes(node: FigmaNode): string[] {
+  if (node.visible === false) return [];
+  if (node.type === "TEXT") return node.characters ? [node.characters] : [];
+  return node.children?.flatMap(cellTextNodes) ?? [];
 }
 
 /**
  * Recursively collects paragraphs of text runs from a cell node.
  */
 function extractCellParagraphs(node: FigmaNode, scale: number): CanvasTextRun[][] {
+  if (node.visible === false) return [];
+  if (node.type === "TEXT") {
+    const runs = figmaTextRuns(node, scale, "맑은 고딕");
+    return runs.length ? [runs] : [];
+  }
   const paragraphs: CanvasTextRun[][] = [];
+  let previous: FigmaNode | undefined;
+  for (const child of node.children ?? []) {
+    const childParagraphs = extractCellParagraphs(child, scale);
+    if (!childParagraphs.length) continue;
+    const left = previous?.absoluteBoundingBox;
+    const right = child.absoluteBoundingBox;
+    if (node.layoutMode === "HORIZONTAL" && previous && left && right && childParagraphs.length === 1) {
+      const gap = right.x - (left.x + left.width);
+      const overlap = Math.min(left.y + left.height, right.y + right.height) - Math.max(left.y, right.y);
+      if (gap >= -0.01 && overlap > 0 && overlap >= Math.min(left.height, right.height) / 2) {
+        const last = paragraphs[paragraphs.length - 1];
+        const next = childParagraphs[0];
+        if (gap > 0 && !/\s$/.test(last.at(-1)!.text) && !/^\s/.test(next[0].text)) {
+          last.push({ ...next[0], text: " " });
+        }
+        last.push(...next);
+        previous = child;
+        continue;
+      }
+    }
+    paragraphs.push(...childParagraphs);
+    previous = childParagraphs.length === 1 ? child : undefined;
+  }
+  return paragraphs;
+}
 
+/**
+ * Infers whether a table cell's Figma source text node intends a single line.
+ * Returns `singleLine: undefined` when source metadata is insufficient so callers can withhold scaling.
+ */
+function extractCellLineIntent(
+  node: FigmaNode,
+  scale: number
+): {
+  textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
+  singleLine?: boolean;
+} {
+  const textNodes: FigmaNode[] = [];
   const visit = (n: FigmaNode) => {
     if (n.visible === false) return;
     if (n.type === "TEXT" && n.characters) {
-      const runs = extractCellTextRuns(n, scale);
-      if (runs.length > 0) {
-        paragraphs.push(runs);
-      }
-    } else if (n.children) {
-      for (const child of n.children) {
-        visit(child);
-      }
+      textNodes.push(n);
+    }
+    if (n.children) {
+      for (const child of n.children) visit(child);
     }
   };
-
   visit(node);
-  return paragraphs;
+
+  if (textNodes.length === 0) return {};
+  if (textNodes.length > 1) return { singleLine: false };
+
+  const t = textNodes[0];
+  const rawTar = (t.style as any)?.textAutoResize || (t as any).textAutoResize;
+  const textAutoResize: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE" | undefined =
+    rawTar === "NONE" ||
+    rawTar === "HEIGHT" ||
+    rawTar === "WIDTH_AND_HEIGHT" ||
+    rawTar === "TRUNCATE"
+      ? rawTar
+      : undefined;
+
+  if (/[\r\n]/.test(t.characters || "")) {
+    return { textAutoResize, singleLine: false };
+  }
+
+  const fs = (t.style?.fontSize || 12) * scale;
+  const lh = t.style?.lineHeightPx ? t.style.lineHeightPx * scale : undefined;
+  const hPt = t.absoluteBoundingBox?.height ? t.absoluteBoundingBox.height * scale : undefined;
+  const isSingleHeight = Boolean(hPt && ((lh && hPt <= lh * 1.45) || hPt <= fs * 1.6));
+
+  if (textAutoResize === "HEIGHT") {
+    return { textAutoResize, singleLine: false };
+  }
+  if (textAutoResize === "WIDTH_AND_HEIGHT") {
+    return { textAutoResize, singleLine: !hPt || isSingleHeight };
+  }
+  if (textAutoResize === "TRUNCATE" || textAutoResize === "NONE") {
+    return { textAutoResize, singleLine: isSingleHeight };
+  }
+  return { singleLine: hPt ? isSingleHeight : undefined };
 }
 
 /**
@@ -672,8 +690,8 @@ export function detectSemanticTable(
     if (rowCells.length === 2) {
       const col1 = rowCells[0];
       const col2 = rowCells[1];
-      const col1Text = extractCellTextRuns(col1, 1.0).map((t) => t.text).join(" ");
-      const col2Text = extractCellTextRuns(col2, 1.0).map((t) => t.text).join(" ");
+      const col1Text = cellTextNodes(col1).join(" ");
+      const col2Text = cellTextNodes(col2).join(" ");
       const col2Name = (col2.name || "").toLowerCase();
 
       const col1IsLabel =
@@ -718,7 +736,7 @@ export function detectSemanticTable(
   // -------------------------------------------------------------
   const hasSelectAll = allRowCells.some((row) =>
     row.some((cell) => {
-      const text = extractCellTextRuns(cell, 1.0).map((r) => r.text).join("");
+      const text = cellTextNodes(cell).join("");
       return text.includes("전체 선택") || text.includes("전체선택") || /select\s*all/i.test(text);
     }),
   );
@@ -732,8 +750,7 @@ export function detectSemanticTable(
   if (!isExplicitStructure && candidateRows.length >= 2) {
     const allTexts = allRowCells.flatMap((r) =>
       r.map((c) =>
-        extractCellTextRuns(c, 1.0)
-          .map((t) => t.text)
+        cellTextNodes(c)
           .join("")
           .trim(),
       ),
@@ -812,8 +829,7 @@ export function detectSemanticTable(
   for (const rowCells of allRowCells) {
     for (const cell of rowCells) {
       totalCells++;
-      const runs = extractCellTextRuns(cell, 1.0);
-      if (runs.length > 0) textDenseCells++;
+      if (cellTextNodes(cell).length > 0) textDenseCells++;
     }
   }
   const textRatio = totalCells > 0 ? textDenseCells / totalCells : 0;
@@ -1021,8 +1037,9 @@ export function detectSemanticTable(
           }
         }
 
-        const textRuns = extractCellTextRuns(cellNode, scaleX);
         const paragraphs = extractCellParagraphs(cellNode, scaleX);
+        const textRuns = paragraphs.flat();
+        const cellLineIntent = extractCellLineIntent(cellNode, scaleX);
         const align = extractCellTextAlign(cellNode);
 
         // Zero-contrast collision safeguard (Phase 46.1):
@@ -1047,11 +1064,19 @@ export function detectSemanticTable(
           rowSpan: rowSpan > 1 ? rowSpan : undefined,
           widthPt: Math.round(spannedWidthPt * 10) / 10,
           heightPt: Math.round(spannedHeightPt * 10) / 10,
+          innerPaddingPt: cellNode.layoutMode && cellNode.layoutMode !== "NONE" &&
+            (cellNode.paddingLeft || cellNode.paddingRight || cellNode.paddingTop || cellNode.paddingBottom)
+            ? {
+                left: (cellNode.paddingLeft ?? 0) * scaleX, right: (cellNode.paddingRight ?? 0) * scaleX,
+                top: (cellNode.paddingTop ?? 0) * scaleY, bottom: (cellNode.paddingBottom ?? 0) * scaleY,
+              } : undefined,
           backgroundColor: cellBgColor,
           borderColor: cellBorderColor,
           borderWidth: cellBorderWidth,
           textRuns,
           paragraphs: paragraphs.length > 1 ? paragraphs : undefined,
+          textAutoResize: cellLineIntent.textAutoResize,
+          singleLine: cellLineIntent.singleLine,
           align,
           verticalAlign: "center",
         });

@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -9,6 +10,7 @@ import {
   CanvasTableData,
   CanvasTableCell,
   CanvasBounds,
+  CanvasGradient,
   ptToHwpu,
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
@@ -31,6 +33,21 @@ function escapeXml(str: string): string {
 function cleanHex(color?: string, fallback: string = "000000"): string {
   if (!color) return fallback;
   return color.replace("#", "").trim().toUpperCase();
+}
+
+function linearBrushXml(gradient: CanvasGradient | undefined, alpha: number): string | undefined {
+  if (gradient?.type !== "linear" || gradient.stops.length !== 2) return;
+  const [start, end] = gradient.stops;
+  if (start.position !== 0 || end.position !== 1 || (start.opacity ?? 1) !== 1 || (end.opacity ?? 1) !== 1) return;
+  if (![start, end].every(stop => /^#?[0-9a-f]{6}$/i.test(stop.color))) return;
+  const vmlAngle = gradient.angle ?? 270;
+  const screenAngle = (270 - vmlAngle) * Math.PI / 180;
+  const angle = ((Math.round(360 - vmlAngle) % 180) + 180) % 180;
+  // Hancom mirrors the ramp about its center. Start it at the edge facing away from the direction of travel.
+  const startEdge = (direction: number) => Math.abs(direction) < 1e-8 ? 50 : direction > 0 ? 0 : 100;
+  const centerX = startEdge(Math.cos(screenAngle));
+  const centerY = startEdge(Math.sin(screenAngle));
+  return `<hc:fillBrush><hc:gradation type="LINEAR" angle="${angle}" centerX="${centerX}" centerY="${centerY}" step="50" colorNum="2" stepCenter="50" alpha="${alpha}"><hc:color value="#${cleanHex(start.color)}"/><hc:color value="#${cleanHex(end.color)}"/></hc:gradation></hc:fillBrush>`;
 }
 
 interface CharPrKey {
@@ -340,12 +357,7 @@ export class HwpxCanvasRenderer {
 
     for (const [resId, res] of Object.entries(doc.resources || {})) {
       const binId = `BIN${binCounter.toString().padStart(4, "0")}`;
-      const isJpeg =
-        res.mimeType === "image/jpeg" ||
-        res.mimeType === "image/jpg" ||
-        (res.data && res.data.length >= 3 && res.data[0] === 0xff && res.data[1] === 0xd8);
-      const ext = isJpeg ? "jpg" : "png";
-      const mimeType = isJpeg ? "image/jpeg" : "image/png";
+      const { ext, mimeType } = imageFormat(res.data, res.mimeType, res.name);
       const binFileName = `${binId}.${ext}`;
       imageBinMap.set(resId, { binId, ext, mimeType });
       zip.file(`BinData/${binFileName}`, res.data);
@@ -360,26 +372,14 @@ export class HwpxCanvasRenderer {
     const fontRegistry = new Map<string, number>();
     fontRegistry.set("맑은 고딕", 0); // Default fallback at index 0
 
-    for (const page of doc.pages) {
-      for (const elem of page.elements) {
-        if (elem.textRuns) {
-          for (const run of elem.textRuns) {
-            const font = run.fontFamily?.trim() || "맑은 고딕";
-            if (!fontRegistry.has(font)) {
-              fontRegistry.set(font, fontRegistry.size);
-            }
-          }
-        }
-      }
-    }
-
     // Dynamic style registries
     const charPrRegistry = new Map<string, number>(); // serializedKey -> id
     const charPrList: { id: number; key: CharPrKey }[] = [];
 
     const getCharPrId = (run: CanvasTextRun): number => {
       const font = run.fontFamily?.trim() || "맑은 고딕";
-      const fontId = fontRegistry.get(font) ?? 0;
+      const fontId = fontRegistry.get(font) ?? fontRegistry.size;
+      fontRegistry.set(font, fontId);
       const fontSizePt = Math.round((run.fontSizePt || 10) * 10) / 10;
       const letterSpacingPct =
         run.letterSpacingPt !== undefined && fontSizePt > 0
@@ -420,7 +420,10 @@ export class HwpxCanvasRenderer {
 
     const getParaPrId = (
       align?: "left" | "center" | "right" | "justify",
-      lineHeightPt?: number
+      lineHeightPt?: number,
+      lineHeightRule?: "exact" | "atLeast" | "auto",
+      lineHeightPct?: number,
+      fontSizePt = 10
     ): number => {
       const horizontal: "LEFT" | "CENTER" | "RIGHT" | "JUSTIFY" =
         align === "center"
@@ -430,10 +433,46 @@ export class HwpxCanvasRenderer {
           : align === "justify"
           ? "JUSTIFY"
           : "LEFT";
+      if (lineHeightRule === "auto") {
+        const pct = lineHeightPct && lineHeightPct > 0 ? Math.max(100, Math.round(lineHeightPct)) : 160;
+        const key = `${horizontal}_PERCENT_${pct}`;
+        if (paraPrRegistry.has(key)) {
+          return paraPrRegistry.get(key)!;
+        }
+        const newId = paraPrList.length;
+        paraPrRegistry.set(key, newId);
+        paraPrList.push({
+          id: newId,
+          horizontal,
+          spacingType: "PERCENT",
+          spacingValue: pct,
+          spacingUnit: "PERCENT",
+        });
+        return newId;
+      }
       if (!lineHeightPt || lineHeightPt <= 0) {
         return paraPrRegistry.get(`${horizontal}_PERCENT_160`) ?? 0;
       }
-      const spacingValue = Math.max(100, Math.round(lineHeightPt * 100));
+      if (lineHeightRule === "atLeast") {
+        const pct = Math.max(120, Math.round((lineHeightPt / Math.max(1, fontSizePt)) * 100));
+        const key = `${horizontal}_PERCENT_${pct}`;
+        if (paraPrRegistry.has(key)) {
+          return paraPrRegistry.get(key)!;
+        }
+        const newId = paraPrList.length;
+        paraPrRegistry.set(key, newId);
+        paraPrList.push({
+          id: newId,
+          horizontal,
+          spacingType: "PERCENT",
+          spacingValue: pct,
+          spacingUnit: "PERCENT",
+        });
+        return newId;
+      }
+      // Hancom Office OWPML (<hh:lineSpacing type="FIXED" unit="HWPUNIT">) interprets FIXED value in 1/200 pt (2x HWPUNIT),
+      // and Hancom Viewer 13.0 requires an EVEN value (round(pt * 100) * 2); odd values (e.g., 1575, 3149) trigger severe baseline jumps.
+      const spacingValue = Math.max(200, Math.round(lineHeightPt * 100) * 2);
       const key = `${horizontal}_FIXED_${spacingValue}`;
       if (paraPrRegistry.has(key)) {
         return paraPrRegistry.get(key)!;
@@ -638,8 +677,7 @@ ${items}
     let charPrEntries = "";
     for (const { id, key } of charPrList) {
       const heightHwpu = Math.round(key.fontSizePt * 100);
-      const boldAttr = key.bold ? ' bold="1"' : "";
-      const italicAttr = key.italic ? ' italic="1"' : "";
+      const emphasisXml = (key.italic ? "<hh:italic/>" : "") + (key.bold ? "<hh:bold/>" : "");
       const ls = key.letterSpacingPct || 0;
       const underlineXml = key.underline
         ? `\n      <hh:underline type="BOTTOM" shape="SOLID" color="#${key.colorHex}"/>`
@@ -647,12 +685,12 @@ ${items}
       const strikeXml = key.strike
         ? `\n      <hh:strikeout shape="CONTINUOUS" color="#${key.colorHex}"/>`
         : "";
-      charPrEntries += `\n    <hh:charPr id="${id}" height="${heightHwpu}" textColor="#${key.colorHex}" shadeColor="none" useFontSpace="1" useKerning="1" symMark="NONE" borderFillIDRef="1"${boldAttr}${italicAttr}>
+      charPrEntries += `\n    <hh:charPr id="${id}" height="${heightHwpu}" textColor="#${key.colorHex}" shadeColor="none" useFontSpace="1" useKerning="1" symMark="NONE" borderFillIDRef="1">
       <hh:fontRef hangul="${key.fontId}" latin="${key.fontId}" hanja="${key.fontId}" japanese="${key.fontId}" other="${key.fontId}" symbol="${key.fontId}" user="${key.fontId}"/>
       <hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
       <hh:spacing hangul="${ls}" latin="${ls}" hanja="${ls}" japanese="${ls}" other="${ls}" symbol="${ls}" user="${ls}"/>
       <hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
-      <hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>${underlineXml}${strikeXml}
+      <hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>${emphasisXml}${underlineXml}${strikeXml}
     </hh:charPr>`;
     }
 
@@ -722,7 +760,13 @@ ${paraPrEntries}
     doc: CanvasDocument,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     getCharPrId: (run: CanvasTextRun) => number,
-    getParaPrId: (align?: "left" | "center" | "right" | "justify", lineHeightPt?: number) => number,
+    getParaPrId: (
+      align?: "left" | "center" | "right" | "justify",
+      lineHeightPt?: number,
+      lineHeightRule?: "exact" | "atLeast" | "auto",
+      lineHeightPct?: number,
+      fontSizePt?: number
+    ) => number,
     getBorderFillId: (params: {
       backgroundColor?: string;
       fillOpacity?: number;
@@ -852,7 +896,13 @@ ${paraPrEntries}
     elem: CanvasElement,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     getCharPrId: (run: CanvasTextRun) => number,
-    getParaPrId: (align?: "left" | "center" | "right" | "justify", lineHeightPt?: number) => number,
+    getParaPrId: (
+      align?: "left" | "center" | "right" | "justify",
+      lineHeightPt?: number,
+      lineHeightRule?: "exact" | "atLeast" | "auto",
+      lineHeightPct?: number,
+      fontSizePt?: number
+    ) => number,
     getBorderFillId: (params: {
       backgroundColor?: string;
       fillOpacity?: number;
@@ -893,36 +943,7 @@ ${paraPrEntries}
       if (binEntry) {
         const binId = binEntry.binId;
         const res = resources?.[elem.imageRef];
-        let imgW = 0;
-        let imgH = 0;
-
-        if (res && res.data) {
-          const d = res.data;
-          const readU16 = (off: number) => ((d[off] || 0) << 8) | (d[off + 1] || 0);
-          const readU32 = (off: number) =>
-            (((d[off] || 0) << 24) >>> 0) +
-            ((d[off + 1] || 0) << 16) +
-            ((d[off + 2] || 0) << 8) +
-            (d[off + 3] || 0);
-
-          if (d.length >= 24 && d[0] === 0x89 && d[1] === 0x50 && d[2] === 0x4e && d[3] === 0x47) {
-            imgW = readU32(16);
-            imgH = readU32(20);
-          } else if (d.length >= 4 && d[0] === 0xff && d[1] === 0xd8) {
-            let offset = 2;
-            while (offset < d.length - 8) {
-              const marker = readU16(offset);
-              offset += 2;
-              if (marker === 0xffc0 || marker === 0xffc2) {
-                imgH = readU16(offset + 3);
-                imgW = readU16(offset + 5);
-                break;
-              }
-              const len = readU16(offset);
-              offset += len;
-            }
-          }
-        }
+        const { width: imgW, height: imgH } = imageDimensions(res?.data);
 
         let picX = xHwpu;
         let picY = yHwpu;
@@ -1110,7 +1131,8 @@ ${paraPrEntries}
     const alphaVal = Math.max(0, Math.min(255, Math.round((1 - fillAlpha) * 255)));
 
     const fillBrushXml = hasFill
-      ? `<hc:fillBrush><hc:winBrush faceColor="#${cleanHex(effectiveFillColor)}" hatchColor="#999999" alpha="${alphaVal}"/></hc:fillBrush>`
+      ? linearBrushXml(elem.style.gradient, alphaVal) ??
+        `<hc:fillBrush><hc:winBrush faceColor="#${cleanHex(effectiveFillColor)}" hatchColor="#999999" alpha="${alphaVal}"/></hc:fillBrush>`
       : `<hc:fillBrush/>`;
 
     const shapeW = wHwpu;
@@ -1118,8 +1140,17 @@ ${paraPrEntries}
 
     let drawTextPart = "";
     if (isText && elem.textRuns && elem.textRuns.length > 0) {
-      const firstLineHeightPt = elem.textRuns.find((r) => r.lineHeightPt && r.lineHeightPt > 0)?.lineHeightPt;
-      const paraPrId = getParaPrId(elem.paragraphAlign, firstLineHeightPt);
+      const spacingRun = elem.textRuns.find(
+        (r) => (r.lineHeightPt && r.lineHeightPt > 0) || r.lineHeightRule || (r.lineHeightPct && r.lineHeightPct > 0)
+      );
+      const maxFs = elem.textRuns.reduce((m, r) => Math.max(m, r.fontSizePt || 10), 10);
+      const paraPrId = getParaPrId(
+        elem.paragraphAlign,
+        spacingRun?.lineHeightPt,
+        spacingRun?.lineHeightRule,
+        spacingRun?.lineHeightPct,
+        maxFs
+      );
 
       // Split runs across lines into separate paragraphs
       const paragraphs: Array<Array<{ charPrId: number; text: string }>> = [[]];
@@ -1688,7 +1719,13 @@ ${paraPrEntries}
     tableData: CanvasTableData;
     nextId: () => number;
     getCharPrId: (run: CanvasTextRun) => number;
-    getParaPrId: (align?: "left" | "center" | "right" | "justify", lineHeightPt?: number) => number;
+    getParaPrId: (
+      align?: "left" | "center" | "right" | "justify",
+      lineHeightPt?: number,
+      lineHeightRule?: "exact" | "atLeast" | "auto",
+      lineHeightPct?: number,
+      fontSizePt?: number
+    ) => number;
     getBorderFillId: (params: {
       backgroundColor?: string;
       fillOpacity?: number;
@@ -1744,13 +1781,14 @@ ${paraPrEntries}
 
     for (let r = 0; r < rowCount; r++) {
       const trCells: string[] = [];
+      const cellsByColumn = new Map(td.cells[r]?.map((cell, i) => [cell.col ?? i, cell]));
       for (let c = 0; c < colCount; c++) {
         if (occupied[r][c]) {
           // Covered by an earlier spanned cell: MUST be omitted per KS X 6101
           continue;
         }
 
-        const cell = td.cells[r]?.find((cellItem: CanvasTableCell) => cellItem.col === c) || td.cells[r]?.[c] || {
+        const cell = cellsByColumn.get(c) || {
           row: r,
           col: c,
           widthPt: colWidthsHwpu[c] / 100,
@@ -1787,8 +1825,17 @@ ${paraPrEntries}
         let parasXml: string[] = [];
         if (cell.paragraphs && cell.paragraphs.length > 0) {
           parasXml = cell.paragraphs.map((para: CanvasTextRun[], pIdx: number) => {
-            const firstLh = para.find((run: CanvasTextRun) => run.lineHeightPt && run.lineHeightPt > 0)?.lineHeightPt;
-            const paraPrId = p.getParaPrId(cell.align || "left", firstLh);
+            const spRun = para.find(
+              (run: CanvasTextRun) => (run.lineHeightPt && run.lineHeightPt > 0) || run.lineHeightRule || (run.lineHeightPct && run.lineHeightPct > 0)
+            );
+            const maxFs = para.reduce((m, r) => Math.max(m, r.fontSizePt || 10), 10);
+            const paraPrId = p.getParaPrId(
+              cell.align || "left",
+              spRun?.lineHeightPt,
+              spRun?.lineHeightRule,
+              spRun?.lineHeightPct,
+              maxFs
+            );
             const runsStr =
               para.length > 0
                 ? para
@@ -1799,8 +1846,17 @@ ${paraPrEntries}
           });
         } else if (cell.textRuns && cell.textRuns.length > 0) {
           const paragraphs: Array<Array<{ charPrId: number; text: string }>> = [[]];
-          const firstLh = cell.textRuns.find((run: CanvasTextRun) => run.lineHeightPt && run.lineHeightPt > 0)?.lineHeightPt;
-          const paraPrId = p.getParaPrId(cell.align || "left", firstLh);
+          const spRun = cell.textRuns.find(
+            (run: CanvasTextRun) => (run.lineHeightPt && run.lineHeightPt > 0) || run.lineHeightRule || (run.lineHeightPct && run.lineHeightPct > 0)
+          );
+          const maxFs = cell.textRuns.reduce((m, r) => Math.max(m, r.fontSizePt || 10), 10);
+          const paraPrId = p.getParaPrId(
+            cell.align || "left",
+            spRun?.lineHeightPt,
+            spRun?.lineHeightRule,
+            spRun?.lineHeightPct,
+            maxFs
+          );
 
           for (const run of cell.textRuns) {
             const charPrId = p.getCharPrId(run);
@@ -1831,12 +1887,15 @@ ${paraPrEntries}
         const vertAlignAttr =
           cell.verticalAlign === "center" ? "CENTER" : cell.verticalAlign === "bottom" ? "BOTTOM" : "TOP";
         const cellId = p.nextId();
-        const isHeader = r === 0 ? "1" : "0";
+        const isHeader = r < (td.headerRowCount ?? 1) ? "1" : "0";
+        const pad = cell.innerPaddingPt;
+        const hasPadding = pad && (pad.left || pad.right || pad.top || pad.bottom);
+        const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(pad.top ?? 0)}" bottom="${ptToHwpu(pad.bottom ?? 0)}"/>` : "";
 
-        trCells.push(`    <hp:tc id="${cellId}" name="" header="${isHeader}" hasMargin="0" protect="0" editable="1" dirty="0" borderFillIDRef="${cellBorderFillId}">
+        trCells.push(`    <hp:tc id="${cellId}" name="" header="${isHeader}" hasMargin="${hasPadding ? 1 : 0}" protect="0" editable="1" dirty="0" borderFillIDRef="${cellBorderFillId}">
       <hp:cellAddr colAddr="${c}" rowAddr="${r}"/>
       <hp:cellSpan colSpan="${colSpan}" rowSpan="${rowSpan}"/>
-      <hp:cellSz width="${cellWHwpu}" height="${cellHHwpu}"/>
+      <hp:cellSz width="${cellWHwpu}" height="${cellHHwpu}"/>${marginXml}
       <hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="${vertAlignAttr}" linkListIDRef="0" linkListNextIDRef="0" textWidth="${cellWHwpu}" textHeight="0" hasTextRef="0" hasNumRef="0">
         ${parasXml.join("\n        ")}
       </hp:subList>
@@ -1848,7 +1907,7 @@ ${trCells.join("\n")}
   </hp:tr>`);
     }
 
-    return `<hp:tbl id="${p.id}" instid="${p.id}" zOrder="${p.zOrder}" numberingType="NONE" textWrap="IN_FRONT_OF_TEXT" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="1" rowCnt="${rowCount}" colCnt="${colCount}" cellSpacing="0" borderFillIDRef="${tableBorderFillId}">
+    return `<hp:tbl id="${p.id}" instid="${p.id}" zOrder="${p.zOrder}" numberingType="NONE" textWrap="IN_FRONT_OF_TEXT" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="${td.headerRowCount === 0 ? "0" : "1"}" rowCnt="${rowCount}" colCnt="${colCount}" cellSpacing="0" borderFillIDRef="${tableBorderFillId}">
   <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
   <hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>

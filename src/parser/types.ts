@@ -34,6 +34,8 @@ export interface FigmaTypeStyle {
   textAlignVertical?: "TOP" | "CENTER" | "BOTTOM";
   letterSpacing?: number;
   lineHeightPx?: number;
+  lineHeightUnit?: string;
+  lineHeightPercentFontSize?: number;
   italic?: boolean;
   textDecoration?: "NONE" | "UNDERLINE" | "STRIKETHROUGH";
   fills?: FigmaPaint[];
@@ -61,6 +63,7 @@ export interface FigmaNode {
   visible?: boolean;
   children?: FigmaNode[];
   absoluteBoundingBox?: FigmaBoundingBox;
+  rotation?: number;
   fills?: FigmaPaint[];
   strokes?: FigmaPaint[];
   strokeWeight?: number;

@@ -98,19 +98,25 @@ describe("Phase 46.3: Real Figma Full File Recovery & 5-Screen Live Verification
     expect(xml).toMatch(/path="[^"]*\sc\s+[\d\-]+/);
   });
 
-  it("6. Frame 1154:4490 (계약관리) parses to 83 elements with 11x10 table and zero text-fill background leaks", async () => {
+  it("6. Frame 1154:4490 keeps its 11x10 editable table on the original rounded white background", async () => {
     const framePath = path.join(framesDir, "frame_1154_4490.json");
     const raw = JSON.parse(fs.readFileSync(framePath, "utf8"));
     const parser = new FigmaCanvasParser({ scalePolicy: "fit-a4" });
     const doc = parser.parse(raw);
 
     const page = doc.pages[0];
-    expect(page.elements.length).toBe(83);
+    expect(page.elements.length).toBe(84);
 
     const tables = page.elements.filter((e) => e.type === "table");
     expect(tables.length).toBe(1);
     expect(tables[0].tableData?.rowCount).toBe(11);
     expect(tables[0].tableData?.colCount).toBe(10);
+    const background = page.elements.find(e => e.id === tables[0].id + "_background")!;
+    expect(background.style.fillColor).toBe("#FFFFFF");
+    expect(background.style.cornerRadius).toBe(12);
+    expect(background.bounds).toEqual(tables[0].bounds);
+    expect(background.zIndex).toBeLessThan(tables[0].zIndex);
+    expect(tables[0].tableData!.cells.flat().filter(c => !c.backgroundColor)).toHaveLength(90);
 
     // Render HWPX and verify native <hp:tbl> with 110 cells
     const hwpxRenderer = new HwpxCanvasRenderer();

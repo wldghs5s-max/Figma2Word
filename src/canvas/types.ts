@@ -220,6 +220,8 @@ export interface CanvasTextRun {
   strike?: boolean;
   color?: string; // hex '#RRGGBB'
   lineHeightPt?: number;
+  lineHeightRule?: "exact" | "atLeast" | "auto";
+  lineHeightPct?: number;
   letterSpacingPt?: number;
 }
 
@@ -230,17 +232,22 @@ export interface CanvasTableCell {
   colSpan?: number;
   widthPt: number;
   heightPt: number;
+  innerPaddingPt?: CanvasPadding;
   backgroundColor?: string;
   borderColor?: string;
   borderWidth?: number;
   textRuns: CanvasTextRun[];
   paragraphs?: CanvasTextRun[][];
+  textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
+  singleLine?: boolean;
   align?: "left" | "center" | "right" | "justify";
   verticalAlign?: "top" | "center" | "bottom";
 }
 
 export interface CanvasTableData {
   rowCount: number;
+  /** Consecutive leading rows marked to repeat by the source document. */
+  headerRowCount?: number;
   colCount: number;
   colWidthsPt: number[];
   rowHeightsPt?: number[];
@@ -290,6 +297,7 @@ export interface CanvasElement {
   verticalAlign?: "top" | "center" | "bottom";
   innerPaddingPt?: CanvasPadding;
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
+  singleLine?: boolean;
   contentHeightPt?: number;
 
   // Image details

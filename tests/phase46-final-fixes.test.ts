@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import JSZip from "jszip";
 import { FigmaCanvasParser } from "../src/canvas/parser/figmaCanvasParser.js";
+import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { HwpxCanvasRenderer } from "../src/canvas/renderer/hwpxCanvasRenderer.js";
 import { CanvasDocument } from "../src/canvas/types.js";
@@ -82,26 +83,74 @@ describe("Phase 46 Final Fixes: Table Cell z-index Isolation & Gradient Fill Sup
     const zip = await JSZip.loadAsync(docxBuf);
     const xml = await zip.file("word/document.xml")!.async("string");
 
-    // Extract all shapes with their z-index
-    const zMatches = [...xml.matchAll(/id="([^"]+)"[^>]*z-index:(-?\d+)/g)];
-    expect(zMatches.length).toBeGreaterThanOrEqual(8); // 6 table cells + 2 overlay shapes
+    // Geometric intersection verification:
+    // Table: [50, 100, 400, 120] -> X: 50~450, Y: 100~220
+    // Popup: [100, 120, 250, 150] -> X: 100~350, Y: 120~270
+    // Intersection: X: 100~350, Y: 120~220 (Area: 250 x 100 = 25,000 pt^2)
+    const tableBounds = doc.pages[0].elements[0].bounds;
+    const popupBounds = doc.pages[0].elements[1].bounds;
+    const intersectsX = Math.max(tableBounds.x, popupBounds.x) < Math.min(tableBounds.x + tableBounds.width, popupBounds.x + popupBounds.width);
+    const intersectsY = Math.max(tableBounds.y, popupBounds.y) < Math.min(tableBounds.y + tableBounds.height, popupBounds.y + popupBounds.height);
+    expect(intersectsX && intersectsY).toBe(true);
 
-    const cellShapes = zMatches.filter((m) => m[1].startsWith("s_0_"));
-    const overlayCard = zMatches.find((m) => xml.includes(`alt="overlay_card_1"`) && m[0].includes(`z-index:11`));
-    const overlayBtn = zMatches.find((m) => xml.includes(`alt="overlay_btn_1"`) && m[0].includes(`z-index:12`));
+    // Tag-level exact parsing: extract each VML shape opening tag individually
+    // This ensures alt and z-index are evaluated on the exact same XML element tag.
+    const shapeTags = xml.match(/<v:(?:shape|rect|roundrect|oval|line|polyline)[^>]+>/g) || [];
+    expect(shapeTags.length).toBeGreaterThanOrEqual(8); // 6 table cells + 2 overlay shapes
 
-    expect(overlayCard).toBeDefined();
-    expect(overlayBtn).toBeDefined();
+    const tagZMap = new Map<string, number>();
+    for (const tag of shapeTags) {
+      const altMatch = tag.match(/alt="([^"]+)"/);
+      const zMatch = tag.match(/z-index:(-?\d+)/);
+      if (altMatch && zMatch) {
+        tagZMap.set(altMatch[1], parseInt(zMatch[1], 10));
+      }
+    }
 
-    // Verify all table cells stay at z-index 10
-    const cellZIndices = cellShapes.map((m) => parseInt(m[2], 10));
-    expect(cellZIndices.every((z) => z === 10 || z === 11 || z === 12)).toBe(true);
+    // Exact tag-level z-index assertions
+    expect(tagZMap.get("overlay_card_1")).toBe(11);
+    expect(tagZMap.get("overlay_btn_1")).toBe(12);
 
-    // Verify specifically that NO table cell was elevated above or equal to overlay elements
-    const tableCellsXml = [...xml.matchAll(/alt="tbl_1_c_\d+_\d+"[^>]*style="[^"]*z-index:(\d+)/g)];
-    expect(tableCellsXml.length).toBe(6);
-    for (const match of tableCellsXml) {
-      expect(parseInt(match[1], 10)).toBe(10);
+    // Negative assertions: swapping z-indices or elevating cells fails
+    expect(tagZMap.get("overlay_card_1")).not.toBe(12);
+    expect(tagZMap.get("overlay_btn_1")).not.toBe(11);
+
+    // Negative verification helper: asserting order fails if z-indices are swapped
+    const validateZOrdering = (map: Map<string, number>) => {
+      const cardZ = map.get("overlay_card_1")!;
+      const btnZ = map.get("overlay_btn_1")!;
+      if (cardZ >= btnZ) {
+        throw new Error(`Inverted overlay z-index: card(${cardZ}) >= btn(${btnZ})`);
+      }
+      for (let r = 0; r < 2; r++) {
+        for (let c = 0; c < 3; c++) {
+          const cellZ = map.get(`tbl_1_c_${r}_${c}`)!;
+          if (cellZ >= cardZ) {
+            throw new Error(`Table cell collision: cell(${cellZ}) >= card(${cardZ})`);
+          }
+        }
+      }
+      return true;
+    };
+
+    expect(validateZOrdering(tagZMap)).toBe(true);
+
+    // Mutated map (swapped overlay z-indices) must fail
+    const swappedMap = new Map(tagZMap);
+    swappedMap.set("overlay_card_1", 12);
+    swappedMap.set("overlay_btn_1", 11);
+    expect(() => validateZOrdering(swappedMap)).toThrow(/Inverted overlay z-index/);
+
+    // Mutated map (elevated table cell) must fail
+    const elevatedCellMap = new Map(tagZMap);
+    elevatedCellMap.set("tbl_1_c_0_0", 11);
+    expect(() => validateZOrdering(elevatedCellMap)).toThrow(/Table cell collision/);
+
+    // Verify all 6 table cells stay strictly at z-index 10
+    for (let r = 0; r < 2; r++) {
+      for (let c = 0; c < 3; c++) {
+        expect(tagZMap.get(`tbl_1_c_${r}_${c}`)).toBe(10);
+      }
     }
   });
 
@@ -201,7 +250,7 @@ describe("Phase 46 Final Fixes: Table Cell z-index Isolation & Gradient Fill Sup
     expect(xml).toContain('filled="t"');
   });
 
-  it("renders gradient elements in HWPX using solid fallback brush", async () => {
+  it("preserves two-color linear brushes in direct and DOCX-derived HWPX, with solid fallback for other stops", async () => {
     const doc: CanvasDocument = {
       version: "1.0",
       title: "Gradient HWPX Fallback Test",
@@ -239,7 +288,18 @@ describe("Phase 46 Final Fixes: Table Cell z-index Isolation & Gradient Fill Sup
     const zip = await JSZip.loadAsync(hwpxBuf);
     const sectionXml = await zip.file("Contents/section0.xml")!.async("string");
 
-    expect(sectionXml).toContain('<hc:fillBrush><hc:winBrush faceColor="#0EA5E9"');
+    const brush = sectionXml.match(/<hc:gradation\b[^>]*>[\s\S]*?<\/hc:gradation>/)?.[0];
+    expect(brush).toContain('type="LINEAR" angle="90" centerX="0" centerY="50"');
+    expect(brush).toContain('<hc:color value="#0EA5E9"/><hc:color value="#F4FAFF"/>');
+    const result = await new CanvasPipeline().convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(doc));
+    const viaDocx = await JSZip.loadAsync(result.hwpxBuffer!);
+    expect(await viaDocx.file("Contents/section0.xml")!.async("string")).toContain(brush!);
+
+    doc.pages[0].elements[0].style.gradient!.stops.splice(1, 0, { color: "#008855", position: 0.5 });
+    const fallback = await JSZip.loadAsync(await renderer.renderToBuffer(doc));
+    const fallbackXml = await fallback.file("Contents/section0.xml")!.async("string");
+    expect(fallbackXml).toContain('<hc:fillBrush><hc:winBrush faceColor="#0EA5E9"');
+    expect(fallbackXml).not.toContain("<hc:gradation");
   });
 
   it("verifies live Home frame node 1154:7735 preserves gradient in Canvas IR and renders in DOCX", async () => {
@@ -294,5 +354,62 @@ describe("Phase 46 Final Fixes: Table Cell z-index Isolation & Gradient Fill Sup
     for (const pm of paginationMatches) {
       expect(parseInt(pm[1], 10)).toBeGreaterThan(tableCellZ);
     }
+
+    // Comprehensive shared z-index metric: distinct z-indices shared between table cells and external elements
+    const shapeTags = xml.match(/<v:(?:shape|rect|roundrect|oval|line|polyline)[^>]+>/g) || [];
+    const tableCellZs = new Set<number>();
+    const externalZs = new Set<number>();
+
+    for (const tag of shapeTags) {
+      const altMatch = tag.match(/alt="([^"]+)"/);
+      const zMatch = tag.match(/z-index:(-?\d+)/);
+      if (!zMatch) continue;
+      const z = parseInt(zMatch[1], 10);
+      const alt = altMatch ? altMatch[1] : "";
+      if (alt.includes("_c_")) {
+        tableCellZs.add(z);
+      } else {
+        externalZs.add(z);
+      }
+    }
+
+    const sharedZs = [...tableCellZs].filter((z) => externalZs.has(z));
+    // Baseline was 27 collisions; patched is strictly 0
+    expect(sharedZs.length).toBe(0);
+  });
+
+  it("verifies live Customer Detail frame 1154:3082 has zero shared z-indices between table cells and external elements", async () => {
+    const framePath = path.resolve("debug/phase46_3/frames/frame_1154_3082.json");
+    if (!fs.existsSync(framePath)) return;
+
+    const raw = JSON.parse(fs.readFileSync(framePath, "utf8"));
+    const parser = new FigmaCanvasParser({ scalePolicy: "fit-a4" });
+    const doc = parser.parse(raw);
+
+    const renderer = new DocxCanvasRenderer();
+    const docxBuf = await renderer.renderToBuffer(doc);
+    const zip = await JSZip.loadAsync(docxBuf);
+    const xml = await zip.file("word/document.xml")!.async("string");
+
+    const shapeTags = xml.match(/<v:(?:shape|rect|roundrect|oval|line|polyline)[^>]+>/g) || [];
+    const tableCellZs = new Set<number>();
+    const externalZs = new Set<number>();
+
+    for (const tag of shapeTags) {
+      const altMatch = tag.match(/alt="([^"]+)"/);
+      const zMatch = tag.match(/z-index:(-?\d+)/);
+      if (!zMatch) continue;
+      const z = parseInt(zMatch[1], 10);
+      const alt = altMatch ? altMatch[1] : "";
+      if (alt.includes("_c_")) {
+        tableCellZs.add(z);
+      } else {
+        externalZs.add(z);
+      }
+    }
+
+    const sharedZs = [...tableCellZs].filter((z) => externalZs.has(z));
+    // Baseline was 16 collisions; patched is strictly 0
+    expect(sharedZs.length).toBe(0);
   });
 });

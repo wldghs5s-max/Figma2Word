@@ -3,7 +3,6 @@ import {
   CanvasPage,
   CanvasElement,
   CanvasBounds,
-  CanvasTextRun,
   CanvasStyle,
   CanvasGradient,
   CanvasGradientStop,
@@ -15,13 +14,13 @@ import {
 import {
   FigmaNode,
   FigmaFileResponse,
-  FigmaColor,
-  FigmaPaint,
 } from "../../parser/types.js";
 import { isA4Ratio } from "../../pipeline/index.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
+import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
+import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
 export interface FigmaCanvasParserOptions {
@@ -1041,13 +1040,13 @@ export class FigmaCanvasParser {
     let backgroundColor: string | undefined;
     const rawBg = (frame as any).backgroundColor;
     if (rawBg) {
-      backgroundColor = this.figmaColorToHex(rawBg);
+      backgroundColor = figmaColorToHex(rawBg);
     } else if (frame.fills && frame.fills.length > 0) {
       const solid = frame.fills.find(
         (f) => f.type === "SOLID" && f.visible !== false,
       );
       if (solid && solid.color) {
-        backgroundColor = this.figmaColorToHex(solid.color);
+        backgroundColor = figmaColorToHex(solid.color);
       }
     }
 
@@ -1210,6 +1209,44 @@ export class FigmaCanvasParser {
           );
         }
 
+        const emitContainerPaint = (forTable = false) => {
+          const style = this.extractStyle(child, scaleX);
+          const hasFill = !!style.fillColor && (!forTable || style.fillOpacity !== 0);
+          const hasStroke = !!style.strokeColor && (style.strokeWidth ?? 0) > 0;
+          const sides = style.borderSides;
+          const partial = hasStroke && sides && (!sides.top || !sides.right || !sides.bottom || !sides.left);
+          const id = forTable ? child.id + "_background" : child.id;
+          const bounds = { x: xPt, y: yPt, width: wPt, height: hPt };
+          const metadata = {
+            sourceNodeId: forTable ? undefined : child.id,
+            sourceNodeType: child.type, geometryProvenance: "PRIMITIVE_SHAPE" as const, opacity: finalElemOpacity,
+          };
+          if (hasFill || (hasStroke && !partial)) {
+            const paint = { ...style };
+            if (partial) {
+              delete paint.strokeColor;
+              delete paint.strokeWidth;
+              delete paint.borderSides;
+            }
+            pushElement({ ...metadata, id, name: child.name, type: "card", bounds,
+              zIndex: currentZIndex++, rotation: child.rotation, style: paint });
+          }
+          if (!partial || !sides) return;
+          const edges = [
+            ["bottom", "b", xPt, yPt + hPt, wPt, 1],
+            ["top", "t", xPt, yPt, wPt, 1],
+            ["left", "l", xPt, yPt, 1, hPt],
+            ["right", "r", xPt + wPt, yPt, 1, hPt],
+          ] as const;
+          for (const [side, suffix, x, y, width, height] of edges) {
+            const weight = sides[side] ?? 0;
+            if (weight <= 0) continue;
+            pushElement({ ...metadata, id: id + "_" + suffix, name: (child.name || "border") + "_" + side,
+              type: "line", bounds: { x, y, width, height }, zIndex: currentZIndex++, rotation: 0,
+              style: { strokeColor: style.strokeColor, strokeWidth: weight, strokeDashed: style.strokeDashed } });
+          }
+        };
+
         // Check for semantic data table container (Phase 43 Universal Table Detection)
         if (
           child.type === "FRAME" ||
@@ -1228,6 +1265,7 @@ export class FigmaCanvasParser {
             for (const id of tableDetection.consumedNodeIds) {
               consumedNodeIds.add(id);
             }
+            emitContainerPaint(true);
             pushElement({
               id: child.id,
               name: child.name || "Table",
@@ -1306,7 +1344,7 @@ export class FigmaCanvasParser {
             processChildren(child, effectiveOpacity, childClipBounds);
           }
         } else if (child.type === "TEXT") {
-          const textRuns = this.extractTextRuns(child, scaleX);
+          const textRuns = figmaTextRuns(child, scaleX);
           const style = this.extractStyle(child, scaleX);
           const align = this.extractTextAlign(child);
 
@@ -1358,6 +1396,7 @@ export class FigmaCanvasParser {
           // NOT a container background fill. Remove fillColor so the text box has a transparent background.
           delete style.fillColor;
           delete style.fillOpacity;
+          delete style.gradient;
 
           const padTop = ((child as any).paddingTop || 0) * scaleY;
           const padRight = ((child as any).paddingRight || 0) * scaleX;
@@ -1667,138 +1706,7 @@ export class FigmaCanvasParser {
           child.type === "COMPONENT" ||
           child.type === "INSTANCE"
         ) {
-          const style = this.extractStyle(child, scaleX);
-          const hasFill = !!style.fillColor;
-          const hasStroke = !!style.strokeColor && (style.strokeWidth || 0) > 0;
-
-          const bs = style.borderSides;
-          const isPartialBorder =
-            hasStroke &&
-            bs !== undefined &&
-            ((bs.top ?? 0) === 0 ||
-              (bs.right ?? 0) === 0 ||
-              (bs.bottom ?? 0) === 0 ||
-              (bs.left ?? 0) === 0);
-
-          if (isPartialBorder) {
-            // 1. If has background fill, emit a card with fill only (no 4-sided stroke)
-            if (hasFill) {
-              pushElement({
-                id: child.id,
-                name: child.name,
-                type: "card",
-                bounds: { x: xPt, y: yPt, width: wPt, height: hPt },
-                zIndex: currentZIndex++,
-                rotation: (child as any).rotation,
-                opacity: finalElemOpacity,
-                style: {
-                  fillColor: style.fillColor,
-                  fillOpacity: style.fillOpacity,
-                  cornerRadius: style.cornerRadius,
-                  cornerRadii: style.cornerRadii,
-                  shadow: style.shadow,
-                },
-                sourceNodeId: child.id,
-                sourceNodeType: child.type,
-                geometryProvenance: "PRIMITIVE_SHAPE",
-              });
-            }
-
-            // 2. Emit separate line elements for the active border sides
-            const strokeColor = style.strokeColor;
-            const strokeDashed = style.strokeDashed;
-
-            if ((bs.bottom ?? 0) > 0) {
-              pushElement({
-                id: `${child.id}_b`,
-                name: `${child.name || "border"}_bottom`,
-                type: "line",
-                bounds: { x: xPt, y: yPt + hPt, width: wPt, height: 1 },
-                zIndex: currentZIndex++,
-                rotation: 0,
-                opacity: finalElemOpacity,
-                style: {
-                  strokeColor,
-                  strokeWidth: bs.bottom,
-                  strokeDashed,
-                },
-                sourceNodeId: child.id,
-                sourceNodeType: child.type,
-                geometryProvenance: "PRIMITIVE_SHAPE",
-              });
-            }
-            if ((bs.top ?? 0) > 0) {
-              pushElement({
-                id: `${child.id}_t`,
-                name: `${child.name || "border"}_top`,
-                type: "line",
-                bounds: { x: xPt, y: yPt, width: wPt, height: 1 },
-                zIndex: currentZIndex++,
-                rotation: 0,
-                opacity: finalElemOpacity,
-                style: {
-                  strokeColor,
-                  strokeWidth: bs.top,
-                  strokeDashed,
-                },
-                sourceNodeId: child.id,
-                sourceNodeType: child.type,
-                geometryProvenance: "PRIMITIVE_SHAPE",
-              });
-            }
-            if ((bs.left ?? 0) > 0) {
-              pushElement({
-                id: `${child.id}_l`,
-                name: `${child.name || "border"}_left`,
-                type: "line",
-                bounds: { x: xPt, y: yPt, width: 1, height: hPt },
-                zIndex: currentZIndex++,
-                rotation: 0,
-                opacity: finalElemOpacity,
-                style: {
-                  strokeColor,
-                  strokeWidth: bs.left,
-                  strokeDashed,
-                },
-                sourceNodeId: child.id,
-                sourceNodeType: child.type,
-                geometryProvenance: "PRIMITIVE_SHAPE",
-              });
-            }
-            if ((bs.right ?? 0) > 0) {
-              pushElement({
-                id: `${child.id}_r`,
-                name: `${child.name || "border"}_right`,
-                type: "line",
-                bounds: { x: xPt + wPt, y: yPt, width: 1, height: hPt },
-                zIndex: currentZIndex++,
-                rotation: 0,
-                opacity: finalElemOpacity,
-                style: {
-                  strokeColor,
-                  strokeWidth: bs.right,
-                  strokeDashed,
-                },
-                sourceNodeId: child.id,
-                sourceNodeType: child.type,
-                geometryProvenance: "PRIMITIVE_SHAPE",
-              });
-            }
-          } else if (hasFill || hasStroke) {
-            pushElement({
-              id: child.id,
-              name: child.name,
-              type: "card",
-              bounds: { x: xPt, y: yPt, width: wPt, height: hPt },
-              zIndex: currentZIndex++,
-              rotation: (child as any).rotation,
-              opacity: finalElemOpacity,
-              style,
-              sourceNodeId: child.id,
-              sourceNodeType: child.type,
-              geometryProvenance: "PRIMITIVE_SHAPE",
-            });
-          }
+          emitContainerPaint();
 
           // Process nested children inside this container
           processChildren(child, effectiveOpacity, childClipBounds);
@@ -1856,7 +1764,6 @@ export class FigmaCanvasParser {
     }
 
     this.imageCounter++;
-    const resId = `image${this.imageCounter}.png`;
     const dataUrl = this.imageMap[imageRef];
 
     let data: Uint8Array;
@@ -1877,10 +1784,12 @@ export class FigmaCanvasParser {
       );
     }
 
+    const format = imageFormat(data, mimeType);
+    const resId = `image${this.imageCounter}.${format.ext}`;
     this.resources[resId] = {
       id: resId,
       name: resId,
-      mimeType,
+      mimeType: format.mimeType,
       data,
     };
 
@@ -1895,24 +1804,31 @@ export class FigmaCanvasParser {
     const style: CanvasStyle = {};
 
     // 1. Fills
-    if (node.fills && node.fills.length > 0) {
-      const visibleFills = node.fills.filter((f) => f.visible !== false);
-      const solid = visibleFills.find((f) => f.type === "SOLID");
+    const fills =
+      node.fills && node.fills.length > 0
+        ? node.fills
+        : (node as any).background && (node as any).background.length > 0
+          ? (node as any).background
+          : undefined;
+
+    if (fills && fills.length > 0) {
+      const visibleFills = fills.filter((f: any) => f.visible !== false);
+      const solid = visibleFills.find((f: any) => f.type === "SOLID");
       const gradient = visibleFills.find(
-        (f) =>
+        (f: any) =>
           (f.type === "GRADIENT_LINEAR" || f.type === "GRADIENT_RADIAL") &&
           Array.isArray(f.gradientStops) &&
           f.gradientStops.length > 0,
       );
 
       if (solid && solid.color) {
-        style.fillColor = this.figmaColorToHex(solid.color);
+        style.fillColor = figmaColorToHex(solid.color);
         style.fillOpacity = solid.opacity ?? solid.color.a ?? 1.0;
       } else if (gradient && gradient.gradientStops && gradient.gradientStops.length > 0) {
         const stops: CanvasGradientStop[] = gradient.gradientStops
           .filter((s: any) => s.color)
           .map((s: any) => ({
-            color: this.figmaColorToHex(s.color),
+            color: figmaColorToHex(s.color),
             opacity: s.color.a ?? 1.0,
             position: typeof s.position === "number" ? s.position : 0,
           }));
@@ -1941,6 +1857,12 @@ export class FigmaCanvasParser {
           style.fillColor = stops[0].color;
           style.fillOpacity = gradient.opacity ?? stops[0].opacity ?? 1.0;
         }
+      }
+    } else if ((node as any).backgroundColor) {
+      const bg = (node as any).backgroundColor;
+      if (bg && (bg.a ?? 1) > 0) {
+        style.fillColor = figmaColorToHex(bg);
+        style.fillOpacity = bg.a ?? 1.0;
       }
     }
 
@@ -1971,7 +1893,7 @@ export class FigmaCanvasParser {
         (s) => s.type === "SOLID" && s.visible !== false,
       );
       if (stroke && stroke.color) {
-        style.strokeColor = this.figmaColorToHex(stroke.color);
+        style.strokeColor = figmaColorToHex(stroke.color);
         style.strokeWidth = rawWeight * scale;
         const dashes = (node as any).strokeDashes;
         if (dashes && dashes.length > 0) {
@@ -2017,7 +1939,7 @@ export class FigmaCanvasParser {
       );
       if (shadowEffect && shadowEffect.color) {
         style.shadow = {
-          color: this.figmaColorToHex(shadowEffect.color),
+          color: figmaColorToHex(shadowEffect.color),
           opacity:
             typeof shadowEffect.color.a === "number"
               ? shadowEffect.color.a
@@ -2106,244 +2028,6 @@ export class FigmaCanvasParser {
    * Extracts text runs from a Figma TEXT node, taking into account
    * character style overrides if present.
    */
-  private extractTextRuns(node: FigmaNode, scale: number): CanvasTextRun[] {
-    const characters = node.characters || "";
-    if (!characters) return [];
-
-    const defaultFontFamily = node.style?.fontFamily || "Inter";
-    const defaultFontSize = (node.style?.fontSize || 12) * scale;
-    const rawWeight = node.style?.fontWeight;
-    const defaultFontWeight =
-      typeof rawWeight === "number"
-        ? rawWeight
-        : rawWeight
-          ? parseInt(String(rawWeight), 10) || 400
-          : 400;
-    const defaultItalic =
-      node.style?.italic ||
-      node.style?.fontPostScriptName?.toLowerCase().includes("italic") ||
-      false;
-    const defaultUnderline = node.style?.textDecoration === "UNDERLINE";
-    const defaultStrike = node.style?.textDecoration === "STRIKETHROUGH";
-
-    const lineHeightUnit = (node.style as any)?.lineHeightUnit as
-      | string
-      | undefined;
-    let defaultLineHeightPt: number | undefined;
-    if (lineHeightUnit !== "INTRINSIC_%") {
-      if (
-        typeof node.style?.lineHeightPx === "number" &&
-        node.style.lineHeightPx > 0
-      ) {
-        defaultLineHeightPt = node.style.lineHeightPx * scale;
-      } else if (
-        typeof (node.style as any)?.lineHeightPercentFontSize === "number" &&
-        (node.style as any).lineHeightPercentFontSize > 0
-      ) {
-        defaultLineHeightPt =
-          defaultFontSize *
-          ((node.style as any).lineHeightPercentFontSize / 100);
-      }
-    }
-
-    const defaultLetterSpacingPt =
-      typeof node.style?.letterSpacing === "number" &&
-      node.style.letterSpacing !== 0
-        ? node.style.letterSpacing * scale
-        : undefined;
-
-    // Text color from fills (or style.fills fallback in simplified fixtures)
-    let defaultColor = "#000000";
-    const textFills =
-      node.fills && node.fills.length > 0
-        ? node.fills
-        : ((node.style as any)?.fills as any[] | undefined);
-    if (textFills && textFills.length > 0) {
-      const solid = textFills.find(
-        (f) => f.type === "SOLID" && f.visible !== false,
-      );
-      const gradient = textFills.find(
-        (f) =>
-          (f.type === "GRADIENT_LINEAR" || f.type === "GRADIENT_RADIAL") &&
-          f.visible !== false &&
-          Array.isArray(f.gradientStops) &&
-          f.gradientStops.length > 0,
-      );
-      if (solid && solid.color) {
-        defaultColor = this.figmaColorToHex(solid.color);
-      } else if (gradient && gradient.gradientStops && gradient.gradientStops[0]?.color) {
-        defaultColor = this.figmaColorToHex(gradient.gradientStops[0].color);
-      }
-    }
-
-    const runs: CanvasTextRun[] = [];
-
-    // Check for characterStyleOverrides
-    const overrides = node.characterStyleOverrides;
-    const styleTable = node.styleOverrideTable;
-
-    if (
-      overrides &&
-      Array.isArray(overrides) &&
-      overrides.length > 0 &&
-      styleTable
-    ) {
-      let currentRunText = "";
-      let currentStyleKey: string | number = overrides[0] ?? 0;
-
-      for (let i = 0; i < characters.length; i++) {
-        const char = characters[i];
-        const styleKey: string | number = overrides[i] ?? 0;
-
-        if (styleKey === currentStyleKey) {
-          currentRunText += char;
-        } else {
-          if (currentRunText) {
-            runs.push(
-              this.createRun(
-                currentRunText,
-                currentStyleKey,
-                styleTable,
-                defaultFontFamily,
-                defaultFontSize,
-                defaultFontWeight,
-                defaultItalic,
-                defaultUnderline,
-                defaultStrike,
-                defaultColor,
-                defaultLineHeightPt,
-                defaultLetterSpacingPt,
-                scale,
-              ),
-            );
-          }
-          currentRunText = char;
-          currentStyleKey = styleKey;
-        }
-      }
-
-      if (currentRunText) {
-        runs.push(
-          this.createRun(
-            currentRunText,
-            currentStyleKey,
-            styleTable,
-            defaultFontFamily,
-            defaultFontSize,
-            defaultFontWeight,
-            defaultItalic,
-            defaultUnderline,
-            defaultStrike,
-            defaultColor,
-            defaultLineHeightPt,
-            defaultLetterSpacingPt,
-            scale,
-          ),
-        );
-      }
-    } else {
-      // Single run
-      runs.push({
-        text: characters,
-        fontFamily: defaultFontFamily,
-        fontSizePt: defaultFontSize,
-        fontWeight: defaultFontWeight,
-        italic: defaultItalic,
-        underline: defaultUnderline,
-        strike: defaultStrike,
-        color: defaultColor,
-        lineHeightPt: defaultLineHeightPt,
-        letterSpacingPt: defaultLetterSpacingPt,
-      });
-    }
-
-    return runs;
-  }
-
-  private createRun(
-    text: string,
-    styleKey: number | string,
-    styleTable: Record<string | number, any>,
-    defaultFamily: string,
-    defaultSize: number,
-    defaultWeight: number,
-    defaultItalic: boolean,
-    defaultUnderline: boolean,
-    defaultStrike: boolean,
-    defaultColor: string,
-    defaultLineHeightPt: number | undefined,
-    defaultLetterSpacingPt: number | undefined,
-    scale: number,
-  ): CanvasTextRun {
-    const override = styleTable[String(styleKey)];
-    if (!override) {
-      return {
-        text,
-        fontFamily: defaultFamily,
-        fontSizePt: defaultSize,
-        fontWeight: defaultWeight,
-        italic: defaultItalic,
-        underline: defaultUnderline,
-        strike: defaultStrike,
-        color: defaultColor,
-        lineHeightPt: defaultLineHeightPt,
-        letterSpacingPt: defaultLetterSpacingPt,
-      };
-    }
-
-    let color = defaultColor;
-    if (override.fills && override.fills.length > 0) {
-      const solid = override.fills.find(
-        (f: FigmaPaint) => f.type === "SOLID" && f.visible !== false,
-      );
-      if (solid && solid.color) {
-        color = this.figmaColorToHex(solid.color);
-      }
-    }
-
-    const rawWeight = override.fontWeight;
-    const resolvedWeight =
-      typeof rawWeight === "number"
-        ? rawWeight
-        : rawWeight
-          ? parseInt(String(rawWeight), 10) || defaultWeight
-          : defaultWeight;
-
-    let lineHeightPt = defaultLineHeightPt;
-    if (override.lineHeightUnit !== "INTRINSIC_%") {
-      if (
-        typeof override.lineHeightPx === "number" &&
-        override.lineHeightPx > 0
-      ) {
-        lineHeightPt = override.lineHeightPx * scale;
-      }
-    }
-
-    const letterSpacingPt =
-      typeof override.letterSpacing === "number" && override.letterSpacing !== 0
-        ? override.letterSpacing * scale
-        : defaultLetterSpacingPt;
-
-    return {
-      text,
-      fontFamily: override.fontFamily || defaultFamily,
-      fontSizePt: override.fontSize ? override.fontSize * scale : defaultSize,
-      fontWeight: resolvedWeight,
-      italic:
-        override.italic !== undefined
-          ? override.italic
-          : override.fontPostScriptName?.toLowerCase().includes("italic") ||
-            defaultItalic,
-      underline:
-        override.textDecoration === "UNDERLINE" ? true : defaultUnderline,
-      strike:
-        override.textDecoration === "STRIKETHROUGH" ? true : defaultStrike,
-      color,
-      lineHeightPt,
-      letterSpacingPt,
-    };
-  }
-
   private extractTextAlign(
     node: FigmaNode,
   ): "left" | "center" | "right" | "justify" {
@@ -2354,16 +2038,4 @@ export class FigmaCanvasParser {
     return "left";
   }
 
-  private figmaColorToHex(c: FigmaColor): string {
-    const r = Math.round((c.r ?? 0) * 255);
-    const g = Math.round((c.g ?? 0) * 255);
-    const b = Math.round((c.b ?? 0) * 255);
-    return (
-      "#" +
-      [r, g, b]
-        .map((x) => x.toString(16).padStart(2, "0"))
-        .join("")
-        .toUpperCase()
-    );
-  }
 }

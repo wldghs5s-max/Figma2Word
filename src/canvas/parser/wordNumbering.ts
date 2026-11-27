@@ -1,0 +1,116 @@
+import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import type { CanvasTextRun } from "../types.js";
+
+function tagAttributes(xml: string, name: string) {
+  return parseXmlAttributes(xml.match(new RegExp("<w:" + name + "\\b[^>]*>"))?.[0] ?? "");
+}
+
+export function wordListProperties(pPr: string) {
+  const numPr = pPr.match(/<w:numPr\b[^>]*>([\s\S]*?)<\/w:numPr>/)?.[1] ?? "";
+  const numId = tagAttributes(numPr, "numId")["w:val"];
+  const ilvl = tagAttributes(numPr, "ilvl")["w:val"];
+  return { ...(numId !== undefined && { numId }), ...(ilvl !== undefined && { listLevel: Number(ilvl) }) };
+}
+
+function readLevel(xml: string) {
+  const value = (name: string) => tagAttributes(xml, name)["w:val"];
+  const indent = tagAttributes(xml, "ind");
+  const fonts = tagAttributes(xml, "rFonts");
+  return {
+    start: Number(value("start") ?? 0),
+    format: value("numFmt") ?? "decimal",
+    pattern: unescapeXmlEntities(value("lvlText") ?? ""),
+    suffix: value("suff") ?? "tab",
+    restart: value("lvlRestart"),
+    legal: /<w:isLgl\b/.test(xml) && !/^(0|off|false)$/.test(value("isLgl") ?? ""),
+    left: Number(indent["w:start"] ?? indent["w:left"] ?? 0),
+    hanging: Number(indent["w:hanging"] ?? 0),
+    font: fonts["w:ascii"] ?? fonts["w:hAnsi"],
+  };
+}
+
+type Level = ReturnType<typeof readLevel>;
+
+export function formatWordCounter(n: number, format: string) {
+  if (format === "decimalZero") return String(n).padStart(2, "0");
+  if (n < 1 || n > 3999) return String(n);
+  if (format === "ganada") return "가나다라마바사아자차카타파하"[(n - 1) % 14];
+  if (format === "chosung") return "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"[(n - 1) % 14];
+  if (format === "upperLetter" || format === "lowerLetter") {
+    const first = format === "upperLetter" ? 65 : 97;
+    return String.fromCharCode(first + (n - 1) % 26).repeat(Math.ceil(n / 26));
+  }
+  if (format === "upperRoman" || format === "lowerRoman") {
+    let roman = "";
+    for (const [value, token] of [[1000,"M"],[900,"CM"],[500,"D"],[400,"CD"],[100,"C"],[90,"XC"],
+      [50,"L"],[40,"XL"],[10,"X"],[9,"IX"],[5,"V"],[4,"IV"],[1,"I"]] as const) {
+      roman += token.repeat(Math.floor(n / value));
+      n %= value;
+    }
+    return format === "upperRoman" ? roman : roman.toLowerCase();
+  }
+  return String(n);
+}
+
+export interface WordListLabel {
+  text: string;
+  fontFamily?: string;
+  leftTwips: number;
+  hangingTwips: number;
+}
+
+export function prependListLabel(runs: CanvasTextRun[], label?: WordListLabel) {
+  if (!label?.text) return;
+  runs.unshift({ ...runs[0], text: label.text, ...(label.fontFamily && { fontFamily: label.fontFamily }) });
+}
+
+/** Numbering is shared across body blocks, including paragraphs nested in table cells. */
+export class WordNumbering {
+  private lists = new Map<string, { levels: Map<number, Level>; values: Map<number, number> }>();
+
+  constructor(xml: string) {
+    const definitions = new Map<string, Map<number, Level>>();
+    for (const [, attrs, body] of xml.matchAll(/<w:abstractNum\b([^>]*)>([\s\S]*?)<\/w:abstractNum>/g)) {
+      const levels = new Map<number, Level>();
+      for (const [, levelAttrs, levelBody] of body.matchAll(/<w:lvl\b([^>]*)>([\s\S]*?)<\/w:lvl>/g)) {
+        levels.set(Number(parseXmlAttributes(levelAttrs)["w:ilvl"]), readLevel(levelBody));
+      }
+      definitions.set(parseXmlAttributes(attrs)["w:abstractNumId"], levels);
+    }
+    for (const [, attrs, body] of xml.matchAll(/<w:num\b([^>]*)>([\s\S]*?)<\/w:num>/g)) {
+      const levels = new Map(definitions.get(tagAttributes(body, "abstractNumId")["w:val"]));
+      for (const [, levelAttrs, overrides] of body.matchAll(/<w:lvlOverride\b([^>]*)>([\s\S]*?)<\/w:lvlOverride>/g)) {
+        const index = Number(parseXmlAttributes(levelAttrs)["w:ilvl"]);
+        const detail = overrides.match(/<w:lvl\b[^>]*>([\s\S]*?)<\/w:lvl>/);
+        const level = detail ? readLevel(detail[1]) : levels.get(index);
+        const start = tagAttributes(overrides, "startOverride")["w:val"];
+        if (level) levels.set(index, start === undefined ? level : { ...level, start: Number(start) });
+      }
+      this.lists.set(parseXmlAttributes(attrs)["w:numId"], { levels, values: new Map() });
+    }
+  }
+
+  next({ numId, listLevel = 0 }: { numId?: string; listLevel?: number }): WordListLabel | undefined {
+    if (!numId || numId === "0") return;
+    const list = this.lists.get(numId);
+    const level = list?.levels.get(listLevel);
+    if (!list || !level) return { text: "• ", leftTwips: 0, hangingTwips: 0 };
+    for (const [index, child] of list.levels) {
+      const restart = Number(child.restart ?? index);
+      if (index > listLevel && (restart > index ? index : restart) === listLevel + 1) list.values.delete(index);
+    }
+    list.values.set(listLevel, (list.values.get(listLevel) ?? level.start - 1) + 1);
+    const label = level.format === "none" ? "" : level.pattern.replace(/%([1-9])/g, (_, digit) => {
+      const index = Number(digit) - 1;
+      const referenced = list.levels.get(index);
+      if (!referenced || index > listLevel) return "";
+      return formatWordCounter(list.values.get(index) ?? referenced.start, level.legal ? "decimal" : referenced.format);
+    });
+    const symbolBullet = level.font?.toLowerCase() === "symbol" && label === "\uF0B7";
+    return {
+      text: (symbolBullet ? "•" : label) + (label && level.suffix !== "nothing" ? " " : ""),
+      fontFamily: symbolBullet ? undefined : level.font,
+      leftTwips: level.left, hangingTwips: level.hanging,
+    };
+  }
+}

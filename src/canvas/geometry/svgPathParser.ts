@@ -761,7 +761,7 @@ export function vmlToSvgPath(vmlPath: string): string {
   // v -> c (relative curveto)
   // x -> Z (closepath)
   // z -> Z (closepath)
-  return s.replace(/([a-df-wyzA-DF-WYZ])/g, (cmd) => {
+  return s.replace(/[mlcrtvxz]/gi, (cmd) => {
     switch (cmd.toLowerCase()) {
       case "m": return "M";
       case "l": return "L";

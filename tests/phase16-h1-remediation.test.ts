@@ -12,6 +12,29 @@ describe("Phase 16 H1 Remediation Tests", () => {
   // F-03: VML Absolute Coordinate Reverse-Parsing Error
   // =========================================================================
   describe("F-03: VML Path Parser & Absolute Coordinate Handling", () => {
+    it("places paths in the declared VML coordinate space and preserves whitespace inside the shape", async () => {
+      const xml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">
+        <w:body><w:p><w:r><w:pict><v:shape style="position:absolute;left:10pt;top:20pt;width:80pt;height:40pt"
+        coordorigin="100,200" coordsize="800,400" path="m 300,300 l 700,300 l 700,500 x e" filled="t" fillcolor="#FF0000"/></w:pict></w:r></w:p></w:body></w:document>`;
+      const zip = new JSZip().file("word/document.xml", xml);
+      const doc = await new DocxCanvasParser().parse(await zip.generateAsync({ type: "nodebuffer" }));
+      const shape = doc.pages[0].elements[0];
+      expect(shape.bounds).toEqual({ x: 10, y: 20, width: 80, height: 40 });
+      expect(shape.vectorPoints).toEqual([{ x: 2000, y: 1000 }, { x: 6000, y: 1000 }, { x: 6000, y: 3000 }]);
+      const docx = await new DocxCanvasRenderer().renderToBuffer(doc);
+      const restored = await new DocxCanvasParser().parse(docx);
+      expect(restored.pages[0].elements[0].vectorPoints).toEqual(shape.vectorPoints);
+      zip.file("word/document.xml", xml.replace('coordsize="800,400"', 'coordsize="400,200"'));
+      const cropped = await new DocxCanvasParser().parse(await zip.generateAsync({ type: "nodebuffer" }));
+      expect(cropped.pages[0].elements[0].clipBounds).toEqual(shape.bounds);
+      const hwpx = await JSZip.loadAsync(await new HwpxCanvasRenderer().renderToBuffer(cropped));
+      const section = await hwpx.file("Contents/section0.xml")!.async("string");
+      const points = [...section.matchAll(/<hc:pt x="(\d+)" y="(\d+)"\/>/g)].map(m => [Number(m[1]), Number(m[2])]);
+      expect(points).toContainEqual([4000, 2000]);
+      expect(points).toContainEqual([8000, 4000]);
+      expect(points.every(([x, y]) => x <= 8000 && y <= 4000)).toBe(true);
+    });
+
     it("should parse VML lowercase m, l, c as absolute coordinates rather than SVG relative coordinates", async () => {
       // VML path for a triangle or rectangle
       // In VML: m 0,0 (move to 0,0), l 1000,0 (line to 1000,0), l 1000,1000 (line to 1000,1000)
@@ -44,6 +67,12 @@ describe("Phase 16 H1 Remediation Tests", () => {
       const vectorElem = doc.pages[0].elements[0];
       expect(vectorElem.type).toBe("vector");
       expect(vectorElem.vectorPoints).toBeDefined();
+      expect(vectorElem.vectorSubpaths?.[0].closed).toBe(true);
+      const hwpx = await JSZip.loadAsync(await new HwpxCanvasRenderer().renderToBuffer(doc));
+      const section = await hwpx.file("Contents/section0.xml")!.async("string");
+      expect(section).toContain("<hp:polygon ");
+      expect(section).toContain('faceColor="#FF0000"');
+      expect(section).not.toContain("<hp:line ");
 
       // If incorrectly treated as SVG relative:
       // Point 0: (0, 0)
