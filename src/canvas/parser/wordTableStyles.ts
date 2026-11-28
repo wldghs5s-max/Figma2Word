@@ -1,11 +1,11 @@
 import { parseXmlAttributes } from "./wordXml.js";
+import { WordThemeColors } from "./wordThemeColors.js";
 
-export function wordCellFill(tcPr: string): { backgroundColor?: string | null } {
+export function wordCellFill(tcPr: string, theme: WordThemeColors): { backgroundColor?: string | null } {
   const shading = tcPr.match(/<w:shd\b[^>]*>/)?.[0];
   if (!shading) return {};
   const attrs = parseXmlAttributes(shading);
-  const rgb = attrs["w:fill"]?.replace(/^#/, "");
-  return { backgroundColor: attrs["w:val"] !== "nil" && rgb && /^[a-f\d]{6}$/i.test(rgb) ? "#" + rgb : null };
+  return { backgroundColor: attrs["w:val"] === "nil" ? null : theme.resolve(attrs, "fill") ?? null };
 }
 
 function value(xml: string, name: string): string | undefined {

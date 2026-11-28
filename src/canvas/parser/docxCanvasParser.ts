@@ -16,6 +16,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellFill } from "./wordTableStyles.js";
+import { WordThemeColors } from "./wordThemeColors.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import { wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
@@ -252,14 +253,15 @@ interface WordStyleSheet {
   defaults: PartialParagraphStyle;
   styles: Map<string, PartialParagraphStyle>;
   tables: WordTableStyles<PartialParagraphStyle & { backgroundColor?: string | null }>;
+  theme: WordThemeColors;
   defaultParagraphId?: string;
 }
 
-function parseStylesXml(stylesXml?: string): WordStyleSheet {
+function parseStylesXml(stylesXml: string, theme: WordThemeColors): WordStyleSheet {
   const defaults: PartialParagraphStyle = { fontFamily: "Pretendard", fontSizePt: 10, color: "#000000" };
   const rawStyles = new Map<string, PartialParagraphStyle & { basedOn?: string }>();
   const tables: WordStyleSheet["tables"] = new WordTableStyles();
-  if (!stylesXml) return { defaults, styles: new Map(), tables };
+  if (!stylesXml) return { defaults, styles: new Map(), tables, theme };
   let defaultParagraphId: string | undefined;
 
   const extractStyleProps = (block: string): PartialParagraphStyle => {
@@ -279,8 +281,8 @@ function parseStylesXml(stylesXml?: string): WordStyleSheet {
     }
     const colorTag = rPr.match(/<w:color\b[\s\S]*?>/)?.[0];
     if (colorTag) {
-      const col = parseXmlAttributes(colorTag)["w:val"];
-      if (col && col.toLowerCase() !== "auto") out.color = col.startsWith("#") ? col : `#${col}`;
+      const color = theme.resolve(parseXmlAttributes(colorTag), "val");
+      if (color) out.color = color;
     }
     const b = isWordToggleEnabled(rPr, "w:b");
     if (b !== undefined) out.bold = b;
@@ -316,7 +318,7 @@ function parseStylesXml(stylesXml?: string): WordStyleSheet {
     if (attrs["w:type"] === "table") {
       tables.add(styleId, body, /^(1|true|on)$/i.test(attrs["w:default"] ?? ""), xml => ({
         ...extractStyleProps(xml),
-        ...wordCellFill(xml.match(/<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/)?.[0] ?? ""),
+        ...wordCellFill(xml.match(/<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/)?.[0] ?? "", theme),
       }));
       continue;
     }
@@ -348,7 +350,7 @@ function parseStylesXml(stylesXml?: string): WordStyleSheet {
   const h3 = resolved.get("Heading3");
   if (!h3 || !h3.fontSizePt) resolved.set("Heading3", { ...defaults, bold: true, fontSizePt: 12, ...h3 });
 
-  return { defaults, styles: resolved, tables, defaultParagraphId };
+  return { defaults, styles: resolved, tables, theme, defaultParagraphId };
 }
 
 interface BodyBlock {
@@ -519,9 +521,6 @@ export class DocxCanvasParser {
     }
 
     const docXml = await docXmlFile.async("string");
-    const stylesXmlFile = zip.file("word/styles.xml");
-    const stylesXml = stylesXmlFile ? await stylesXmlFile.async("string") : undefined;
-    const styleSheet = parseStylesXml(stylesXml);
 
     const warnings: string[] = [];
     const notices: string[] = [];
@@ -541,6 +540,8 @@ export class DocxCanvasParser {
     let hasChartRel = false;
     let numberingPart = "word/numbering.xml";
     let settingsPart = "word/settings.xml";
+    let stylesPart = "word/styles.xml";
+    let themePart: string | undefined;
     const runningParts = new Map<string, string>();
     const readRelationships = async (sourcePart: string) => {
       const relsMap = new Map<string, string>();
@@ -575,6 +576,8 @@ export class DocxCanvasParser {
           if (sourcePart === "word/document.xml") {
             if (kind === "numbering") numberingPart = part;
             if (kind === "settings") settingsPart = part;
+            if (kind === "styles") stylesPart = part;
+            if (kind === "theme") themePart = part;
             if (kind === "header" || kind === "footer") runningParts.set(attrs.Id, part);
           }
           if (kind !== "image" && !(attrs.Type === undefined && target.includes("media/"))) continue;
@@ -600,6 +603,11 @@ export class DocxCanvasParser {
       return relsMap;
     };
     const relsMap = await readRelationships("word/document.xml");
+    const [stylesXml, themeXml, settings] = await Promise.all([
+      zip.file(stylesPart)?.async("string"), themePart ? zip.file(themePart)?.async("string") : undefined,
+      zip.file(settingsPart)?.async("string"),
+    ]);
+    const styleSheet = parseStylesXml(stylesXml ?? "", new WordThemeColors(themeXml ?? "", settings ?? ""));
     const numberingXml = await zip.file(numberingPart)?.async("string") ?? "";
     const numbering = new WordNumbering(numberingXml);
     // Diagnostic Scope Checks (F-14):
@@ -963,8 +971,7 @@ export class DocxCanvasParser {
     flushPage(true);
 
     if (runningParts.size > 0) {
-      const settings = await zip.file(settingsPart)?.async("string") ?? "";
-      const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
+      const evenOdd = isWordToggleEnabled(settings ?? "", "w:evenAndOddHeaders");
       const cache = new Map<string, { blocks: BodyBlock[]; images: Map<string, string> }>();
       const sectionPageCounts = sections.map(() => 0);
       for (const index of pageSections) sectionPageCounts[index]++;
@@ -1396,9 +1403,7 @@ export class DocxCanvasParser {
       let color = inherited?.color || "#000000";
       if (colorMatch) {
         const cAttrs = parseXmlAttributes(colorMatch[0]);
-        if (cAttrs["w:val"] && cAttrs["w:val"].toLowerCase() !== "auto") {
-          color = cAttrs["w:val"].startsWith("#") ? cAttrs["w:val"] : `#${cAttrs["w:val"]}`;
-        }
+        color = styleSheet.theme.resolve(cAttrs, "val") ?? color;
       }
 
       let letterSpacingPt: number | undefined;
@@ -1729,9 +1734,8 @@ export class DocxCanvasParser {
         if (bAttrs["w:val"] === "none" || bAttrs["w:val"] === "nil") {
           defaultBorderWidth = 0;
         } else {
-          if (bAttrs["w:color"]) {
-            defaultBorderColor = bAttrs["w:color"].toLowerCase() === "auto" ? "#000000" : `#${bAttrs["w:color"]}`;
-          }
+          defaultBorderColor = styleSheet.theme.resolve(bAttrs, "color") ??
+            (bAttrs["w:color"] === "auto" ? "#000000" : defaultBorderColor);
           if (bAttrs["w:sz"]) {
             const sz = parseInt(bAttrs["w:sz"], 10);
             if (!isNaN(sz) && sz > 0) defaultBorderWidth = Math.max(0.5, sz / 8);
@@ -1792,7 +1796,7 @@ export class DocxCanvasParser {
           spannedW += colWidthsPt[colCursor + dc];
         }
 
-        const cellStyle = { ...cellStyleAt(r, colCursor, colSpan), ...wordCellFill(tcPrXml) };
+        const cellStyle = { ...cellStyleAt(r, colCursor, colSpan), ...wordCellFill(tcPrXml, styleSheet.theme) };
         const { backgroundColor, ...tableTextStyle } = cellStyle;
 
         let borderColor = defaultBorderColor;
@@ -1804,9 +1808,8 @@ export class DocxCanvasParser {
             const ba = parseXmlAttributes(tb);
             if (ba["w:val"] === "none" || ba["w:val"] === "nil") borderWidth = 0;
             else {
-              if (ba["w:color"]) {
-                borderColor = ba["w:color"].toLowerCase() === "auto" ? "#000000" : `#${ba["w:color"]}`;
-              }
+              borderColor = styleSheet.theme.resolve(ba, "color") ??
+                (ba["w:color"] === "auto" ? "#000000" : borderColor);
               if (ba["w:sz"]) {
                 const sz = parseInt(ba["w:sz"], 10);
                 if (!isNaN(sz) && sz > 0) borderWidth = Math.max(0.5, sz / 8);
