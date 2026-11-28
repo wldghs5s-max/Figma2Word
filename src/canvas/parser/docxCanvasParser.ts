@@ -15,6 +15,7 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { WordTableStyles, wordCellFill } from "./wordTableStyles.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import { wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
@@ -250,13 +251,15 @@ function positionInlineRow(row: CanvasElement[]): number {
 interface WordStyleSheet {
   defaults: PartialParagraphStyle;
   styles: Map<string, PartialParagraphStyle>;
+  tables: WordTableStyles<PartialParagraphStyle & { backgroundColor?: string | null }>;
   defaultParagraphId?: string;
 }
 
 function parseStylesXml(stylesXml?: string): WordStyleSheet {
   const defaults: PartialParagraphStyle = { fontFamily: "Pretendard", fontSizePt: 10, color: "#000000" };
   const rawStyles = new Map<string, PartialParagraphStyle & { basedOn?: string }>();
-  if (!stylesXml) return { defaults, styles: new Map() };
+  const tables: WordStyleSheet["tables"] = new WordTableStyles();
+  if (!stylesXml) return { defaults, styles: new Map(), tables };
   let defaultParagraphId: string | undefined;
 
   const extractStyleProps = (block: string): PartialParagraphStyle => {
@@ -310,6 +313,13 @@ function parseStylesXml(stylesXml?: string): WordStyleSheet {
       defaultParagraphId = styleId;
     }
     const body = m[2];
+    if (attrs["w:type"] === "table") {
+      tables.add(styleId, body, /^(1|true|on)$/i.test(attrs["w:default"] ?? ""), xml => ({
+        ...extractStyleProps(xml),
+        ...wordCellFill(xml.match(/<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/)?.[0] ?? ""),
+      }));
+      continue;
+    }
     const props = extractStyleProps(body);
     const basedOnTag = body.match(/<w:basedOn\b[\s\S]*?>/)?.[0];
     const basedOn = basedOnTag ? parseXmlAttributes(basedOnTag)["w:val"] : undefined;
@@ -338,7 +348,7 @@ function parseStylesXml(stylesXml?: string): WordStyleSheet {
   const h3 = resolved.get("Heading3");
   if (!h3 || !h3.fontSizePt) resolved.set("Heading3", { ...defaults, bold: true, fontSizePt: 12, ...h3 });
 
-  return { defaults, styles: resolved, defaultParagraphId };
+  return { defaults, styles: resolved, tables, defaultParagraphId };
 }
 
 interface BodyBlock {
@@ -1427,13 +1437,14 @@ export class DocxCanvasParser {
   private resolveParagraphStyle(
     pXml: string,
     styleSheet: WordStyleSheet,
-    nativeFlow = true
+    nativeFlow = true,
+    tableStyle?: PartialParagraphStyle
   ): PartialParagraphStyle {
     const pPrXml = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
     const pStyleTag = pPrXml.match(/<w:pStyle\b[\s\S]*?>/)?.[0];
     const styleId = pStyleTag ? parseXmlAttributes(pStyleTag)["w:val"] : "";
     const namedStyle = styleSheet.styles.get(styleId) ?? styleSheet.styles.get(styleSheet.defaultParagraphId ?? "");
-    const base: PartialParagraphStyle = { ...styleSheet.defaults, ...namedStyle };
+    const base: PartialParagraphStyle = { ...styleSheet.defaults, ...tableStyle, ...namedStyle };
 
     const jc = resolveWordAlign(pPrXml);
     if (jc) base.align = jc;
@@ -1732,6 +1743,7 @@ export class DocxCanvasParser {
     const colCount = rows.reduce((n, row) => Math.max(n, row.before + row.after +
       row.cells.reduce((width, cell) => width + cell.span, 0)), rawColWidthsPt.length);
     if (colCount === 0) return null;
+    const cellStyleAt = styleSheet.tables.forTable(tblPrXml, rows.length, colCount);
     // Reject an unrepresentable grid before allocating rectangular occupancy arrays in the renderers.
     if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
     const knownWidths = rawColWidthsPt.filter(w => Number.isFinite(w) && w > 0);
@@ -1780,14 +1792,8 @@ export class DocxCanvasParser {
           spannedW += colWidthsPt[colCursor + dc];
         }
 
-        const shdMatch = tcPrXml.match(/<w:shd\b[\s\S]*?>/);
-        let backgroundColor: string | undefined;
-        if (shdMatch) {
-          const fill = parseXmlAttributes(shdMatch[0])["w:fill"];
-          if (fill && fill.toLowerCase() !== "auto") {
-            backgroundColor = fill.startsWith("#") ? fill : `#${fill}`;
-          }
-        }
+        const cellStyle = { ...cellStyleAt(r, colCursor, colSpan), ...wordCellFill(tcPrXml) };
+        const { backgroundColor, ...tableTextStyle } = cellStyle;
 
         let borderColor = defaultBorderColor;
         let borderWidth = defaultBorderWidth;
@@ -1826,7 +1832,7 @@ export class DocxCanvasParser {
 
         for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
           const pXml = tcParaXmls[pIdx];
-          const pStyle = this.resolveParagraphStyle(pXml, styleSheet);
+          const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, tableTextStyle);
           if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
           const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
           const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, innerWidth, images);
@@ -1856,7 +1862,7 @@ export class DocxCanvasParser {
           widthPt: Math.round(spannedW * 100) / 100,
           heightPt: neededCellH,
           innerPaddingPt: insets,
-          backgroundColor,
+          backgroundColor: backgroundColor ?? undefined,
           borderColor,
           borderWidth,
           textRuns: flatRuns,

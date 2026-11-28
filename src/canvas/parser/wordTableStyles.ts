@@ -1,0 +1,91 @@
+import { parseXmlAttributes } from "./wordXml.js";
+
+export function wordCellFill(tcPr: string): { backgroundColor?: string | null } {
+  const shading = tcPr.match(/<w:shd\b[^>]*>/)?.[0];
+  if (!shading) return {};
+  const attrs = parseXmlAttributes(shading);
+  const rgb = attrs["w:fill"]?.replace(/^#/, "");
+  return { backgroundColor: attrs["w:val"] !== "nil" && rgb && /^[a-f\d]{6}$/i.test(rgb) ? "#" + rgb : null };
+}
+
+function value(xml: string, name: string): string | undefined {
+  return parseXmlAttributes(xml.match(new RegExp("<w:" + name + "\\b[^>]*>"))?.[0] ?? "")["w:val"];
+}
+
+interface BandSizes { row?: number; column?: number }
+
+function bandSizes(xml: string): BandSizes {
+  const sizes: BandSizes = {};
+  for (const [key, tag] of [["row", "tblStyleRowBandSize"], ["column", "tblStyleColBandSize"]] as const) {
+    const n = Number(value(xml, tag));
+    if (Number.isInteger(n) && n >= 0 && n <= 3) sizes[key] = n;
+  }
+  return sizes;
+}
+
+interface Definition<T> {
+  basedOn?: string;
+  bands: BandSizes;
+  rules: Map<string, T>;
+}
+
+export class WordTableStyles<T extends object> {
+  private definitions = new Map<string, Definition<T>>();
+  private defaultId?: string;
+
+  add(id: string, body: string, isDefault: boolean, read: (xml: string) => T): void {
+    const rules = new Map<string, T>();
+    const base = body.replace(/<w:tblStylePr\b([^>]*)>([\s\S]*?)<\/w:tblStylePr>/g, (_, attrs: string, props: string) => {
+      rules.set(parseXmlAttributes(attrs)["w:type"], read(props));
+      return "";
+    });
+    rules.set("wholeTable", { ...read(base), ...rules.get("wholeTable") });
+    this.definitions.set(id, { basedOn: value(base, "basedOn"), bands: bandSizes(base), rules });
+    if (isDefault) this.defaultId = id;
+  }
+
+  forTable(tblPr: string, rows: number, cols: number) {
+    const chain: Definition<T>[] = [];
+    const seen = new Set<string>();
+    let id = value(tblPr, "tblStyle") ?? this.defaultId;
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const definition = this.definitions.get(id);
+      if (!definition) break;
+      chain.unshift(definition);
+      id = definition.basedOn;
+    }
+    const rules = new Map<string, T>();
+    const sizes: BandSizes = {};
+    for (const definition of chain) {
+      Object.assign(sizes, definition.bands);
+      for (const [name, props] of definition.rules) rules.set(name, { ...rules.get(name), ...props });
+    }
+    Object.assign(sizes, bandSizes(tblPr));
+    const attrs = parseXmlAttributes(tblPr.match(/<w:tblLook\b[^>]*>/)?.[0] ?? "");
+    const mask = parseInt(attrs["w:val"] ?? "0", 16);
+    const flag = (name: string, bit: number) => attrs["w:" + name] === undefined
+      ? Boolean(mask & bit) : /^(1|true|on)$/i.test(attrs["w:" + name]);
+    const firstRow = flag("firstRow", 0x20), lastRow = flag("lastRow", 0x40);
+    const firstCol = flag("firstColumn", 0x80), lastCol = flag("lastColumn", 0x100);
+    const rowBand = flag("noHBand", 0x200) ? 0 : sizes.row ?? 0;
+    const colBand = flag("noVBand", 0x400) ? 0 : sizes.column ?? 0;
+    return (row: number, col: number, span: number): Partial<T> => {
+      const result: Partial<T> = { ...rules.get("wholeTable") };
+      const apply = (name: string) => Object.assign(result, rules.get(name));
+      const top = firstRow && row === 0, bottom = lastRow && row === rows - 1;
+      const left = firstCol && col === 0, right = lastCol && col + span === cols;
+      if (rowBand && !top && !bottom) apply(Math.floor((row - Number(firstRow)) / rowBand) % 2 ? "band2Horz" : "band1Horz");
+      if (colBand && !left && !right) apply(Math.floor((col - Number(firstCol)) / colBand) % 2 ? "band2Vert" : "band1Vert");
+      if (left) apply("firstCol");
+      if (right) apply("lastCol");
+      if (top) apply("firstRow");
+      if (bottom) apply("lastRow");
+      if (top && left) apply("nwCell");
+      if (top && right) apply("neCell");
+      if (bottom && left) apply("swCell");
+      if (bottom && right) apply("seCell");
+      return result;
+    };
+  }
+}
