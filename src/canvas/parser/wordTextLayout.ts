@@ -8,6 +8,14 @@ interface TextLine {
 
 const eastAsian = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Extended_Pictographic}]/u;
 
+export function wordLineHeight(run: CanvasTextRun): number {
+  const size = run.fontSizePt ?? 10;
+  if (run.lineHeightPt && run.lineHeightRule !== "auto") {
+    return run.lineHeightRule === "atLeast" ? Math.max(size * 1.2, run.lineHeightPt) : run.lineHeightPt;
+  }
+  return size * Math.max(100, run.lineHeightPct ?? 120) / 100;
+}
+
 /** Measure flow text only. Absolute Figma text retains the geometry supplied by its frame. */
 export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] {
   const text = runs.map(r => r.text).join("");
@@ -29,9 +37,10 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
     while (runEnd <= index && runIndex + 1 < runs.length) runEnd += runs[++runIndex].text.length;
     const run = runs[runIndex];
     const size = run.fontSizePt || 10;
-    let lh = size * Math.max(100, run.lineHeightPct ?? 120) / 100;
-    if (run.lineHeightPt && run.lineHeightRule !== "auto") {
-      lh = run.lineHeightRule === "atLeast" ? Math.max(size * 1.2, run.lineHeightPt) : run.lineHeightPt;
+    let lh = wordLineHeight(run);
+    const picture = ch === "\uFFFC" ? run.inlinePicture : undefined;
+    if (picture && run.lineHeightRule !== "exact") {
+      lh = Math.max(lh, picture.heightPt + Math.max(0, lh - size));
     }
     if (ch === "\n" || ch === "\r" || ch === "\r\n") {
       lines.push({ start, end: index, height: height || lh });
@@ -44,7 +53,7 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
     const wide = eastAsian.test(ch);
     const space = /^\s$/u.test(ch);
     const word = !wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch);
-    const advance = /^\p{M}$/u.test(ch) ? 0 : Math.max(0, size * (wide ? 1.02 : 0.56) + (run.letterSpacingPt ?? 0));
+    const advance = picture?.widthPt ?? (/^\p{M}$/u.test(ch) ? 0 : Math.max(0, size * (wide ? 1.02 : 0.56) + (run.letterSpacingPt ?? 0)));
     if (!word || !inWord) {
       wordStart = index;
       wordWidth = wordHeight = 0;

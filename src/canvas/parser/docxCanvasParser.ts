@@ -17,7 +17,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
-import { wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
+import { wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
 
@@ -230,6 +230,23 @@ function estimateSingleLineRunWidthPt(runs: CanvasTextRun[]): number {
   return w;
 }
 
+/** A Word inline picture rests on the text baseline. Text also needs room for descenders. */
+function positionInlineRow(row: CanvasElement[]): number {
+  const baselines = row.map(element => {
+    const last = element.textRuns?.at(-1);
+    if (element.type !== "text" || !last) return element.bounds.height;
+    const size = last.fontSizePt ?? 10;
+    return element.bounds.height - Math.max(0, wordLineHeight(last) - size);
+  });
+  const baseline = Math.max(...baselines);
+  let bottom = 0;
+  for (const [i, element] of row.entries()) {
+    element.bounds.y = baseline - baselines[i];
+    bottom = Math.max(bottom, element.bounds.y + element.bounds.height);
+  }
+  return bottom;
+}
+
 interface WordStyleSheet {
   defaults: PartialParagraphStyle;
   styles: Map<string, PartialParagraphStyle>;
@@ -353,45 +370,6 @@ function outerWordElements<K extends string>(bodyContent: string, tokenRegex: Re
     }
   }
   return blocks;
-}
-
-function estimateTextBlockHeightPt(runs: CanvasTextRun[], maxWidthPt: number, defaultLineHeightPt?: number): number {
-  const width = Math.max(12, maxWidthPt);
-  let totalHeight = 0;
-  const lines: Array<{ widthPt: number; lineHeightPt: number }> = [{ widthPt: 0, lineHeightPt: 0 }];
-
-  for (const run of runs) {
-    const fs = run.fontSizePt || 10;
-    const lh = run.lineHeightPt || defaultLineHeightPt || Math.max(12, fs * 1.35);
-    if (run.inlinePicture) {
-      const current = lines[lines.length - 1];
-      current.widthPt += run.inlinePicture.widthPt;
-      current.lineHeightPt = Math.max(current.lineHeightPt, run.inlinePicture.heightPt);
-    }
-    const parts = run.text.split(/\r\n|\r|\n/);
-    for (let i = 0; i < parts.length; i++) {
-      if (i > 0) lines.push({ widthPt: 0, lineHeightPt: lh });
-      let runW = 0;
-      for (const ch of parts[i]) {
-        const code = ch.charCodeAt(0);
-        const isCjk =
-          (code >= 0x1100 && code <= 0x11ff) ||
-          (code >= 0x3130 && code <= 0x318f) ||
-          (code >= 0xac00 && code <= 0xd7a3) ||
-          (code >= 0x4e00 && code <= 0x9fff);
-        runW += isCjk ? fs * 1.02 : fs * 0.56;
-      }
-      const cur = lines[lines.length - 1];
-      cur.widthPt += runW;
-      cur.lineHeightPt = Math.max(cur.lineHeightPt, lh);
-    }
-  }
-
-  for (const line of lines) {
-    const wrappedLines = Math.max(1, Math.ceil(line.widthPt / width));
-    totalHeight += wrappedLines * (line.lineHeightPt || defaultLineHeightPt || 14);
-  }
-  return Math.max(14, Math.ceil((totalHeight + 4) * 100) / 100);
 }
 
 function parsePageSizeAndMargins(
@@ -725,7 +703,7 @@ export class DocxCanvasParser {
           tblElem.bounds.y = flowCursorY;
           tblElem.zIndex = nextFlowZ++;
           currentElements.push(tblElem);
-          flowCursorY += tblElem.bounds.height + 10;
+          flowCursorY += tblElem.bounds.height;
           continue;
         }
 
@@ -754,7 +732,7 @@ export class DocxCanvasParser {
               cells: rows.map((row, i) => row.map(cell => ({ ...cell, row: i }))),
             },
           });
-          flowCursorY += height + 10;
+          flowCursorY += height;
           firstRow = end;
           height = 0;
           copiedHeaders = 0;
@@ -815,7 +793,7 @@ export class DocxCanvasParser {
 
           const placeRow = () => {
             if (!row.length) return;
-            const height = Math.max(...row.map(e => e.bounds.height));
+            const height = positionInlineRow(row);
             ensureVerticalSpace(before + height);
             const freeWidth = Math.max(0, contentW - rowWidth);
             let x = spec.margin.left;
@@ -823,7 +801,7 @@ export class DocxCanvasParser {
             if (pStyle.align === "center") x += freeWidth / 2;
             for (const element of row) {
               element.bounds.x = x;
-              element.bounds.y = flowCursorY + before;
+              element.bounds.y += flowCursorY + before;
               element.zIndex = nextFlowZ++;
               currentElements.push(element);
               x += element.bounds.width;
@@ -848,7 +826,7 @@ export class DocxCanvasParser {
               const width = Math.min(contentW, Math.max(1, estimateSingleLineRunWidthPt(runs) + 4));
               addInline({
                 id: nextPartId(), type: "text", style: {}, zIndex: 0,
-                bounds: { x: 0, y: 0, width, height: estimateTextBlockHeightPt(runs, width, pStyle.lineHeightPt) },
+                bounds: { x: 0, y: 0, width, height: wordTextHeight(wordTextLines(runs, width)) },
                 textRuns: runs, verticalAlign: "top", textAutoResize: "HEIGHT",
               });
             } else if (part.kind === "drawing") {
@@ -1257,7 +1235,7 @@ export class DocxCanvasParser {
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
-      const pRuns = this.paragraphRunsWithPictures(pXml, this.resolveParagraphStyle(pXml, styleSheet), styleSheet, width, relsMap);
+      const pRuns = this.paragraphRunsWithPictures(pXml, this.resolveParagraphStyle(pXml, styleSheet, false), styleSheet, width, relsMap);
       if (pRuns.length === 0) continue;
       if (textRuns.length > 0) {
         const lastRun = textRuns[textRuns.length - 1];
@@ -1344,7 +1322,9 @@ export class DocxCanvasParser {
         for (const picture of this.parseDrawingElements(part.xml, box, 0, images, 0, 0)) {
           if (!picture.imageRef) continue;
           runs.push({
-            text: "", inlinePicture: {
+            text: "", fontSizePt: style.fontSizePt, lineHeightRule: style.lineHeightRule,
+            lineHeightPct: style.lineHeightPct, lineHeightPt: style.lineHeightPt,
+            inlinePicture: {
               imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
             },
           });
@@ -1446,7 +1426,8 @@ export class DocxCanvasParser {
 
   private resolveParagraphStyle(
     pXml: string,
-    styleSheet: WordStyleSheet
+    styleSheet: WordStyleSheet,
+    nativeFlow = true
   ): PartialParagraphStyle {
     const pPrXml = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
     const pStyleTag = pPrXml.match(/<w:pStyle\b[\s\S]*?>/)?.[0];
@@ -1457,7 +1438,12 @@ export class DocxCanvasParser {
     const jc = resolveWordAlign(pPrXml);
     if (jc) base.align = jc;
     const spacing = parseParagraphSpacing(pPrXml);
-    return { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml) };
+    const style = { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml) };
+    if (nativeFlow && !style.lineHeightRule && style.lineHeightPt === undefined) {
+      style.lineHeightRule = "auto";
+      style.lineHeightPct = 120;
+    }
+    return style;
   }
 
   private layoutRunningContent(
@@ -1514,20 +1500,21 @@ export class DocxCanvasParser {
           if (!runs.length) continue;
           const w = Math.min(width, estimateSingleLineRunWidthPt(runs) + 4);
           row.push({ id: "", type: "text", zIndex: 0, style: {}, textRuns: runs,
-            bounds: { x: 0, y: 0, width: w, height: estimateTextBlockHeightPt(runs, w, style.lineHeightPt) } });
+            bounds: { x: 0, y: 0, width: w, height: wordTextHeight(wordTextLines(runs, w)) } });
         }
       }
       if (row.length) {
         const remaining = Math.max(0, width - row.reduce((w, e) => w + e.bounds.width, 0));
         let x = margin.left + (style.align === "right" ? remaining : style.align === "center" ? remaining / 2 : 0);
         const top = cursor + (style.spaceBeforePt ?? 0);
+        const rowHeight = positionInlineRow(row);
         for (const element of row) {
           element.bounds.x = x;
-          element.bounds.y = top;
+          element.bounds.y += top;
           x += element.bounds.width;
         }
         elements.push(...row);
-        bottom = top + Math.max(...row.map(e => e.bounds.height));
+        bottom = top + rowHeight;
         cursor = bottom + (style.spaceAfterPt ?? 0);
       }
     }
@@ -1557,11 +1544,6 @@ export class DocxCanvasParser {
     emptyAdvancePt: number;
   } {
     const style = this.resolveParagraphStyle(pXml, styleSheet);
-    // Native flow with no inherited spacing uses the same single line as w:line="240".
-    if (!style.lineHeightRule && style.lineHeightPt === undefined) {
-      style.lineHeightRule = "auto";
-      style.lineHeightPct = 120;
-    }
     const runs = this.extractRunsFromParagraphXml(pXml, style, styleSheet);
     prependListLabel(runs, listLabel);
     const spaceBeforePt = style.spaceBeforePt ?? 0;
@@ -1766,6 +1748,7 @@ export class DocxCanvasParser {
     const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
+    const fixedRows = new Set<number>();
 
     for (const [r, row] of rows.entries()) {
       const trPrXml = row.trPr;
@@ -1777,7 +1760,7 @@ export class DocxCanvasParser {
       const rowCells: CanvasTableCell[] = [];
       let colCursor = row.before;
       activeVMerge.fill(null, 0, colCursor);
-      let maxRowCellContentH = explicitRowHPt || 24;
+      let maxRowCellContentH = explicitRowHPt;
 
       for (const {xml: tcXml, tcPr: tcPrXml, span: colSpan} of row.cells) {
         const vMergeMatch = tcPrXml.match(/<w:vMerge\b([^>]*)\/?>/);
@@ -1852,13 +1835,15 @@ export class DocxCanvasParser {
           if (pRuns.length > 0) {
             if (flatRuns.length > 0) flatRuns[flatRuns.length - 1] = { ...flatRuns[flatRuns.length - 1], text: `${flatRuns[flatRuns.length - 1].text}\n` };
             flatRuns.push(...pRuns);
-            estCellTextH += estimateTextBlockHeightPt(pRuns, Math.max(12, spannedW - insets.left - insets.right), pStyle.lineHeightPt);
-          } else {
-            estCellTextH += 12;
           }
+          // Measure an inline picture as one object in the line, including when it is the only run.
+          const measuredRuns = pRuns.length ? pRuns.map(run => run.inlinePicture
+            ? { ...pStyle, ...run, text: "\uFFFC" + run.text } : run)
+            : [{ ...pStyle, text: " " }];
+          estCellTextH += (pStyle.spaceBeforePt ?? 0) + wordTextHeight(wordTextLines(measuredRuns, innerWidth)) + (pStyle.spaceAfterPt ?? 0);
         }
 
-        const neededCellH = Math.max(22, Math.ceil(estCellTextH + insets.top + insets.bottom));
+        const neededCellH = Math.max(1, estCellTextH + insets.top + insets.bottom);
         if (!vMergeMatch) {
           maxRowCellContentH = Math.max(maxRowCellContentH, neededCellH);
         }
@@ -1889,10 +1874,21 @@ export class DocxCanvasParser {
 
       activeVMerge.fill(null, colCursor);
       const fixedHeight = trHMatch && parseXmlAttributes(trHMatch[0])["w:hRule"] === "exact";
-      rowHeightsPt.push(fixedHeight && explicitRowHPt > 0 ? explicitRowHPt : maxRowCellContentH);
+      if (fixedHeight && explicitRowHPt > 0) fixedRows.add(r);
+      rowHeightsPt.push(fixedRows.has(r) ? explicitRowHPt : maxRowCellContentH || (styleSheet.defaults.fontSizePt ?? 10) * 1.2);
       cells.push(rowCells);
     }
 
+    // A vertically merged cell may be the only content that sets a minimum for these rows.
+    for (const row of cells) {
+      for (const cell of row) {
+        let end = cell.row + (cell.rowSpan ?? 1);
+        const available = rowHeightsPt.slice(cell.row, end).reduce((a, b) => a + b, 0);
+        if (available >= cell.heightPt) continue;
+        while (end > cell.row && fixedRows.has(end - 1)) end--;
+        if (end > cell.row) rowHeightsPt[end - 1] += cell.heightPt - available;
+      }
+    }
     // Backfill heightPt for each cell (summing rowHeights across its rowSpan)
     for (let r = 0; r < cells.length; r++) {
       for (const cell of cells[r]) {

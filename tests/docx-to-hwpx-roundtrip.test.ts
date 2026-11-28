@@ -73,6 +73,19 @@ function createTestPng(width = 80, height = 40): Buffer {
 }
 
 describe("DOCX -> Canvas IR -> HWPX Practical Conversion Suite", () => {
+  it("sizes automatic Word table rows to the text, keeps minimum and exact heights, and flows the next paragraph", async () => {
+    const para = '<w:p><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>Item</w:t></w:r></w:p>';
+    const row = (props: string, body: string) => '<w:tr><w:trPr>' + props + '</w:trPr><w:tc>' + body + '</w:tc></w:tr>';
+    const rows = row("", para) + row("", para + para) + row('<w:trHeight w:val="600" w:hRule="atLeast"/>', para) +
+      row('<w:trHeight w:val="200" w:hRule="exact"/>', para);
+    const pkg = new JSZip().file("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>' +
+      rows + '</w:tbl>' + para + '</w:body></w:document>');
+    const result = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({type: "nodebuffer"}));
+    const [table, following] = result.canvasDocument.pages[0].elements;
+    expect(table.tableData!.rowHeightsPt).toEqual([12, 24, 30, 10]);
+    expect(following.bounds.y).toBeCloseTo(table.bounds.y + table.bounds.height);
+  });
+
   it("keeps inline pictures between styled runs and inside image-only paragraphs of a native table", async () => {
     const bytes = createTestPng();
     const picture = () => new ImageRun({data: bytes, type: "png", transformation: {width: 80, height: 40}});
@@ -407,8 +420,8 @@ describe("DOCX -> Canvas IR -> HWPX Practical Conversion Suite", () => {
     const [left, image, right] = page.elements;
     expect(left.textRuns![0].fontWeight).toBe(700);
     expect(right.textRuns![0].fontWeight).toBe(700);
-    expect(left.bounds.y).toBe(image.bounds.y);
-    expect(image.bounds.y).toBe(right.bounds.y);
+    expect(left.bounds.y + left.textRuns![0].fontSizePt!).toBeCloseTo(image.bounds.y + image.bounds.height);
+    expect(right.bounds.y).toBe(left.bounds.y);
     expect(image.bounds.x).toBeGreaterThanOrEqual(left.bounds.x + left.bounds.width);
     expect(right.bounds.x).toBeGreaterThanOrEqual(image.bounds.x + image.bounds.width);
     expect(right.bounds.x + right.bounds.width).toBeCloseTo(page.bounds.width - 72, 1);
