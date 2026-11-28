@@ -363,6 +363,11 @@ function estimateTextBlockHeightPt(runs: CanvasTextRun[], maxWidthPt: number, de
   for (const run of runs) {
     const fs = run.fontSizePt || 10;
     const lh = run.lineHeightPt || defaultLineHeightPt || Math.max(12, fs * 1.35);
+    if (run.inlinePicture) {
+      const current = lines[lines.length - 1];
+      current.widthPt += run.inlinePicture.widthPt;
+      current.lineHeightPt = Math.max(current.lineHeightPt, run.inlinePicture.heightPt);
+    }
     const parts = run.text.split(/\r\n|\r|\n/);
     for (let i = 0; i < parts.length; i++) {
       if (i > 0) lines.push({ widthPt: 0, lineHeightPt: lh });
@@ -709,6 +714,7 @@ export class DocxCanvasParser {
           nextFlowZ,
           styleSheet,
           numbering,
+          relsMap,
           bIdx
         );
         if (!tblElem?.tableData) continue;
@@ -796,7 +802,8 @@ export class DocxCanvasParser {
         const shapes = Array.from(pStr.matchAll(shapeRegex)).map((m) => m[0]);
         const hasInlineVml = shapes.some((s) => !s.includes('id="bg_') && isInlineVmlShape(s));
 
-        if (hasInlineVml || pStr.includes("<wp:inline")) {
+        const outerParagraph = pStr.replace(/<w:pict\b[\s\S]*?<\/w:pict>/g, "");
+        if (hasInlineVml || outerParagraph.includes("<wp:inline")) {
           const spec = getActivePageSpec();
           const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
           const pStyle = paragraphStyle;
@@ -889,16 +896,15 @@ export class DocxCanvasParser {
           }
 
           // 3b. DrawingML images (<w:drawing>)
-          if (pStr.includes("<w:drawing")) {
+          if (outerParagraph.includes("<w:drawing")) {
             const spec = getActivePageSpec();
-            const drawings = this.parseDrawingElements(pStr, spec, flowCursorY, relsMap, nextFlowZ, bIdx);
+            const drawings = this.parseDrawingElements(outerParagraph, spec, flowCursorY, relsMap, nextFlowZ, bIdx);
             currentElements.push(...drawings);
             nextFlowZ += drawings.length;
           }
 
           // 3c. Flow text outside <w:pict> / <w:drawing> (including when mixed with absolute VML shapes)
-          const pFlowOnly = pStr
-            .replace(/<w:pict\b[\s\S]*?<\/w:pict>/g, "")
+          const pFlowOnly = outerParagraph
             .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, "");
           const spec = getActivePageSpec();
           const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
@@ -1251,7 +1257,7 @@ export class DocxCanvasParser {
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
-      const pRuns = this.extractRunsFromParagraphXml(pXml, this.resolveParagraphStyle(pXml, styleSheet), styleSheet);
+      const pRuns = this.paragraphRunsWithPictures(pXml, this.resolveParagraphStyle(pXml, styleSheet), styleSheet, width, relsMap);
       if (pRuns.length === 0) continue;
       if (textRuns.length > 0) {
         const lastRun = textRuns[textRuns.length - 1];
@@ -1323,6 +1329,29 @@ export class DocxCanvasParser {
       vectorPoints,
       vectorSubpaths,
     };
+  }
+
+  private paragraphRunsWithPictures(
+    xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>
+  ): CanvasTextRun[] {
+    if (!xml.includes("<w:drawing")) return this.extractRunsFromParagraphXml(xml, style, sheet);
+    const runs: CanvasTextRun[] = [];
+    const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
+    for (const part of paragraphParts(xml)) {
+      if (part.kind !== "drawing") {
+        runs.push(...this.extractRunsFromParagraphXml(part.xml, style, sheet));
+      } else if (part.xml.includes("<wp:inline")) {
+        for (const picture of this.parseDrawingElements(part.xml, box, 0, images, 0, 0)) {
+          if (!picture.imageRef) continue;
+          runs.push({
+            text: "", inlinePicture: {
+              imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
+            },
+          });
+        }
+      }
+    }
+    return runs;
   }
 
   private extractRunsFromParagraphXml(
@@ -1444,7 +1473,7 @@ export class DocxCanvasParser {
     let bottom = 0;
     for (const [i, block] of blocks.entries()) {
       if (block.kind === "tbl") {
-        const table = this.parseNativeWordTable(block.xml, margin.left, width, cursor, 0, styles, numbering, i);
+        const table = this.parseNativeWordTable(block.xml, margin.left, width, cursor, 0, styles, numbering, images, i);
         if (table) {
           elements.push(table);
           cursor += table.bounds.height;
@@ -1666,6 +1695,7 @@ export class DocxCanvasParser {
     zIndex: number,
     styleSheet: WordStyleSheet,
     numbering: WordNumbering,
+    images: Map<string, string>,
     blockIdx: number
   ): CanvasElement | null {
     const firstRow = tblXml.search(/<w:tr\b/);
@@ -1815,7 +1845,8 @@ export class DocxCanvasParser {
           const pXml = tcParaXmls[pIdx];
           const pStyle = this.resolveParagraphStyle(pXml, styleSheet);
           if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
-          const pRuns = this.extractRunsFromParagraphXml(pXml, pStyle, styleSheet);
+          const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
+          const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, innerWidth, images);
           prependListLabel(pRuns, numbering.next(pStyle));
           cellParagraphs.push(pRuns);
           if (pRuns.length > 0) {
@@ -1921,7 +1952,10 @@ export class DocxCanvasParser {
     const tableElements: CanvasElement[] = [];
 
     for (const [tableId, members] of groups.entries()) {
-      if (members.length < 2) continue;
+      if (members.length === 1) {
+        const only = members[0].elem;
+        if (!only.id.endsWith("_c_0_0") || !only.name?.endsWith("_Cell_0_0")) continue;
+      }
 
       const clusterEdges = (vals: number[]): number[] => {
         const sorted = [...vals].sort((a, b) => a - b);
@@ -2024,8 +2058,9 @@ export class DocxCanvasParser {
           const lines = run.text.split(/\r\n|\r|\n/);
           for (let i = 0; i < lines.length; i++) {
             if (i > 0) cellParagraphs.push([]);
-            if (lines[i].length > 0 || lines.length === 1) {
-              cellParagraphs[cellParagraphs.length - 1].push({ ...run, text: lines[i] });
+            const picture = i === 0 ? run.inlinePicture : undefined;
+            if (lines[i].length > 0 || lines.length === 1 || picture) {
+              cellParagraphs[cellParagraphs.length - 1].push({ ...run, text: lines[i], inlinePicture: picture });
             }
           }
         }

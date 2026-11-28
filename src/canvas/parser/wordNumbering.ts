@@ -61,7 +61,7 @@ export interface WordListLabel {
 
 export function prependListLabel(runs: CanvasTextRun[], label?: WordListLabel) {
   if (!label?.text) return;
-  runs.unshift({ ...runs[0], text: label.text, ...(label.fontFamily && { fontFamily: label.fontFamily }) });
+  runs.unshift({ ...runs.find(run => !run.inlinePicture), text: label.text, ...(label.fontFamily && { fontFamily: label.fontFamily }) });
 }
 
 /** Numbering is shared across body blocks, including paragraphs nested in table cells. */

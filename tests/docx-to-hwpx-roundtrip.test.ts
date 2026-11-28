@@ -24,6 +24,7 @@ import {
 } from "docx";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasParser } from "../src/canvas/parser/docxCanvasParser.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { createBusinessDataTableFixture } from "./fixtures/generalization/figmaFixtures.js";
 
 function createTestPng(width = 80, height = 40): Buffer {
@@ -72,6 +73,33 @@ function createTestPng(width = 80, height = 40): Buffer {
 }
 
 describe("DOCX -> Canvas IR -> HWPX Practical Conversion Suite", () => {
+  it("keeps inline pictures between styled runs and inside image-only paragraphs of a native table", async () => {
+    const bytes = createTestPng();
+    const picture = () => new ImageRun({data: bytes, type: "png", transformation: {width: 80, height: 40}});
+    const table = new Table({rows: [new TableRow({children: [new TableCell({children: [
+      new Paragraph({children: [new TextRun("Before"), picture(), new TextRun({text: "After", bold: true})]}),
+      new Paragraph({children: [picture()]}),
+    ]})]})]});
+    const input = await Packer.toBuffer(new Document({sections:[{children:[new Paragraph({children:[picture()]}), table]}]}));
+    const result = await new CanvasPipeline().convertDocxToHwpx(input);
+    const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+    const xml = await pkg.file("Contents/section0.xml")!.async("string");
+    const cell = xml.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+    expect(xml.match(/<hp:pic\b/g)).toHaveLength(3);
+    expect(cell.match(/<hp:pic\b/g)).toHaveLength(2);
+    expect(cell).toMatch(/Before<\/hp:t>[\s\S]*?<hp:pic\b[\s\S]*?After<\/hp:t>/);
+    expect(cell.match(/treatAsChar="1"/g)).toHaveLength(2);
+    expect(cell.match(/<hp:p\s/g)).toHaveLength(2);
+    expect(await pkg.file("BinData/BIN0001.png")!.async("nodebuffer")).toEqual(bytes);
+    const exported = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+    const roundtrip = await new CanvasPipeline().convertDocxToHwpx(exported);
+    const via = await (await JSZip.loadAsync(roundtrip.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(via.match(/<hp:pic\b/g)).toHaveLength(3);
+    const viaCell = via.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+    expect(viaCell.match(/<hp:pic\b/g)).toHaveLength(2);
+    expect(viaCell.match(/<hp:p\s/g)).toHaveLength(2);
+  });
+
   it("retains character styles inside a single editable cell on both conversion paths", async () => {
     const frame = createBusinessDataTableFixture();
     const label = frame.children![0].children![0].children![0].children![0];

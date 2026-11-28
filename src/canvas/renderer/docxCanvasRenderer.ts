@@ -14,6 +14,21 @@ export interface DocxCanvasRendererOptions {
   creator?: string;
 }
 
+function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, relation: string, id: number): string {
+  const cx = Math.max(1, Math.round(picture.widthPt * 12700));
+  const cy = Math.max(1, Math.round(picture.heightPt * 12700));
+  const crop = picture.crop;
+  const srcRect = crop ? `<a:srcRect l="${Math.round(crop.left * 100000)}" t="${Math.round(crop.top * 100000)}" r="${Math.round(crop.right * 100000)}" b="${Math.round(crop.bottom * 100000)}"/>` : "";
+  return `<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">
+    <wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${id}" name="Picture ${id}"/>
+    <a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+    <pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+      <pic:nvPicPr><pic:cNvPr id="0" name="Picture ${id}"/><pic:cNvPicPr/></pic:nvPicPr>
+      <pic:blipFill><a:blip r:embed="${escapeXml(relation)}"/>${srcRect}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+      <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
+    </pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>`;
+}
+
 function escapeXml(str: string): string {
   if (!str) return "";
   return str
@@ -553,6 +568,8 @@ export class DocxCanvasRenderer {
     const heightTwips = ptToTwip(doc.pageSize?.heightPt || 841.89);
 
     const pageParagraphs: string[] = [];
+    let drawingId = 0;
+    const nextDrawingId = () => ++drawingId;
 
     for (let pIdx = 0; pIdx < doc.pages.length; pIdx++) {
       const page = doc.pages[pIdx];
@@ -581,6 +598,7 @@ export class DocxCanvasRenderer {
           eIdx,
           elem,
           imageRelMap,
+          nextDrawingId,
           doc.resources
         );
         if (elemXml) {
@@ -734,6 +752,7 @@ export class DocxCanvasRenderer {
     elemIdx: number,
     elem: CanvasElement,
     imageRelMap: Map<string, string>,
+    nextDrawingId: () => number,
     resources?: Record<string, CanvasResource>,
     isTableCell: boolean = false
   ): string {
@@ -909,7 +928,7 @@ export class DocxCanvasRenderer {
             paragraphAlign: cell.align,
             verticalAlign: cell.verticalAlign || (r === 0 ? "center" : "top"),
           };
-          renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, resources, true));
+          renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, nextDrawingId, resources, true));
           subIdx++;
         }
       }
@@ -1401,7 +1420,10 @@ export class DocxCanvasRenderer {
 
         const lines = run.text.split(/\r\n|\r|\n/);
         const textParts = lines.map((l) => `<w:t xml:space="preserve">${escapeXml(l)}</w:t>`);
-        const textXml = textParts.join("<w:br/>");
+        const picture = run.inlinePicture;
+        const relationship = picture && imageRelMap.get(picture.imageRef);
+        const drawing = picture && relationship ? inlinePictureXml(picture, relationship, nextDrawingId()) : "";
+        const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "");
 
         runsXml.push(`<w:r>
   <w:rPr>

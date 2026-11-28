@@ -212,6 +212,8 @@ export interface CanvasStyle {
 
 export interface CanvasTextRun {
   text: string;
+  /** Inline object at this run's position. Dimensions are in document points. */
+  inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'
   fontSizePt?: number; // pt
   fontWeight?: number; // 400, 500, 600, 700

@@ -918,6 +918,22 @@ ${paraPrEntries}
     const hHwpu = Math.max(100, ptToHwpu(elem.bounds.height));
     const zOrder = elem.zIndex;
 
+    const renderPicture = (picture: NonNullable<CanvasTextRun["inlinePicture"]>): string => {
+      const image = imageBinMap.get(picture.imageRef);
+      if (!image) return "";
+      const w = Math.max(1, ptToHwpu(picture.widthPt));
+      const h = Math.max(1, ptToHwpu(picture.heightPt));
+      const size = imageDimensions(resources?.[picture.imageRef]?.data);
+      const dimW = size.width ? size.width * 75 : w;
+      const dimH = size.height ? size.height * 75 : h;
+      const crop = picture.crop;
+      return this.renderPicXml({
+        id: nextId(), inline: true, zOrder: 0, x: 0, y: 0, w, h, dimW, dimH, binId: image.binId,
+        clipLeft: Math.round(dimW * (crop?.left ?? 0)), clipRight: Math.round(dimW * (1 - (crop?.right ?? 0))),
+        clipTop: Math.round(dimH * (crop?.top ?? 0)), clipBottom: Math.round(dimH * (1 - (crop?.bottom ?? 0))),
+      });
+    };
+
     // 0. Native KS X 6101 / OWPML Table (<hp:tbl>)
     if (elem.type === "table" && elem.tableData) {
       return [
@@ -929,6 +945,7 @@ ${paraPrEntries}
           w: wHwpu,
           h: hHwpu,
           tableData: elem.tableData,
+          renderPicture,
           nextId,
           getCharPrId,
           getParaPrId,
@@ -1152,36 +1169,12 @@ ${paraPrEntries}
         maxFs
       );
 
-      // Split runs across lines into separate paragraphs
-      const paragraphs: Array<Array<{ charPrId: number; text: string }>> = [[]];
-
-      for (const run of elem.textRuns) {
-        const charPrId = getCharPrId(run);
-        const lines = run.text.split(/\r\n|\r|\n/);
-        for (let i = 0; i < lines.length; i++) {
-          if (i > 0) {
-            paragraphs.push([]);
-          }
-          if (lines[i].length > 0 || lines.length === 1) {
-            paragraphs[paragraphs.length - 1].push({ charPrId, text: lines[i] });
-          }
-        }
-      }
-
-      const parasXml: string[] = paragraphs.map((paraRuns, pIdx) => {
-        const runsStr =
-          paraRuns.length > 0
-            ? paraRuns
-                .map((r) => `<hp:run charPrIDRef="${r.charPrId}"><hp:t>${escapeXml(r.text)}</hp:t></hp:run>`)
-                .join("")
-            : `<hp:run charPrIDRef="0"><hp:t/></hp:run>`;
-        return `<hp:p id="${pIdx}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${runsStr}</hp:p>`;
-      });
+      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture);
 
       const drawName = escapeXml(elem.name || elem.id || "");
       const cornerRadiusPt = elem.style?.cornerRadius || 0;
       const isPillOrBadge =
-        (elem.bounds.height <= 36 || cornerRadiusPt >= elem.bounds.height / 3) && paragraphs.length <= 1;
+        (elem.bounds.height <= 36 || cornerRadiusPt >= elem.bounds.height / 3) && parasXml.length <= 1;
 
       const vertAlignAttr =
         elem.verticalAlign === "center" || (hasFill && !elem.verticalAlign && isPillOrBadge)
@@ -1649,6 +1642,7 @@ ${paraPrEntries}
    */
   private renderPicXml(p: {
     id: number;
+    inline?: boolean;
     zOrder: number;
     x: number;
     y: number;
@@ -1701,9 +1695,32 @@ ${paraPrEntries}
   <hp:effects/>
   ${shadowXml}
   <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
-  <hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
+  <hp:pos treatAsChar="${p.inline ? 1 : 0}" affectLSpacing="${p.inline ? 1 : 0}" flowWithText="${p.inline ? 1 : 0}" allowOverlap="${p.inline ? 0 : 1}" holdAnchorAndSO="1" vertRelTo="${p.inline ? "PARA" : "PAPER"}" horzRelTo="${p.inline ? "PARA" : "PAPER"}" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>
 </hp:pic>`;
+  }
+
+  private renderRunParagraphs(
+    para: CanvasTextRun[], paraId: number, startId: number, getCharPrId: (run: CanvasTextRun) => number,
+    renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string
+  ): string[] {
+    const lines: string[][] = [[]];
+    for (const run of para) {
+      const charId = getCharPrId(run);
+      if (run.inlinePicture) {
+        const pic = renderPicture(run.inlinePicture);
+        if (pic) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}">${pic}</hp:run>`);
+      }
+      const parts = run.text.split(/\r\n|\r|\n/);
+      for (const [i, part] of parts.entries()) {
+        if (i) lines.push([]);
+        if (part) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}"><hp:t>${escapeXml(part)}</hp:t></hp:run>`);
+      }
+    }
+    return lines.map((line, i) => {
+      const content = line.join("") || '<hp:run charPrIDRef="0"><hp:t/></hp:run>';
+      return `<hp:p id="${startId + i}" paraPrIDRef="${paraId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${content}</hp:p>`;
+    });
   }
 
   /**
@@ -1717,6 +1734,7 @@ ${paraPrEntries}
     w: number;
     h: number;
     tableData: CanvasTableData;
+    renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string;
     nextId: () => number;
     getCharPrId: (run: CanvasTextRun) => number;
     getParaPrId: (
@@ -1822,66 +1840,12 @@ ${paraPrEntries}
           borderWidthPt: cell.borderWidth !== undefined ? cell.borderWidth : 1,
         });
 
-        let parasXml: string[] = [];
-        if (cell.paragraphs && cell.paragraphs.length > 0) {
-          parasXml = cell.paragraphs.map((para: CanvasTextRun[], pIdx: number) => {
-            const spRun = para.find(
-              (run: CanvasTextRun) => (run.lineHeightPt && run.lineHeightPt > 0) || run.lineHeightRule || (run.lineHeightPct && run.lineHeightPct > 0)
-            );
-            const maxFs = para.reduce((m, r) => Math.max(m, r.fontSizePt || 10), 10);
-            const paraPrId = p.getParaPrId(
-              cell.align || "left",
-              spRun?.lineHeightPt,
-              spRun?.lineHeightRule,
-              spRun?.lineHeightPct,
-              maxFs
-            );
-            const runsStr =
-              para.length > 0
-                ? para
-                    .map((run: CanvasTextRun) => `<hp:run charPrIDRef="${p.getCharPrId(run)}"><hp:t>${escapeXml(run.text)}</hp:t></hp:run>`)
-                    .join("")
-                : `<hp:run charPrIDRef="0"><hp:t/></hp:run>`;
-            return `<hp:p id="${pIdx}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${runsStr}</hp:p>`;
-          });
-        } else if (cell.textRuns && cell.textRuns.length > 0) {
-          const paragraphs: Array<Array<{ charPrId: number; text: string }>> = [[]];
-          const spRun = cell.textRuns.find(
-            (run: CanvasTextRun) => (run.lineHeightPt && run.lineHeightPt > 0) || run.lineHeightRule || (run.lineHeightPct && run.lineHeightPct > 0)
-          );
-          const maxFs = cell.textRuns.reduce((m, r) => Math.max(m, r.fontSizePt || 10), 10);
-          const paraPrId = p.getParaPrId(
-            cell.align || "left",
-            spRun?.lineHeightPt,
-            spRun?.lineHeightRule,
-            spRun?.lineHeightPct,
-            maxFs
-          );
-
-          for (const run of cell.textRuns) {
-            const charPrId = p.getCharPrId(run);
-            const lines = run.text.split(/\r\n|\r|\n/);
-            for (let i = 0; i < lines.length; i++) {
-              if (i > 0) paragraphs.push([]);
-              if (lines[i].length > 0 || lines.length === 1) {
-                paragraphs[paragraphs.length - 1].push({ charPrId, text: lines[i] });
-              }
-            }
-          }
-          parasXml = paragraphs.map((paraRuns, pIdx) => {
-            const runsStr =
-              paraRuns.length > 0
-                ? paraRuns
-                    .map((r) => `<hp:run charPrIDRef="${r.charPrId}"><hp:t>${escapeXml(r.text)}</hp:t></hp:run>`)
-                    .join("")
-                : `<hp:run charPrIDRef="0"><hp:t/></hp:run>`;
-            return `<hp:p id="${pIdx}" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${runsStr}</hp:p>`;
-          });
-        } else {
-          const paraPrId = p.getParaPrId(cell.align || "left");
-          parasXml = [
-            `<hp:p id="0" paraPrIDRef="${paraPrId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0"><hp:t/></hp:run></hp:p>`,
-          ];
+        const parasXml: string[] = [];
+        for (const para of cell.paragraphs?.length ? cell.paragraphs : [cell.textRuns]) {
+          const spacing = para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
+          const maxFs = para.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 10);
+          const paraId = p.getParaPrId(cell.align ?? "left", spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct, maxFs);
+          parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture));
         }
 
         const vertAlignAttr =
