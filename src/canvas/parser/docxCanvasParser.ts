@@ -17,6 +17,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellFill } from "./wordTableStyles.js";
 import { WordThemeColors } from "./wordThemeColors.js";
+import { selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import { wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
@@ -359,7 +360,7 @@ interface BodyBlock {
 }
 
 function extractTopLevelBodyBlocks(bodyContent: string): BodyBlock[] {
-  return outerWordElements<BodyBlock["kind"]>(bodyContent, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
+  return outerWordElements<BodyBlock["kind"]>(selectWordShapeChoices(bodyContent), /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
 }
 
 function sectionStartType(xml: string): string {
@@ -855,7 +856,7 @@ export class DocxCanvasParser {
               });
             } else if (part.kind === "drawing") {
               const elements = this.parseDrawingElements(
-                part.xml, spec, flowCursorY, relsMap, nextFlowZ, bIdx
+                part.xml, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet
               );
               for (const element of elements) {
                 element.id = nextPartId();
@@ -900,7 +901,7 @@ export class DocxCanvasParser {
           // 3b. DrawingML images (<w:drawing>)
           if (outerParagraph.includes("<w:drawing")) {
             const spec = getActivePageSpec();
-            const drawings = this.parseDrawingElements(outerParagraph, spec, flowCursorY, relsMap, nextFlowZ, bIdx);
+            const drawings = this.parseDrawingElements(outerParagraph, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet);
             currentElements.push(...drawings);
             nextFlowZ += drawings.length;
           }
@@ -1124,12 +1125,13 @@ export class DocxCanvasParser {
 
     let cornerRadius: number | undefined;
     if (tag === "roundrect" && attrs["arcsize"]) {
-      const arc = parseFloat(attrs["arcsize"]);
+      const arcText = attrs["arcsize"].trim();
+      const arc = parseFloat(arcText) / (arcText.endsWith("f") ? 65536 : arcText.endsWith("%") ? 100 : 1);
       if (!isNaN(arc) && arc > 0) {
         const minSide = Math.max(1, Math.min(width, height));
         // Phase 31.1 Empirical Verification: Word for Mac native rendering renders
         // corner radius R = arcsize * minSide
-        cornerRadius = Math.round(arc * minSide * 100) / 100;
+        cornerRadius = Math.round(Math.min(0.5, arc) * minSide * 100) / 100;
       }
     }
 
@@ -1364,7 +1366,7 @@ export class DocxCanvasParser {
       if (part.kind !== "drawing") {
         runs.push(...this.extractRunsFromParagraphXml(part.xml, style, sheet));
       } else if (part.xml.includes("<wp:inline")) {
-        for (const picture of this.parseDrawingElements(part.xml, box, 0, images, 0, 0)) {
+        for (const picture of this.parseDrawingElements(part.xml, box, 0, images, 0, 0, sheet)) {
           if (!picture.imageRef) continue;
           runs.push({
             text: "", fontSizePt: style.fontSizePt, lineHeightRule: style.lineHeightRule,
@@ -1531,7 +1533,7 @@ export class DocxCanvasParser {
       let pendingLabel = label;
       for (const part of paragraphParts(block.xml)) {
         if (part.kind === "drawing") {
-          const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i);
+          const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles);
           if (part.xml.includes("<wp:inline")) row.push(...pictures);
           else for (const picture of pictures) {
             elements.push(picture);
@@ -1639,7 +1641,8 @@ export class DocxCanvasParser {
     cursorY: number,
     relsMap: Map<string, string>,
     zIndexBase: number,
-    blockIdx: number
+    blockIdx: number,
+    sheet: WordStyleSheet
   ): CanvasElement[] {
     const drawings = Array.from(pXml.matchAll(/<w:drawing\b[\s\S]*?<\/w:drawing>/g)).map((m) => m[0]);
     const elements: CanvasElement[] = [];
@@ -1648,13 +1651,10 @@ export class DocxCanvasParser {
     for (let dIdx = 0; dIdx < drawings.length; dIdx++) {
       const dXml = drawings[dIdx];
       const blipMatch = dXml.match(/<a:blip\b[\s\S]*?>/);
-      if (!blipMatch) continue;
-      const blipAttrs = parseXmlAttributes(blipMatch[0]);
+      const blipAttrs = parseXmlAttributes(blipMatch?.[0] ?? "");
       const rId = blipAttrs["r:embed"] || blipAttrs["r:link"];
-      if (!rId) continue;
-
       const resId = relsMap.get(rId);
-      if (!resId) continue;
+      if (!resId && !dXml.includes("<wps:wsp")) continue;
 
       const extMatch = dXml.match(/<wp:extent\b[\s\S]*?>/);
       let widthPt = 180;
@@ -1697,12 +1697,32 @@ export class DocxCanvasParser {
         if (v) yPt = anchorPosition(v, page.height, page.margin.top, page.margin.bottom, heightPt, yPt);
       }
 
+      const bounds = { x: xPt, y: yPt, width: widthPt, height: heightPt };
+      const anchor = parseXmlAttributes(anchorTag ?? "");
+      const zIndex = /^(1|true|on)$/i.test(anchor.behindDoc ?? "") ? 1 :
+        Number(anchor.relativeHeight) > 0 ? Number(anchor.relativeHeight) : zIndexBase + dIdx;
+      const shape = wordDrawingShape(dXml, bounds, sheet.theme);
+      if (shape) {
+        const content = dXml.match(/<w:txbxContent\b[^>]*>([\s\S]*?)<\/w:txbxContent>/)?.[1] ?? "";
+        const runs: CanvasTextRun[] = [];
+        let paragraphAlign: CanvasElement["paragraphAlign"];
+        for (const [i, paragraph] of outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).entries()) {
+          const paragraphStyle = this.resolveParagraphStyle(paragraph.xml, sheet, false);
+          if (!i) paragraphAlign = paragraphStyle.align;
+          if (i && runs.length) runs[runs.length - 1].text += "\n";
+          runs.push(...this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet));
+        }
+        const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
+        elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx), name: info.name,
+          bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign });
+        continue;
+      }
+      if (!resId) continue;
       elements.push({
         id: `drawing_img_${blockIdx}_${dIdx}`,
         name: `Image ${resId}`,
         type: "image",
-        bounds: { x: xPt, y: yPt, width: widthPt, height: heightPt },
-        zIndex: anchorTag && /^(1|true|on)$/i.test(parseXmlAttributes(anchorTag).behindDoc) ? 1 : zIndexBase + dIdx,
+        bounds, zIndex,
         style: {},
         imageRef: resId,
         imageScaleMode: imageCrop ? "CROP" : "FIT",
