@@ -362,6 +362,10 @@ function extractTopLevelBodyBlocks(bodyContent: string): BodyBlock[] {
   return outerWordElements<BodyBlock["kind"]>(bodyContent, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
 }
 
+function sectionStartType(xml: string): string {
+  return parseXmlAttributes(xml.match(/<w:type\b[^>]*>/)?.[0] ?? "")["w:val"] ?? "nextPage";
+}
+
 function outerWordElements<K extends string>(bodyContent: string, tokenRegex: RegExp): { kind: K; xml: string }[] {
   const blocks: { kind: K; xml: string }[] = [];
   let depth = 0;
@@ -646,11 +650,11 @@ export class DocxCanvasParser {
       if (section) {
         inherited = parsePageSizeAndMargins(section, inherited.size, inherited.margin);
         running = sectionRunningContent(section, running);
-        sections.push({ end, ...inherited, running });
+        sections.push({ end, ...inherited, running, startType: sectionStartType(section) });
       }
     }
     sections.push({ end: bodyBlocks.length, ...parsePageSizeAndMargins(finalProperties, inherited.size, inherited.margin),
-      running: sectionRunningContent(finalProperties, running) });
+      running: sectionRunningContent(finalProperties, running), startType: sectionStartType(finalProperties) });
     let sectionIndex = 0;
     let section = sections[sectionIndex];
 
@@ -659,14 +663,16 @@ export class DocxCanvasParser {
     let currentBgColor: string | undefined;
     let flowCursorY = section.margin.top;
     let nextFlowZ = 10;
-    const pageSections: number[] = [];
+    let firstSectionOnPage = 0;
+    const pageSections: { first: number; last: number; blank: boolean }[] = [];
 
     const getActivePageSpec = () => ({ ...section.size, margin: section.margin });
 
-    const flushPage = (forceEmpty = false) => {
+    const flushPage = (forceEmpty = false, blank = false) => {
       if (forceEmpty || currentElements.length > 0 || currentBgColor || pages.length === 0) {
         const reconstructed = this.reconstructVmlTables(currentElements);
-        pageSections.push(sectionIndex);
+        pageSections.push({ first: firstSectionOnPage, last: sectionIndex, blank });
+        firstSectionOnPage = sectionIndex;
         pages.push({
           pageNumber,
           bounds: { x: 0, y: 0, ...section.size },
@@ -952,6 +958,7 @@ export class DocxCanvasParser {
             shapes.length === 0 &&
             !pStr.includes("<w:drawing") &&
             pSegments.length === 1 &&
+            bIdx !== section.end &&
             bIdx < bodyBlocks.length - 1 &&
             parsedFlow.emptyAdvancePt > 0
           ) {
@@ -961,9 +968,19 @@ export class DocxCanvasParser {
       }
 
       if (bIdx === section.end && bIdx < bodyBlocks.length - 1) {
-        flushPage(true);
-        section = sections[++sectionIndex];
-        flowCursorY = section.margin.top;
+        const next = sections[sectionIndex + 1];
+        const continuous = next.startType === "continuous" &&
+          next.size.width === section.size.width && next.size.height === section.size.height;
+        if (!continuous) {
+          flushPage(true);
+          // A facing-page section may need an entirely blank sheet, including its running content.
+          if ((next.startType === "evenPage" && pageNumber % 2 === 1) ||
+              (next.startType === "oddPage" && pageNumber % 2 === 0)) flushPage(true, true);
+          flowCursorY = next.margin.top;
+          firstSectionOnPage = sectionIndex + 1;
+        }
+        sectionIndex++;
+        section = next;
       }
     }
 
@@ -974,11 +991,22 @@ export class DocxCanvasParser {
       const evenOdd = isWordToggleEnabled(settings ?? "", "w:evenAndOddHeaders");
       const cache = new Map<string, { blocks: BodyBlock[]; images: Map<string, string> }>();
       const sectionPageCounts = sections.map(() => 0);
-      for (const index of pageSections) sectionPageCounts[index]++;
+      const firstPageForSection: number[] = [];
+      for (const [i, span] of pageSections.entries()) {
+        if (span.blank) continue;
+        for (let s = span.first; s <= span.last; s++) {
+          sectionPageCounts[s]++;
+          firstPageForSection[s] ??= i;
+        }
+      }
       let displayedPage = 0;
       for (const [i, page] of pages.entries()) {
-        const index = pageSections[i];
-        const first = i === 0 || pageSections[i - 1] !== index;
+        if (pageSections[i].blank) {
+          displayedPage++;
+          continue;
+        }
+        const index = pageSections[i].first;
+        const first = firstPageForSection[index] === i;
         const { running, margin } = sections[index];
         displayedPage = first && running.start !== undefined ? running.start : displayedPage + 1;
         const variant = first && running.firstPageDifferent ? "first" : evenOdd && displayedPage % 2 === 0 ? "even" : "default";
