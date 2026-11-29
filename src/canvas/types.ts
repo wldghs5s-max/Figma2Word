@@ -192,6 +192,8 @@ export interface CanvasGradientStop {
 
 export interface CanvasGradient {
   type: "linear" | "radial";
+  /** Figma paint coordinates in the unit box, including the direction of a constant-colour line. */
+  handles?: { x: number; y: number }[];
   angle?: number; // degrees (VML convention: 270 = left-to-right, 180 = top-to-bottom, 90 = right-to-left, 0 = bottom-to-top)
   stops: CanvasGradientStop[];
 }

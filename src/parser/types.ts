@@ -16,6 +16,7 @@ export interface FigmaPaint {
   color?: FigmaColor;
   imageRef?: string;
   gradientStops?: { color: FigmaColor; position?: number }[];
+  gradientHandlePositions?: { x: number; y: number }[];
 }
 
 export interface FigmaBoundingBox {

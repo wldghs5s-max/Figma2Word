@@ -1835,7 +1835,7 @@ export class FigmaCanvasParser {
 
         if (stops.length > 0) {
           let angle = 270; // default horizontal left-to-right in VML
-          const handles = (gradient as any).gradientHandlePositions;
+          const handles = gradient.gradientHandlePositions;
           if (Array.isArray(handles) && handles.length >= 2) {
             const p0 = handles[0];
             const p1 = handles[1];
@@ -1850,10 +1850,12 @@ export class FigmaCanvasParser {
 
           style.gradient = {
             type: gradient.type === "GRADIENT_RADIAL" ? "radial" : "linear",
+            ...(Array.isArray(handles) && handles.length === 3 && handles.every(p => Number.isFinite(p?.x) && Number.isFinite(p?.y))
+              && { handles: handles.map(({ x, y }: { x: number; y: number }) => ({ x, y })) }),
             angle,
             stops,
           };
-          // Fallback solid color for renderers without gradient support (e.g. HWPX)
+          // Keep a solid fallback for paint types the target cannot express.
           style.fillColor = stops[0].color;
           style.fillOpacity = gradient.opacity ?? stops[0].opacity ?? 1.0;
         }

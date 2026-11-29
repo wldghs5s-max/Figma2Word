@@ -250,7 +250,7 @@ describe("Phase 46 Final Fixes: Table Cell z-index Isolation & Gradient Fill Sup
     expect(xml).toContain('filled="t"');
   });
 
-  it("preserves two-color linear brushes in direct and DOCX-derived HWPX, with solid fallback for other stops", async () => {
+  it("preserves two-color linear brushes in direct and DOCX-derived HWPX, with solid fallback for translucent stops", async () => {
     const doc: CanvasDocument = {
       version: "1.0",
       title: "Gradient HWPX Fallback Test",
@@ -295,7 +295,7 @@ describe("Phase 46 Final Fixes: Table Cell z-index Isolation & Gradient Fill Sup
     const viaDocx = await JSZip.loadAsync(result.hwpxBuffer!);
     expect(await viaDocx.file("Contents/section0.xml")!.async("string")).toContain(brush!);
 
-    doc.pages[0].elements[0].style.gradient!.stops.splice(1, 0, { color: "#008855", position: 0.5 });
+    doc.pages[0].elements[0].style.gradient!.stops.splice(1, 0, { color: "#008855", position: 0.5, opacity: 0.4 });
     const fallback = await JSZip.loadAsync(await renderer.renderToBuffer(doc));
     const fallbackXml = await fallback.file("Contents/section0.xml")!.async("string");
     expect(fallbackXml).toContain('<hc:fillBrush><hc:winBrush faceColor="#0EA5E9"');

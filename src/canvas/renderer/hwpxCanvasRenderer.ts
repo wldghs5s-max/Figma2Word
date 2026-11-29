@@ -14,6 +14,10 @@ import {
   ptToHwpu,
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
+import { multiStopTexture } from "./gradientTexture.js";
+
+type BinaryItem = { binId: string; ext: string; mimeType: string };
+type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
 
 export interface HwpxCanvasRendererOptions {
   creator?: string;
@@ -364,9 +368,22 @@ export class HwpxCanvasRenderer {
       binCounter++;
     }
 
-    // 5. META-INF/manifest.xml & Contents/content.hpf
-    zip.file("META-INF/manifest.xml", this.buildManifestXml(imageBinMap));
-    zip.file("Contents/content.hpf", this.buildContentHpf(doc, imageBinMap));
+    const textures = new Map<string, BinaryItem>();
+    const gradientBrush: GradientBrush = (gradient, alpha) => {
+      const native = linearBrushXml(gradient, alpha);
+      if (native || gradient.type !== "linear" || gradient.stops.length < 3) return native;
+      // Hancom Viewer can display a two-colour brush, but renders a three-colour native brush black.
+      const key = JSON.stringify(gradient);
+      let item = textures.get(key);
+      if (!item) {
+        const png = multiStopTexture(gradient);
+        if (!png) return;
+        item = { binId: "BIN" + String(binCounter++).padStart(4, "0"), ext: "png", mimeType: "image/png" };
+        textures.set(key, item);
+        zip.file("BinData/" + item.binId + ".png", png);
+      }
+      return `<hc:fillBrush><hc:imgBrush mode="TOTAL"><hc:img binaryItemIDRef="${item.binId}" bright="0" contrast="0" effect="REAL_PIC" alpha="${alpha}"/></hc:imgBrush></hc:fillBrush>`;
+    };
 
     // 6. Dynamic Font Registry (7 OWPML languages)
     const fontRegistry = new Map<string, number>();
@@ -557,11 +574,14 @@ export class HwpxCanvasRenderer {
     };
 
     // 7. Contents/section0.xml (builds shapes & populates charPrRegistry / paraPrRegistry / borderFillRegistry)
-    const section0Xml = this.buildSection0Xml(doc, imageBinMap, getCharPrId, getParaPrId, getBorderFillId);
+    const section0Xml = this.buildSection0Xml(doc, imageBinMap, gradientBrush, getCharPrId, getParaPrId, getBorderFillId);
     zip.file("Contents/section0.xml", section0Xml);
 
     // 8. Contents/header.xml (outputs registered fontfaces, charPr, paraPr & borderFill styles)
     zip.file("Contents/header.xml", this.buildHeaderXml(charPrList, fontRegistry, paraPrList, borderFillList, 1));
+    const binaries = [...imageBinMap.values(), ...textures.values()];
+    zip.file("META-INF/manifest.xml", this.buildManifestXml(binaries));
+    zip.file("Contents/content.hpf", this.buildContentHpf(doc, binaries));
 
     return zip;
   }
@@ -609,7 +629,7 @@ export class HwpxCanvasRenderer {
   }
 
   private buildManifestXml(
-    imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>
+    binaries: BinaryItem[]
   ): string {
     let items = `  <manifest:file-entry manifest:full-path="/" manifest:media-type="application/hwp+zip"/>
   <manifest:file-entry manifest:full-path="Contents/content.hpf" manifest:media-type="application/hwpml-package+xml"/>
@@ -617,7 +637,7 @@ export class HwpxCanvasRenderer {
   <manifest:file-entry manifest:full-path="Contents/section0.xml" manifest:media-type="application/xml"/>
   <manifest:file-entry manifest:full-path="settings.xml" manifest:media-type="application/xml"/>`;
 
-    for (const { binId, ext, mimeType } of imageBinMap.values()) {
+    for (const { binId, ext, mimeType } of binaries) {
       items += `\n  <manifest:file-entry manifest:full-path="BinData/${binId}.${ext}" manifest:media-type="${mimeType}"/>`;
     }
 
@@ -629,10 +649,10 @@ ${items}
 
   private buildContentHpf(
     doc: CanvasDocument,
-    imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>
+    binaries: BinaryItem[]
   ): string {
     let binItems = "";
-    for (const { binId, ext, mimeType } of imageBinMap.values()) {
+    for (const { binId, ext, mimeType } of binaries) {
       binItems += `\n    <opf:item id="${binId}" href="BinData/${binId}.${ext}" media-type="${mimeType}" isEmbeded="1"/>`;
     }
 
@@ -759,6 +779,7 @@ ${paraPrEntries}
   private buildSection0Xml(
     doc: CanvasDocument,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
+    gradientBrush: GradientBrush,
     getCharPrId: (run: CanvasTextRun) => number,
     getParaPrId: (
       align?: "left" | "center" | "right" | "justify",
@@ -824,6 +845,7 @@ ${paraPrEntries}
           nextId,
           elem,
           imageBinMap,
+          gradientBrush,
           getCharPrId,
           getParaPrId,
           getBorderFillId,
@@ -895,6 +917,7 @@ ${paraPrEntries}
     nextId: () => number,
     elem: CanvasElement,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
+    gradientBrush: GradientBrush,
     getCharPrId: (run: CanvasTextRun) => number,
     getParaPrId: (
       align?: "left" | "center" | "right" | "justify",
@@ -1148,7 +1171,7 @@ ${paraPrEntries}
     const alphaVal = Math.max(0, Math.min(255, Math.round((1 - fillAlpha) * 255)));
 
     const fillBrushXml = hasFill
-      ? linearBrushXml(elem.style.gradient, alphaVal) ??
+      ? (elem.style.gradient && gradientBrush(elem.style.gradient, alphaVal)) ??
         `<hc:fillBrush><hc:winBrush faceColor="#${cleanHex(effectiveFillColor)}" hatchColor="#999999" alpha="${alphaVal}"/></hc:fillBrush>`
       : `<hc:fillBrush/>`;
 
