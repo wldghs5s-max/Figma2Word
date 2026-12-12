@@ -60,6 +60,30 @@ function parsePt(valStr?: string): number {
   return num;
 }
 
+const cellIdPattern = /^(.+)_c_(\d+)_(\d+)$/;
+type WordCellContent = Pick<CanvasTableCell, "textRuns" | "paragraphs" | "paragraphLayouts" | "align" | "firstLineLeadingPt">;
+type VmlElement = CanvasElement & { cellContent?: WordCellContent };
+
+function flatCellContent(elem: CanvasElement): WordCellContent {
+  // Split multi-line runs cleanly on \n for HWPX cell paragraphs
+  const cellParagraphs: CanvasTextRun[][] = [[]];
+  for (const run of elem.textRuns || []) {
+    const lines = run.text.split(/\r\n|\r|\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) cellParagraphs.push([]);
+      const picture = i === 0 ? run.inlinePicture : undefined;
+      if (lines[i].length > 0 || lines.length === 1 || picture) {
+        cellParagraphs[cellParagraphs.length - 1].push({ ...run, text: lines[i], inlinePicture: picture });
+      }
+    }
+  }
+  const nonEmptyParas = cellParagraphs.filter((p) => p.length > 0);
+  return {
+    textRuns: elem.textRuns ?? [], paragraphs: nonEmptyParas.length > 1 ? nonEmptyParas : undefined,
+    align: elem.paragraphAlign ?? "left",
+  };
+}
+
 interface PartialParagraphStyle extends WordIndent, WordFonts {
   numId?: string;
   listLevel?: number;
@@ -254,8 +278,11 @@ function measurePictureParagraph(
     : [{ ...style, text: " " }];
   const lines = wordTextLines(measured, box.followingWidth, box.firstWidth);
   const inset = indent.leftPt || indent.rightPt || indent.firstLinePt ? indent : undefined;
+  const fixed = style.lineHeightRule === "exact" && lines.length === 1 ? style.lineHeightPt : undefined;
+  const tallest = fixed ? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0) : 0;
   return {
     paragraphIndent: measuredIndent(inset, lines),
+    singleLineOffsetPt: fixed && tallest && tallest <= fixed ? wordInlineBaseline(fixed, tallest) - tallest : undefined,
     firstLineLeadingPt: runs.length ? wordFirstLineLeading(measured, lines[0].end) : undefined,
     height: wordTextHeight(lines),
   };
@@ -1267,7 +1294,7 @@ export class DocxCanvasParser {
     pageIdx: number,
     elemIdx: number,
     styleSheet: WordStyleSheet
-  ): CanvasElement | null {
+  ): VmlElement | null {
     const tagMatch = shapeXml.match(/<v:(rect|roundrect|shape|line|oval|polyline)\b/);
     if (!tagMatch) return null;
     const tag = tagMatch[1];
@@ -1481,6 +1508,19 @@ export class DocxCanvasParser {
 
     const pRegex = /<w:p[\s>][\s\S]*?<\/w:p>/g;
     const paragraphs = Array.from(shapeXml.matchAll(pRegex)).map((m) => m[0]);
+    // Older canvas exports use a single flat label with manual breaks.
+    // Preserve those while retaining true cell paragraphs and paragraph marks.
+    if (tag === "rect" && cellIdPattern.test(elementId) && paragraphs.length &&
+        (paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
+          /<w:rPr\b/.test(paragraphs[0].match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1] ?? ""))) {
+      const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
+      const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap);
+      return {
+        id: elementId, name: elementName, type: "text", bounds: { x, y, width, height }, zIndex,
+        rotation, style, innerPaddingPt, verticalAlign, textRuns: content.textRuns,
+        paragraphAlign: content.align, cellContent: content,
+      };
+    }
     const parasToProcess = paragraphs.length > 0 ? paragraphs : [shapeXml];
     const textRuns: CanvasTextRun[] = [];
     let paragraphIndent: CanvasParagraphIndent | undefined;
@@ -1759,6 +1799,9 @@ export class DocxCanvasParser {
       style.lineHeightRule = "auto";
       style.lineHeightPct = 120;
     }
+    // A direct line rule replaces the inherited unit as well as the value.
+    if (style.lineHeightRule === "auto") delete style.lineHeightPt;
+    else if (style.lineHeightRule) delete style.lineHeightPct;
     return style;
   }
 
@@ -2003,6 +2046,59 @@ export class DocxCanvasParser {
     return elements;
   }
 
+  /** Native table cells and their VML representation use the same paragraph and baseline rules. */
+  private parseCellParagraphs(
+    tcParaXmls: string[], innerWidth: number, styleSheet: WordStyleSheet, images: Map<string, string>,
+    numbering?: WordNumbering, tableTextStyle?: PartialParagraphStyle
+  ): { content: WordCellContent; height: number } {
+    const cellParagraphs: CanvasTextRun[][] = [];
+    const paragraphLayouts: CanvasCellParagraph[] = [];
+    let previous: PartialParagraphStyle | undefined;
+    const flatRuns: CanvasTextRun[] = [];
+    let cellAlign: "left" | "center" | "right" | "justify" = "left";
+    let estCellTextH = 0;
+    let firstLineLeadingPt: number | undefined;
+
+    for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
+      const pXml = tcParaXmls[pIdx];
+      const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, tableTextStyle);
+      const mark = pXml.match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1]?.match(/<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/)?.[1];
+      const markSize = Number(parseXmlAttributes(mark?.match(/<w:sz\b[^>]*>/)?.[0] ?? "")["w:val"]) / 2;
+      if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
+      const spaceBeforePt = paragraphGap(previous, pStyle);
+      previous = pStyle;
+      const spaceAfterPt = pIdx === tcParaXmls.length - 1 ? Math.max(0, pStyle.spaceAfterPt ?? 0) : 0;
+      const label = numbering?.next(pStyle);
+      const indent = wordIndent(pStyle, label, innerWidth);
+      const box = wordTextBox(0, innerWidth, indent);
+      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images);
+      prependListLabel(pRuns, label, indent.firstLinePt);
+      cellParagraphs.push(pRuns);
+      if (pRuns.length > 0) {
+        if (flatRuns.length > 0) flatRuns[flatRuns.length - 1] = { ...flatRuns[flatRuns.length - 1], text: `${flatRuns[flatRuns.length - 1].text}\n` };
+        flatRuns.push(...pRuns);
+      }
+      const measuredStyle = !pRuns.length && markSize > 0 ? { ...pStyle, fontSizePt: markSize } : pStyle;
+      const layout = measurePictureParagraph(pRuns, measuredStyle, innerWidth, indent);
+      paragraphLayouts.push({
+        paragraphIndent: layout.paragraphIndent,
+        singleLineOffsetPt: layout.singleLineOffsetPt,
+        align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
+        lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
+        lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,
+      });
+      if (pIdx === 0) firstLineLeadingPt = layout.firstLineLeadingPt;
+      estCellTextH += spaceBeforePt + layout.height + spaceAfterPt;
+    }
+    return {
+      height: estCellTextH,
+      content: {
+        textRuns: flatRuns, paragraphs: cellParagraphs.length > 1 ? cellParagraphs : undefined,
+        paragraphLayouts, align: cellAlign, firstLineLeadingPt,
+      },
+    };
+  }
+
   private parseNativeWordTable(
     tblXml: string,
     marginLeftPt: number,
@@ -2107,44 +2203,9 @@ export class DocxCanvasParser {
         for (const rule of marginRules ?? []) Object.assign(insets, rtl ? rule.rtl : rule.ltr);
         Object.assign(insets, tableMargins, rowMargins, wordCellMargins(tcPrXml, "tcMar", rtl));
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
-        const cellParagraphs: CanvasTextRun[][] = [];
-        const paragraphLayouts: CanvasCellParagraph[] = [];
-        let previous: PartialParagraphStyle | undefined;
-        const flatRuns: CanvasTextRun[] = [];
-        let cellAlign: "left" | "center" | "right" | "justify" = "left";
-        let estCellTextH = 0;
-        let firstLineLeadingPt: number | undefined;
-
-        for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
-          const pXml = tcParaXmls[pIdx];
-          const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, tableTextStyle);
-          if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
-          const spaceBeforePt = paragraphGap(previous, pStyle);
-          previous = pStyle;
-          const spaceAfterPt = pIdx === tcParaXmls.length - 1 ? Math.max(0, pStyle.spaceAfterPt ?? 0) : 0;
-          const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
-          const label = numbering.next(pStyle);
-          const indent = wordIndent(pStyle, label, innerWidth);
-          const box = wordTextBox(0, innerWidth, indent);
-          const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images);
-          prependListLabel(pRuns, label, indent.firstLinePt);
-          cellParagraphs.push(pRuns);
-          if (pRuns.length > 0) {
-            if (flatRuns.length > 0) flatRuns[flatRuns.length - 1] = { ...flatRuns[flatRuns.length - 1], text: `${flatRuns[flatRuns.length - 1].text}\n` };
-            flatRuns.push(...pRuns);
-          }
-          const layout = measurePictureParagraph(pRuns, pStyle, innerWidth, indent);
-          paragraphLayouts.push({
-            paragraphIndent: layout.paragraphIndent,
-            align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
-            lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
-            lineHeightPct: pStyle.lineHeightPct, fontSizePt: pStyle.fontSizePt,
-          });
-          if (pIdx === 0) firstLineLeadingPt = layout.firstLineLeadingPt;
-          estCellTextH += spaceBeforePt + layout.height + spaceAfterPt;
-        }
-
-        const neededCellH = Math.max(1, estCellTextH + insets.top + insets.bottom);
+        const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
+        const { content, height } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, numbering, tableTextStyle);
+        const neededCellH = Math.max(1, height + insets.top + insets.bottom);
         // Word includes the top inset in an exact height. A minimum refers to the content area.
         if (fixedRows.has(r)) rowHeight = Math.max(rowHeight, explicitRowHPt + insets.bottom);
         else if (!vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH, explicitRowHPt + insets.top + insets.bottom);
@@ -2157,13 +2218,9 @@ export class DocxCanvasParser {
           widthPt: Math.round(spannedW * 100) / 100,
           heightPt: neededCellH,
           innerPaddingPt: insets,
-          firstLineLeadingPt,
+          ...content,
           backgroundColor: backgroundColor ?? undefined,
           borders: edges,
-          textRuns: flatRuns,
-          paragraphs: cellParagraphs.length > 1 ? cellParagraphs : undefined,
-          paragraphLayouts,
-          align: cellAlign,
           verticalAlign,
         };
 
@@ -2245,8 +2302,7 @@ export class DocxCanvasParser {
   }
 
   private reconstructVmlTables(elements: CanvasElement[]): CanvasElement[] {
-    const groups = new Map<string, Array<{ idx: number; elem: CanvasElement }>>();
-    const cellIdPattern = /^(.+)_c_(\d+)_(\d+)$/;
+    const groups = new Map<string, Array<{ idx: number; elem: VmlElement }>>();
 
     elements.forEach((el, idx) => {
       const m = el.id.match(cellIdPattern);
@@ -2360,20 +2416,6 @@ export class DocxCanvasParser {
           }
         }
 
-        // Split multi-line runs cleanly on \n for HWPX cell paragraphs
-        const cellParagraphs: CanvasTextRun[][] = [[]];
-        for (const run of elem.textRuns || []) {
-          const lines = run.text.split(/\r\n|\r|\n/);
-          for (let i = 0; i < lines.length; i++) {
-            if (i > 0) cellParagraphs.push([]);
-            const picture = i === 0 ? run.inlinePicture : undefined;
-            if (lines[i].length > 0 || lines.length === 1 || picture) {
-              cellParagraphs[cellParagraphs.length - 1].push({ ...run, text: lines[i], inlinePicture: picture });
-            }
-          }
-        }
-        const nonEmptyParas = cellParagraphs.filter((p) => p.length > 0);
-
         rowsBucket[rStart].push({
           row: rStart,
           col: cStart,
@@ -2385,9 +2427,7 @@ export class DocxCanvasParser {
           backgroundColor: elem.style.fillColor,
           borderColor: elem.style.strokeColor,
           borderWidth: elem.style.strokeWidth !== undefined ? elem.style.strokeWidth : 0,
-          textRuns: elem.textRuns || [],
-          paragraphs: nonEmptyParas.length > 1 ? nonEmptyParas : undefined,
-          align: elem.paragraphAlign || "left",
+          ...(elem.cellContent ?? flatCellContent(elem)),
           verticalAlign: elem.verticalAlign || (rStart === 0 ? "center" : "top"),
         });
       }

@@ -364,3 +364,26 @@ export function makeInlineAlignmentReport() {
     children,
   }] }));
 }
+
+/** A single column with independent alignment, empty lines and mixed paragraph gaps. */
+export function makeCellAlignmentReport() {
+  const line = (name: string, alignment: "left" | "center" | "right", height: number,
+    before = 0, after = 0, left = 0, right = 0) => new Paragraph({
+    alignment, spacing: { line: height * 20, lineRule: LineRuleType.EXACT, before: before * 20, after: after * 20 },
+    indent: { left: left * 20, right: right * 20 },
+    children: name ? [
+      new TextRun({ text: name + " ", font: "Arial", size: 24, color: "1F54AB" }),
+      new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } }),
+      new TextRun({ text: " End", font: "Arial", size: 24, color: "B71212" }),
+    ] : [],
+  });
+  const sets = [
+    [line("Alpha", "left", 22, 0, 6), line("Beta", "center", 28, 12, 10), line("Gamma", "right", 20, 3)],
+    [line("Left", "right", 26, 0, 5, 0, 36), line("", "center", 10, 3, 8), line("Right", "left", 22, 6, 0, 42)],
+    [line("Signed", "center", 24, 0, 4, 50, 10), line("Approved", "right", 30, 10, 4, 0, 24)],
+    [line("Received", "left", 20, 0, 8, 18), line("Reviewed", "center", 24, 6, 6), line("Closed", "right", 26, 8)],
+  ];
+  const grid = new Table({ width: { size: 7200, type: WidthType.DXA }, columnWidths: [7200],
+    rows: sets.map(children => new TableRow({ children: [new TableCell({ children })] })) });
+  return Packer.toBuffer(new Document({ sections: [{ properties: { page: mixedPage }, children: [grid] }] }));
+}

@@ -67,8 +67,8 @@ it("retains first-line and hanging indents when reimporting mixed paragraphs", a
   const rows = via.pages[0].elements.filter(e => e.textRuns?.some(r => r.inlinePicture));
   expect(rows.map(e => e.bounds.x)).toEqual([48, 48, 48, 48]);
   expect(rows.map(e => e.paragraphIndent?.firstLinePt)).toEqual([36, -36, 36, -36]);
-  expect(word.match(/w:firstLine="720"/g)).toHaveLength(2);
-  expect(word.match(/w:hanging="720"/g)).toHaveLength(2);
+  expect(word.match(/w:firstLine="720"/g)).toHaveLength(3);
+  expect(word.match(/w:hanging="720"/g)).toHaveLength(3);
 });
 
 it("does not merge a soft-wrapped paragraph across pages", async () => {

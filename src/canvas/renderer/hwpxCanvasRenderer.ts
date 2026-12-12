@@ -11,6 +11,7 @@ import {
   CanvasShadow,
   CanvasTableData,
   CanvasTableCell,
+  CanvasCellParagraph,
   CanvasCellBorders,
   CanvasParagraphIndent,
   ptToMm,
@@ -25,6 +26,24 @@ import { inlineParagraphs } from "./inlineParagraphs.js";
 
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
+
+/** Hancom advances from the previous baseline. Word positions each baseline
+ * inside its own line. Use the paragraph gap first and shorten a single
+ * fixed advance only if the gap would otherwise have to be negative. */
+function cellSpacing(layouts: CanvasCellParagraph[] | undefined, index: number) {
+  const layout = layouts?.[index];
+  const offset = layout?.singleLineOffsetPt;
+  const before = layout?.spaceBeforePt ?? 0;
+  const height = layout?.lineHeightPt;
+  if (offset === undefined || !height) return { before, height };
+  const prev = layouts?.[index - 1]?.singleLineOffsetPt;
+  const next = layouts?.[index + 1];
+  const gap = next?.singleLineOffsetPt === undefined ? 0 : next.spaceBeforePt + next.singleLineOffsetPt - offset;
+  return {
+    before: Math.max(0, before + offset - (prev ?? offset)),
+    height: height + Math.min(0, gap),
+  };
+}
 
 /** The local geometry stays unrotated. Hancom sizes the display box after applying the matrix. */
 function shapeRotation({ w, h, rotation = 0 }: { w: number; h: number; rotation?: number }) {
@@ -1873,10 +1892,11 @@ ${paraPrEntries}
         for (const [index, para] of paragraphs.entries()) {
           const layout = cell.paragraphLayouts?.[index];
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
+          const adjusted = cellSpacing(cell.paragraphLayouts, index);
           const maxFs = para.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 10);
           const paraId = (line: number, count: number) => p.getParaPrId(
-            layout?.align ?? cell.align ?? "left", spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
-            para.length ? maxFs : layout?.fontSizePt, line === 0 ? layout?.spaceBeforePt : 0,
+            layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
+            para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture));
         }

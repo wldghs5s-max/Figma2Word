@@ -7,6 +7,8 @@ import {
   CanvasPage,
   CanvasElement,
   CanvasTextRun,
+  CanvasTableCell,
+  CanvasCellParagraph,
   CanvasResource,
   CanvasBounds,
   canvasRotationDegrees,
@@ -41,6 +43,12 @@ function paragraphIndentXml(indent: CanvasElement["paragraphIndent"]) {
   if (!left && !right && !first) return "";
   const offset = first < 0 ? `w:hanging="${-first}"` : `w:firstLine="${first}"`;
   return `<w:ind w:left="${left}" w:right="${right}" ${offset}/>`;
+}
+
+function cellSpacingXml(layout: CanvasCellParagraph) {
+  const rule = layout.lineHeightPt ? layout.lineHeightRule ?? "exact" : "auto";
+  const line = rule === "auto" ? Math.round((layout.lineHeightPct ?? 120) * 2) : ptToTwip(layout.lineHeightPt!);
+  return `<w:spacing w:before="${ptToTwip(layout.spaceBeforePt)}" w:after="${ptToTwip(layout.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>`;
 }
 
 function escapeXml(str: string): string {
@@ -773,8 +781,10 @@ export class DocxCanvasRenderer {
     imageRelMap: Map<string, string>,
     nextDrawingId: () => number,
     resources?: Record<string, CanvasResource>,
-    isTableCell: boolean = false
+    tableCell?: CanvasTableCell
   ): string {
+    const isTableCell = !!tableCell;
+    const layouts = tableCell?.paragraphLayouts;
     const shapeId = `s_${pageIdx}_${elemIdx}`;
     const { x, y, width, height } = elem.bounds;
     const z = elem.zIndex;
@@ -785,7 +795,7 @@ export class DocxCanvasRenderer {
         ? `;rotation:${rotDeg.toFixed(2)}`
         : "";
 
-    const hasText = !!(elem.textRuns && elem.textRuns.length > 0);
+    const hasText = !!elem.textRuns?.length || !!layouts?.length;
     const inline = !!elem.inlineRow || !!elem.textRuns?.some(run => run.inlinePicture);
 
     // Precision typography wrapping:
@@ -945,7 +955,7 @@ export class DocxCanvasRenderer {
             paragraphAlign: cell.align,
             verticalAlign: cell.verticalAlign || (r === 0 ? "center" : "top"),
           };
-          renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, nextDrawingId, resources, true));
+          renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, nextDrawingId, resources, cell));
           subIdx++;
         }
       }
@@ -1248,7 +1258,7 @@ export class DocxCanvasRenderer {
 
     // 3. Card or Text
     const style = elem.style || {};
-    const isText = elem.type === "text" || (elem.textRuns && elem.textRuns.length > 0);
+    const isText = elem.type === "text" || hasText;
     const hasGradient = !isText && !!style.gradient && style.gradient.stops && style.gradient.stops.length > 0;
     const hasFill = (!!style.fillColor && style.fillColor !== "none") || hasGradient;
     const hasStroke = !!style.strokeColor && (style.strokeWidth || 0) > 0;
@@ -1376,7 +1386,6 @@ export class DocxCanvasRenderer {
 
     let textboxContentXml = "";
     if (isText && elem.textRuns) {
-      const jcVal = elem.paragraphAlign === "justify" ? "both" : elem.paragraphAlign || "left";
       const pad = elem.innerPaddingPt || {};
       const padTop = pad.top ?? 0;
       const padRight = pad.right ?? 0;
@@ -1385,7 +1394,7 @@ export class DocxCanvasRenderer {
       const insetAttr = `inset="${padLeft.toFixed(2)}pt,${padTop.toFixed(2)}pt,${padRight.toFixed(2)}pt,${padBottom.toFixed(2)}pt"`;
 
       const firstLineHeight = elem.textRuns.find((r) => r.lineHeightPt)?.lineHeightPt;
-      const maxFontSize = Math.max(...elem.textRuns.map((r) => r.fontSizePt || 12));
+      const maxFontSize = elem.textRuns.length ? Math.max(...elem.textRuns.map((r) => r.fontSizePt || 12)) : 10;
       const isPureText = elem.type === "text" && !hasFill && !hasStroke;
 
       const hasHardNewline = elem.textRuns.some((r) => r.text && /[\r\n]/.test(r.text));
@@ -1410,9 +1419,7 @@ export class DocxCanvasRenderer {
         isTableCell
       );
 
-      const runsXml: string[] = [];
-
-      for (const run of elem.textRuns) {
+      const renderRun = (run: CanvasTextRun) => {
         const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
         const fontAscii = escapeXml(ascii);
         const fontEastAsia = escapeXml(run.eastAsiaFontFamily || eastAsia);
@@ -1442,7 +1449,7 @@ export class DocxCanvasRenderer {
         const drawing = picture && relationship ? inlinePictureXml(picture, relationship, nextDrawingId()) : "";
         const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "");
 
-        runsXml.push(`<w:r>
+        return `<w:r>
   <w:rPr>
     <w:rFonts w:ascii="${fontAscii}" w:hAnsi="${fontHighAnsi}" w:eastAsia="${fontEastAsia}" w:cs="${fontAscii}"/>
     <w:sz w:val="${fontSizeHalfPt}"/>
@@ -1456,8 +1463,8 @@ export class DocxCanvasRenderer {
     ${strikeXml}
   </w:rPr>
   ${textXml}
-</w:r>`);
-      }
+</w:r>`;
+      };
 
       // Auto-fit height for pure text elements (or elements with auto-resize), fixed height for cards/buttons
       // For vertically centered elements (v-text-anchor:middle), keep fixed height so Word anchors to middle
@@ -1486,21 +1493,29 @@ export class DocxCanvasRenderer {
       // In OpenXML ECMA-376 Part 1 §17.3.1.44, disabling word wrap in paragraph properties is <w:wordWrap w:val="0"/>
       // (Note: <w:noWrap/> is only valid in table cell properties w:tcPr per §17.4.38 and causes Word corruption dialogs)
       const wordWrapXml = isSingleLine ? '<w:wordWrap w:val="0"/>\n              ' : "";
-      textboxContentXml = `
-      <v:textbox style="${fitTextAttr};mso-next-textbox:none;${vAnchor}" ${insetAttr}>
-        <w:txbxContent>
-          <w:p>
+      const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph) => {
+        const align = layout?.align ?? elem.paragraphAlign ?? "left";
+        const endMark = layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "";
+        return `<w:p>
             <w:pPr>
-              ${wordWrapXml}${paragraphIndentXml(elem.paragraphIndent)}<w:jc w:val="${jcVal}"/>
-              ${spacingXml}
+              ${wordWrapXml}${paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent)}<w:jc w:val="${align === "justify" ? "both" : align}"/>
+              ${layout ? cellSpacingXml(layout) : spacingXml}
               <w:contextualSpacing w:val="0"/>
               <w:autoSpaceDE w:val="0"/>
               <w:autoSpaceDN w:val="0"/>
               <w:snapToGrid w:val="0"/>
-              <w:overflowPunct w:val="0"/>
+              <w:overflowPunct w:val="0"/>${endMark}
             </w:pPr>
-            ${runsXml.join("\n            ")}
-          </w:p>
+            ${runs.map(renderRun).join("\n            ")}
+          </w:p>`;
+      };
+      // A hard break is part of a paragraph. Only a real paragraph boundary
+      // should start a new alignment, line height and pair of spacing values.
+      const paragraphs = layouts?.length && tableCell?.paragraphs?.length ? tableCell.paragraphs : [elem.textRuns];
+      textboxContentXml = `
+      <v:textbox style="${fitTextAttr};mso-next-textbox:none;${vAnchor}" ${insetAttr}>
+        <w:txbxContent>
+          ${paragraphs.map((runs, i) => paragraphXml(runs, layouts?.[i])).join("\n          ")}
         </w:txbxContent>
       </v:textbox>`;
     }

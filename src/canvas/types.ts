@@ -252,6 +252,8 @@ export interface CanvasParagraphIndent {
 /** Per-paragraph cell layout. Gaps are resolved once when importing the source. */
 export interface CanvasCellParagraph {
   paragraphIndent?: CanvasParagraphIndent;
+  /** Word baseline minus the tallest inline object, for a single fixed line. */
+  singleLineOffsetPt?: number;
   align: "left" | "center" | "right" | "justify";
   spaceBeforePt: number;
   spaceAfterPt: number;

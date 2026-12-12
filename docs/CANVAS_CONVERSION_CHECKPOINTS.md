@@ -339,3 +339,30 @@ Mac Word와 한컴뷰어의 합성 문서 화면에서 종이 폭을 420pt로 �
 재현은 tests/fixtures/generalization/wordFlowReport.ts의 makeInlineAlignmentReport와 `npm test -- tests/word-inline-export.test.ts`를 사용한다. 신규 7개와 관련 19개 파일 총 163개 통과. 격리한 전체 시험은 874→881개 통과, 2개 건너뜀, 기준과 동일한 10개 실패다. 실제 Figma 자료 부재 8개와 Word 자동화 격리 2개다. 엔진·웹 빌드, 프로젝트와 신규 시험 타입 검사, ZIP 386개와 XML 3,300개 검사를 통과했다.
 
 기존 합성 Word 28종의 직접 HWPX 패키지가 전부 일치하고 DOCX 경유 HWPX의 글자·표·셀·그림 수를 확인했다. 합성 Figma 13종의 직접·DOCX 경유 HWPX와 DOCX 내부 파일은 생성 시각 외에 동일하다. 표 안의 들여쓰기를 DOCX로 다시 내보낼 때 그림이 최대 54.62pt 왼쪽으로 이동하고, 한컴뷰어에서는 셀 첫 줄이 최대 6.31pt 위로 이동한다. 다음은 셀 문단을 하나의 문자열로 합치는 지점과 재파싱을 함께 수정한다.
+
+## 2026-12-12 · Word 표의 문단별 서식과 서로 다른 고정 줄 높이
+
+기준 2ece0ab에서 Canvas의 셀 문단을 DOCX로 내보낼 때 모든 문단을 수동 줄바꿈으로 연결했다. 첫 문단의 정렬과 줄 높이가 나머지 문단에도 적용됐다. 다시 표로 읽을 때 빈 문단, 문단별 여백, 첫 줄 여유 공간이 사라졌다. 한컴뷰어에서는 앞 문단의 줄 높이가 다음 글자 기준선까지의 거리를 결정해, Word에서 두 줄의 높이가 다를 때 세로 위치도 달라졌다.
+
+- docxCanvasRenderer.ts의 renderElement와 cellSpacingXml이 Word에서 읽은 셀의 문단마다 w:p와 w:pPr를 만든다. 빈 문단의 글자 크기, 정확한 고정·최소·비례 줄 간격, 좌우·첫 줄 여백, 정렬과 그림 위치를 기록한다. 수동 줄바꿈은 같은 문단에 남긴다. 표는 기존과 같이 Word의 VML 글상자 격자로 출력한다.
+- docxCanvasParser.ts의 parseCellParagraphs가 Word 원본 표와 재출력 셀을 같은 방법으로 읽는다. parseVmlShape와 reconstructVmlTables가 서식과 첫 줄 위치를 전달한다. 기존 단일 레이블은 flatCellContent로 처리한다. 직접 지정한 줄 간격 단위와 상속된 단위가 중복되던 문제도 수정했다.
+- types.ts에 선택 속성 singleLineOffsetPt를 추가했다. 측정된 한 줄짜리 고정 높이의 인접 문단에만 hwpxCanvasRenderer.ts의 cellSpacing이 기준선 차이를 반영한다. 문단 간격으로 보정하고 음수가 필요한 나머지만 앞줄의 표시 높이에서 뺀다. 원본 줄 높이와 간격은 Canvas와 DOCX에 유지한다. 여러 줄, 빈 문단, 자동·최소 높이에는 이 보정을 적용하지 않는다.
+
+Mac Word와 한컴뷰어의 420pt 종이에서 그림 좌상단 또는 글자 영역 중심을 비교했다. 가로·세로 값은 원본 Word에 대한 평균 절대 오차다.
+
+| 검증 내용 | 수정 전 | 수정 후 | 측정 방법 | 판정 |
+|---|---:|---:|---|---|
+| 4개 셀의 DOCX 문단 수 | 1·1·1·1 | 3·3·2·3 | 빈 문단 포함, 재파싱한 문단 서식 및 그림 10개 일치 | VERIFIED |
+| 같은 표의 Word 가로·세로 오차 | 123.12·10.19pt | 0.22·0.22pt | 그림 10개, 가로 최대 273.11→0.74pt | PARTIALLY_VERIFIED |
+| DOCX 경유 HWPX 가로·세로 오차 | 123.09·17.81pt | 0.59·0.76pt | 한컴뷰어, 가로 최대 1.17pt·세로 최대 2.40pt | PARTIALLY_VERIFIED |
+| 직접 HWPX 세로 오차 | 2.66pt | 0.76pt | 줄 높이 20~30pt와 빈 문단 10pt, 경유본과 같은 좌표 | PARTIALLY_VERIFIED |
+| 들여쓰기·내어쓰기 그림 6개 | 12.06·0pt | 0·0pt | Word 재출력, 셀의 가로 최대 오차 54.62pt 해소 | VERIFIED |
+| 같은 6개의 DOCX 경유 HWPX | 13.04·1.34pt | 0.15·0.64pt | 한컴뷰어, 세로 최대 1.03pt | PARTIALLY_VERIFIED |
+| 글꼴 혼합 그림 10개의 DOCX 경유 HWPX | 0.45·3.10pt | 1.25·0.46pt | 한컴뷰어, 가로 오차 증가. 표시 배율이 달라 재측정 필요 | PARTIALLY_VERIFIED |
+| 고정 줄 높이 표의 그림 세로 오차 | 3.27·3.27·4.61pt | 0.43·0.79·0.30pt | 각 12곳, 문단 간격 0pt·10pt·글자 크기 9~15pt 순 | PARTIALLY_VERIFIED |
+| 그림 없는 12문단의 글자 세로 오차 | 4.02pt | 0.75pt | 줄 높이 18~30pt, 파란 글자 중심 | PARTIALLY_VERIFIED |
+| 실제 한글 편집 및 저장 | 미실시 | 미실시 | 뷰어와 내부 파일 검사 | NOT_VERIFIED |
+
+재현은 tests/fixtures/generalization/wordFlowReport.ts의 makeCellAlignmentReport와 makeMixedIndentReport, `npm test -- tests/word-cell-export.test.ts tests/word-inline-export.test.ts`를 사용한다. 기존 본문 4문단의 들여쓰기 검증은 셀 2개를 더해 6문단으로 확장했다. 관련 20개 파일 168개 통과. 격리 전체 시험은 881→886개 통과, 2개 건너뜀, 동일한 10개 실패다. 실제 Figma 자료 부재 8개, Word 자동화 격리 2개다. 엔진과 웹 빌드, 프로젝트·신규 시험 타입 검사 통과. 중간 표본 포함 ZIP 449개와 XML 3,867개를 검사했다. 기존 합성 Word 28종의 직접 HWPX와 합성 Figma 13종의 두 HWPX 경로 및 DOCX 내부 파일은 생성 시각 외 차이가 없었다.
+
+다음은 한컴뷰어에서 인라인 그림 옆의 글자가 그림에 비해 높게 놓이는 원인을 조사한다. 문단 간격 10pt 표본에서 그림의 세로 오차는 0.79pt까지 줄었으나 글자 중심은 아직 3.15pt 차이가 있다.
