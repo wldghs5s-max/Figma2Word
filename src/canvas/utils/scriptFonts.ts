@@ -24,6 +24,13 @@ export function wordFontLineEm(name?: string) {
   return name?.trim().toLowerCase() === "applegothic" ? 1216 / 1000 : hangulFont(name)?.lineEm;
 }
 
+// These Latin faces need a substitute for Hangul. Word's measured line
+// height is consistent across them, even when the host picks different
+// glyphs. Never replace the named face or use it to infer other scripts.
+export function usesWordHangulFallback(name?: string) {
+  return /^(?:arial|times new roman|courier new|calibri|helvetica)$/i.test(name?.trim() ?? "");
+}
+
 // HWPX has one Latin slot. Word can give accented Latin letters, Greek and
 // Cyrillic a different face from ASCII. A combining mark stays with its base.
 const highAnsi = /((?:(?![\x00-\x7F])[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\u2010-\u2027\u20A0-\u20CF]\p{M}*)+)/gu;

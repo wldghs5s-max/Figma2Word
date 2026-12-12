@@ -1,5 +1,5 @@
 import type { CanvasCellParagraph, CanvasTextRun } from "../types.js";
-import { hangulFont, scriptFontRuns, wordFontLineEm } from "../utils/scriptFonts.js";
+import { hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontLineEm } from "../utils/scriptFonts.js";
 
 interface PageLine {
   height: number;
@@ -123,7 +123,8 @@ export function measureWordAutoLines(
   const fallback = pct > 120 ? { count: lines.length, heightPt: lines[0].height } : undefined;
   const latin = (face?: string) => target === "flow" && /^(arial|times new roman)$/i.test(face?.trim() ?? "");
   const known = runs.some(r => wordFontLineEm(r.fontFamily) || wordFontLineEm(r.eastAsiaFontFamily) ||
-    wordFontLineEm(r.highAnsiFontFamily) || latin(r.fontFamily) || latin(r.highAnsiFontFamily));
+    wordFontLineEm(r.highAnsiFontFamily) || latin(r.fontFamily) || latin(r.highAnsiFontFamily) ||
+    (usesWordHangulFallback(r.eastAsiaFontFamily ?? r.fontFamily) && /\p{Script=Hangul}/u.test(r.text)));
   if (!known) return fallback;
   const size = runs[0].fontSizePt ?? 10;
   const spans = scriptFontRuns(runs);
@@ -136,6 +137,7 @@ export function measureWordAutoLines(
   for (const { start, end } of lines) {
     let em = 0;
     let latinOnly = true;
+    let fallbackHangul = false;
     // An empty manual line uses the break's Latin face.
     if (start === end) {
       const mark = take(start, start + 1)[0] ?? spans.at(-1)!;
@@ -145,7 +147,9 @@ export function measureWordAutoLines(
       for (const run of take(start, end)) {
         latinOnly &&= latin(run.fontFamily) && /^[\p{Script=Latin}\p{M}\x20-\x7e\t]+$/u.test(run.text);
         if (/\p{Script=Hangul}/u.test(run.text)) {
-          em = Math.max(em, wordFontLineEm(run.eastAsiaFontFamily ?? run.fontFamily) ?? 0);
+          const face = run.eastAsiaFontFamily ?? run.fontFamily;
+          em = Math.max(em, wordFontLineEm(face) ?? 0);
+          fallbackHangul ||= usesWordHangulFallback(face);
         }
         if (/[\p{Script=Latin}0-9]/u.test(run.text)) {
           em = Math.max(em, wordFontLineEm(run.fontFamily) ?? 0);
@@ -153,7 +157,7 @@ export function measureWordAutoLines(
       }
     }
     // Arial and Times New Roman have the same hhea height in em.
-    const single = em ? 1.3 * em : latinOnly ? 2355 / 2048 : 1.2;
+    const single = em ? 1.3 * em : fallbackHangul ? 1.3 : latinOnly ? 2355 / 2048 : 1.2;
     const percent = Math.round(pct * single / 1.2);
     // A soft wrap must still be editable as one paragraph with one line rule.
     const hardStart = !start || /[\r\n]/.test(text[start - 1]);
@@ -161,7 +165,9 @@ export function measureWordAutoLines(
       if (hardStart) spacingPct.push(percent);
       else if (percent !== spacingPct.at(-1)) return fallback;
     }
-    const leading = em || latinOnly ? size * (single - 1) / 2 : 0;
+    // In the measured fallback line Word puts about 0.2em above the
+    // visible text and 0.1em below. A taller named face takes precedence.
+    const leading = em || latinOnly ? size * (single - 1) / 2 : fallbackHangul ? size * 0.2 : 0;
     if (!start) firstLeadingPt = leading;
     heightPt = size * single * pct / 120;
     if (target === "flow") measurements.push({
@@ -169,8 +175,8 @@ export function measureWordAutoLines(
       extraAfterPt: Math.max(0, heightPt - size * single),
     });
     totalHeightPt += heightPt;
-    lastTrailingPt = heightPt - (em || latinOnly ? size + leading : 1.2 * size);
-    measured ||= em > 0 || latinOnly;
+    lastTrailingPt = heightPt - (em || latinOnly || fallbackHangul ? size + leading : 1.2 * size);
+    measured ||= em > 0 || latinOnly || fallbackHangul;
   }
   if (!measured) return fallback;
   if (target === "flow") lines.forEach((line, i) => Object.assign(line, measurements[i]));

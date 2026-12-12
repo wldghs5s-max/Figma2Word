@@ -120,6 +120,43 @@ async function automaticTable() {
   return new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
 }
 
+it("measures Hangul fallback in Word body text without replacing the source font", async () => {
+  for (const face of ["Arial", "Times New Roman", "Courier New", "Helvetica", "Calibri"]) {
+    const direct = await convert(await automaticBody(["보고", "업무 Memo"], face, 320));
+    const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+    const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+    expect(xml).toContain('w:eastAsia="' + face + '"');
+    for (const { pages, header } of [direct, await convert(docx)]) {
+      const [body, next] = pages[0].elements;
+      expect(body.bounds.height).toBeCloseTo(45.067);
+      expect(next.bounds.y - body.bounds.y).toBeCloseTo(45.067, 1);
+      expect(body.textRuns![0].eastAsiaFontFamily).toBe(face);
+      expect(header).toContain('<hh:lineSpacing type="PERCENT" value="173"');
+    }
+  }
+});
+
+it("applies the fallback only to Hangul in the East Asian slot, retaining the empty line face", async () => {
+  const pkg = await JSZip.loadAsync(await automaticTable());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g)!;
+  const mixed = rows[2].replace('w:ascii="Arial" w:hAnsi="Arial"', 'w:ascii="AppleGothic" w:hAnsi="AppleGothic"')
+    .replace('w:eastAsia="Apple SD Gothic Neo"', 'w:eastAsia="Arial"');
+  const plain = rows[0].replaceAll("Apple SD Gothic Neo", "Arial");
+  const other = plain.replaceAll("보고", "報告");
+  pkg.file("word/document.xml", xml.replace(rows.join(""), mixed + plain + other));
+  const direct = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const round = await convert(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+  for (const { pages, header } of [direct, round]) {
+    const table = pages[0].elements[0].tableData!;
+    expect(table.rowHeightsPt![0]).toBeCloseTo(54.35, 1);
+    expect(table.rowHeightsPt![1]).toBeCloseTo(33.8);
+    const percentages = table.cells.map(row => row[0].paragraphLayouts![0].autoLines?.metrics?.spacingPct);
+    expect(percentages).toEqual([[130, 158, 130], [130, 130], undefined]);
+    expect(header).toContain('<hh:lineSpacing type="PERCENT" value="130"');
+  }
+});
+
 it("measures automatic cell lines with the font actually used on each line", async () => {
   const { pages } = await convert(await automaticTable());
   const table = pages[0].elements[0].tableData!;
