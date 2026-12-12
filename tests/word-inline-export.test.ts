@@ -797,3 +797,44 @@ it("balances the middle picture against both ends of a mixed-height paragraph", 
   }
   expect(via.pages[0].elements[0].firstLineLeadingPt).toBeCloseTo(inset, 2);
 });
+
+it.each([false, true])("allows a picture to start the next line after a Korean word (table=%s)", async table => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 24, 320, table));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  // The first two rows share the same line heights. Only the first
+  // picture begins a new line immediately after a Hangul syllable.
+  const prefix = "신청 확인" + "가".repeat(table ? 22 : 23) + " 안내";
+  const rows = [prefix, prefix + " ", prefix + "문자"];
+  let i = 0;
+  zip.file("word/document.xml", xml.replace(/(<w:t xml:space="preserve">)([^<]+)<\/w:t>/g,
+    (_, start, text) => start + (text === " End" ? " 확인" : rows[i++]) + "</w:t>"));
+  const { word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word).not.toContain("<w:br");
+  for (const buffer of hwpx) {
+    const out = await JSZip.loadAsync(buffer);
+    const section = await out.file("Contents/section0.xml")!.async("string");
+    const header = await out.file("Contents/header.xml")!.async("string");
+    const modes = new Map([...header.matchAll(/<hh:paraPr id="(\d+)"[^>]*>[\s\S]*?breakNonLatinWord="(\w+)"/g)]
+      .map(m => [m[1], m[2]]));
+    const paras = [...section.matchAll(/<hp:p [^>]*paraPrIDRef="(\d+)"[^>]*>(?:(?!<hp:p )[\s\S])*?<hp:pic /g)];
+    expect(paras.map(m => modes.get(m[1]))).toEqual(["KEEP_WORD", "BREAK_WORD", "BREAK_WORD"]);
+    expect(section).not.toContain("<hp:lineBreak");
+    expect(section.match(/<hp:pic /g)).toHaveLength(3);
+  }
+});
+
+it("limits the Korean picture wrap rule to a single soft break on the same page", () => {
+  const text = { fontFamily: "맑은 고딕", fontSizePt: 12, text: "신청 확인" + "가".repeat(23) + " 안내" };
+  const image = { ...text, text: "\uFFFC", inlinePicture: { imageRef: "photo", widthPt: 12, heightPt: 24 } };
+  const runs = [text, image, { ...text, text: " " + "가".repeat(25) + " 신청확인주소 " + "나".repeat(26) }];
+  const lines = wordTextLines(runs, 360);
+  expect(lines).toHaveLength(3);
+  expect(lines[1].start).toBe(text.text.length);
+  const measured = wordPictureLine(runs, 24, 160, lines)!;
+  // With additional wraps, changing the entire paragraph can split
+  // 신청확인주소 in the middle, even when Word keeps it together.
+  expect(measured.autoLines.metrics.breakBeforePicture).toBeUndefined();
+  expect(measured.pageMetrics(0, 2).breakBeforePicture).toBe(true);
+  expect(measured.pageMetrics(0, 1).breakBeforePicture).toBeUndefined();
+  expect(measured.pageMetrics(1, 3).breakBeforePicture).toBeUndefined();
+});

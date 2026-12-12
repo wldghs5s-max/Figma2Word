@@ -278,6 +278,8 @@ export interface CanvasCellParagraph {
       spacingPct: number[]; totalHeightPt: number; firstLeadingPt: number; lastTrailingPt: number;
       /** Constant gap between variable-height lines in an editable picture paragraph. */
       gapPt?: number;
+      /** A Korean word ends the line immediately before an inline picture. */
+      breakBeforePicture?: boolean;
     };
   };
   align: "left" | "center" | "right" | "justify";
@@ -383,6 +385,8 @@ export interface CanvasElement {
   autoLineSpacingPct?: number[];
   /** Use a constant HWPX gap when soft lines contain pictures of varying heights. */
   autoLineGapPt?: number;
+  /** The picture wraps to a new line without taking the preceding Korean word. */
+  breakBeforePicture?: boolean;
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
   singleLine?: boolean;
   contentHeightPt?: number;

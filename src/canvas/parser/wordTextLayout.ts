@@ -10,6 +10,7 @@ interface TextLine extends PageLine {
   start: number;
   end: number;
   wrapInsetPt?: number;
+  breakBeforePicture?: boolean;
   auto?: { size: number; spacingPct: number; leadingPt: number; hardStart: boolean };
 }
 
@@ -256,6 +257,7 @@ function pictureRowSizes(runs: CanvasTextRun[], lines: TextLine[], size: number,
 }
 
 interface PictureLine {
+  breakBeforePicture?: boolean;
   picture: number;
   font: number;
   leading: number;
@@ -316,6 +318,9 @@ function pictureSpacing(lines: PictureLine[], pct: number, lift: number) {
   }
   return {
     spacingPct: [percent], gapPt, totalHeightPt,
+    // This setting affects every word in the editable paragraph. Use it
+    // only for a single wrap within the page, never across a page boundary.
+    breakBeforePicture: lines.length === 2 ? first.breakBeforePicture : undefined,
     firstLeadingPt: firstLeadingPt + shift, lastTrailingPt: lastTrailingPt - shift,
   };
 }
@@ -355,10 +360,10 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   // The multiple applies to the height of this line's text. A drawing
   // adds only the part above that line's ascent, without being scaled.
   const lift = Math.max(0, -extra) * 0.8;
-  const boxes = sizes.map(({ picture, font }) => {
+  const boxes = sizes.map(({ picture, font }, index) => {
     const scale = font / size;
     return {
-      picture, font, em: Math.max(font, picture),
+      picture, font, em: Math.max(font, picture), breakBeforePicture: lines?.[index].breakBeforePicture,
       heightPt: Math.max(picture, Math.max(ascent * scale, picture) + descent * scale + extra * scale),
       baseline: Math.max(picture, (ascent - lift) * scale),
       leading: Math.max(0, leading - lift) * scale, extraAfterPt: Math.max(0, extra) * scale,
@@ -519,6 +524,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       const breakAtWord = word && wordStart > start && wordWidth + advance <= width + 1e-6;
       const end = breakAtWord ? wordStart : index;
       const line: TextLine = { start, end, height: breakAtWord ? precedingHeight : height };
+      if (picture && /[가-힣]/u.test(text[index - 1])) line.breakBeforePicture = true;
       // Viewer rounds the advance to 0.6 em. Reserve only the smallest HWPUNIT
       // inset needed when that rounding would put the overflow glyph back on this line.
       const spare = limit - (used + advance - rounding - loss);

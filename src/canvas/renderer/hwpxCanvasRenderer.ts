@@ -269,10 +269,11 @@ function tableEdge(edge: CanvasCellBorders["top"]) {
 type ParagraphId = (
   align?: CanvasTableCell["align"], lineHeightPt?: number, lineHeightRule?: CanvasTextRun["lineHeightRule"],
   lineHeightPct?: number, fontSizePt?: number, beforePt?: number, afterPt?: number,
-  indent?: CanvasParagraphIndent, continuation?: boolean, gapPt?: number
+  indent?: CanvasParagraphIndent, continuation?: boolean, auto?: { gapPt?: number; breakBeforePicture?: boolean }
 ) => number;
 
 interface ParaPrEntry {
+  breakBeforePicture?: boolean;
   left?: number;
   right?: number;
   intent?: number;
@@ -647,8 +648,9 @@ export class HwpxCanvasRenderer {
     ]);
 
     const getParaPrId: ParagraphId = (
-      align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation, gapPt
+      align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation, auto
     ) => {
+      const { gapPt, breakBeforePicture } = auto ?? {};
       const horizontal = align === "center" ? "CENTER" : align === "right" ? "RIGHT" : align === "justify" ? "JUSTIFY" : "LEFT";
       // Viewer 13 reads paragraph space, fixed height and line gaps in half-HWPUNITs.
       // Use even values to avoid baseline jumps with fractional point sizes.
@@ -676,12 +678,12 @@ export class HwpxCanvasRenderer {
       const right = ptToHwpu(indent?.rightPt ?? 0) * 2;
       const intent = continuation ? 0 : ptToHwpu(firstLine) * 2;
       const key = `${horizontal}_${spacingType}_${spacingValue}` + (before || after ? `_${before}_${after}` : "") +
-        (left || right || intent ? `_ind_${left}_${right}_${intent}` : "");
+        (left || right || intent ? `_ind_${left}_${right}_${intent}` : "") + (breakBeforePicture ? "_picture" : "");
       const prior = paraPrRegistry.get(key);
       if (prior !== undefined) return prior;
       const id = paraPrList.length;
       paraPrRegistry.set(key, id);
-      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after, left, right, intent,
+      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after, left, right, intent, breakBeforePicture,
         spacingUnit: spacingType === "PERCENT" ? "PERCENT" : "HWPUNIT" });
       return id;
     };
@@ -911,12 +913,14 @@ ${items}
     const tabProperties = paraPrList.some(p => (p.intent ?? 0) < 0)
       ? `<hh:tabProperties itemCnt="2"><hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/><hh:tabPr id="1" autoTabLeft="1" autoTabRight="0"/></hh:tabProperties>
     ` : "";
+    // Viewer otherwise takes the final Korean word onto the next line
+    // with its picture. Keep the fitted word in place without a hard break.
     const paraPrEntries = paraPrList
       .map(
         (p) => `      <hh:paraPr id="${p.id}" tabPrIDRef="${(p.intent ?? 0) < 0 ? 1 : 0}" condense="0" fontLineHeight="0" snapToGrid="0" suppressLineNumbers="0" checked="0">
         <hh:align horizontal="${p.horizontal}" vertical="BASELINE"/>
         <hh:heading type="NONE" idRef="0" level="0"/>
-        <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="BREAK_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
+        <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="${p.breakBeforePicture ? "KEEP_WORD" : "BREAK_WORD"}" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
         <hh:autoSpacing eAsianEng="0" eAsianNum="0"/>
         <hh:margin><hc:intent value="${p.intent ?? 0}" unit="HWPUNIT"/><hc:left value="${p.left ?? 0}" unit="HWPUNIT"/><hc:right value="${p.right ?? 0}" unit="HWPUNIT"/><hc:prev value="${p.before ?? 0}" unit="HWPUNIT"/><hc:next value="${p.after ?? 0}" unit="HWPUNIT"/></hh:margin>
         <hh:lineSpacing type="${p.spacingType}" value="${p.spacingValue}" unit="${p.spacingUnit}"/>
@@ -1362,7 +1366,8 @@ ${paraPrEntries}
         spacingRun?.lineHeightPt,
         spacingRun?.lineHeightRule,
         elem.autoLineSpacingPct?.[line] ?? spacingRun?.lineHeightPct,
-        maxFs, 0, 0, elem.paragraphIndent, line > 0, elem.autoLineGapPt
+        maxFs, 0, 0, elem.paragraphIndent, line > 0,
+        { gapPt: elem.autoLineGapPt, breakBeforePicture: elem.breakBeforePicture }
       );
 
       const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&
@@ -2091,7 +2096,7 @@ ${paraPrEntries}
             percentages?.[line] ?? spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0,
-            percentages ? layout?.autoLines?.metrics?.gapPt : undefined);
+            percentages ? layout?.autoLines?.metrics : undefined);
           p.characters.calibri.observe(para, innerWidth, layout?.paragraphIndent);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.characters, p.renderPicture,
             offsets[index] !== undefined, layout?.wrappedLines?.boxes, para.length ? undefined : layout?.fontSizePt));

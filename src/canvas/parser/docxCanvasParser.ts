@@ -453,6 +453,7 @@ function setPageSpacing(rows: InlineRow[], first: number, end: number) {
         if (element.type === "text") {
           element.autoLineSpacingPct = metrics.spacingPct;
           element.autoLineGapPt = metrics.gapPt;
+          element.breakBeforePicture = metrics.breakBeforePicture;
         }
       }
     }
@@ -1618,6 +1619,7 @@ export class DocxCanvasParser {
     let firstLineLeadingPt: number | undefined;
     let autoLineSpacingPct: number[] | undefined;
     let autoLineGapPt: number | undefined;
+    let breakBeforePicture: boolean | undefined;
     let singleLine: boolean | undefined;
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
@@ -1642,6 +1644,7 @@ export class DocxCanvasParser {
           firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt ?? layout.autoLines?.metrics?.firstLeadingPt;
           autoLineSpacingPct = layout.autoLines?.metrics?.spacingPct;
           autoLineGapPt = layout.autoLines?.metrics?.gapPt;
+          breakBeforePicture = layout.autoLines?.metrics?.breakBeforePicture;
           // Word saves fitted labels at their actual text width. A viewer
           // with slightly wider glyphs can wrap the last word out of the box.
           if (savedRect && plainLineBox && !rotation && !hasPicture && autoFit && layout.singleLineOffsetPt !== undefined &&
@@ -1717,6 +1720,7 @@ export class DocxCanvasParser {
       firstLineLeadingPt,
       autoLineSpacingPct,
       autoLineGapPt,
+      breakBeforePicture,
       singleLine,
       verticalAlign,
       vectorPath,
