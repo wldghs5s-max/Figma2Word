@@ -28,6 +28,83 @@ function faces(header: string, section: string, text: string) {
   });
 }
 
+async function automaticBody(lines: string[], family = "Apple SD Gothic Neo", rule = 320, bottom = 600) {
+  const xml = '<w:document><w:body><w:p><w:pPr><w:spacing w:lineRule="auto" w:line="' + rule + '"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="' + family + '" w:hAnsi="' + family + '" w:eastAsia="' + family + '"/>' +
+    '<w:sz w:val="26"/></w:rPr><w:t>' + lines.join("</w:t><w:br/><w:t>") + '</w:t></w:r></w:p>' +
+    '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="440"/></w:pPr><w:r><w:t>End</w:t></w:r></w:p>' +
+    '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="' + bottom + '" w:left="600" w:right="600"/></w:sectPr>' +
+    '</w:body></w:document>';
+  return new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+}
+
+it("advances following paragraphs by the measured automatic height and restores leading after Word export", async () => {
+  const direct = await convert(await automaticBody(["본문", "검토"]));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  for (const { pages, header, section } of [direct, await convert(docx)]) {
+    const [body, next] = pages[0].elements;
+    expect(body.bounds.height).toBeCloseTo(54.08);
+    expect(next.bounds.y - body.bounds.y).toBeCloseTo(54.08);
+    expect(body.firstLineLeadingPt).toBeCloseTo(3.64);
+    expect(section).toMatch(/<hp:textMargin\b[^>]*top="364"/);
+    expect(header).toContain('<hh:lineSpacing type="PERCENT" value="208"');
+  }
+});
+
+it("keeps Word's automatic line multiple for plain text without inline drawings", async () => {
+  for (const [font, multiple, text] of [["Apple SD Gothic Neo", 320, "본문"], ["Arial", 360, "Memo"]] as const) {
+    const { doc } = await convert(await automaticBody([text, text], font, multiple));
+    const docx = await new DocxCanvasRenderer().renderToBuffer(doc);
+    const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+    expect(word).toContain('w:line="' + multiple + '" w:lineRule="auto"');
+  }
+});
+
+it("measures automatic Latin text using the Latin font height on both routes", async () => {
+  for (const family of ["Arial", "Times New Roman"]) {
+    const direct = await convert(await automaticBody(["Memo", "Note"], family, 360));
+    const round = await convert(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+    for (const { pages, header } of [direct, round]) {
+      expect(pages[0].elements[0].bounds.height).toBeCloseTo(44.85);
+      expect(header).toContain('<hh:lineSpacing type="PERCENT" value="172"');
+    }
+  }
+});
+
+it("measures both scripts across a soft wrap without inserting a hard break", async () => {
+  const pkg = await JSZip.loadAsync(await makeScriptWrapReport());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  pkg.file("word/document.xml", xml.replaceAll('w:line="440" w:lineRule="exact"', 'w:line="320" w:lineRule="auto"'));
+  const direct = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const round = await convert(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+  for (const { pages, section } of [direct, round]) {
+    const body = pages[0].elements[2];
+    expect(body.bounds.height).toBeCloseTo(42.33);
+    expect(body.autoLineSpacingPct).toEqual([182]);
+    expect(body.textRuns![0].text).not.toContain("\n");
+    expect(section).toContain("<hp:t>" + body.textRuns![0].text + "</hp:t>");
+  }
+});
+
+it("excludes only the last line's extra multiple when fitting a page and keeps each line once", async () => {
+  const lines = Array.from({ length: 18 }, (_, i) => "항목 " + (i + 1));
+  // Sixteen lines take 432.64pt, but the last line's 6.76pt of extra
+  // spacing can extend past the text area. Word fits 16 at 426pt, 15 at 425pt.
+  for (const [available, split] of [[426, 16], [425, 15]]) {
+    const input = await automaticBody(lines, "Apple SD Gothic Neo", 320, (460 - available) * 20);
+    const { pages } = await convert(input);
+    expect(pages).toHaveLength(2);
+    for (const [i, page] of pages.entries()) {
+      const body = page.elements[0];
+      const slice = i ? lines.slice(split) : lines.slice(0, split);
+      expect(body.textRuns!.map(r => r.text).join("")).toBe(slice.join("\n"));
+      expect(body.firstLineLeadingPt).toBeCloseTo(3.64);
+      expect(body.bounds.height).toBeCloseTo(27.04 * slice.length);
+      expect(body.autoLineSpacingPct).toEqual(slice.map(() => 208));
+    }
+  }
+});
+
 async function automaticTable() {
   const row = (latin: string, east: string, text: string, spacing = 240, rule = "auto") =>
     '<w:tr><w:tc><w:p><w:pPr><w:spacing w:lineRule="' + rule + '" w:line="' + spacing + '"/></w:pPr>' +

@@ -31,7 +31,7 @@ import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, word
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  wordAutoCellLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordRunSlicer,
+  measureWordAutoLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordRunSlicer,
   wordTextHeight, wordTextLines, wordTextPages, wordTextWidth,
 } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
@@ -298,7 +298,8 @@ function hasManualLines(xml: string) {
 
 /** Measure pictures as one character each in both cells and textboxes. */
 function measurePictureParagraph(
-  runs: CanvasTextRun[], style: PartialParagraphStyle, width: number, indent: CanvasParagraphIndent
+  runs: CanvasTextRun[], style: PartialParagraphStyle, width: number, indent: CanvasParagraphIndent,
+  target: "cell" | "flow" = "cell"
 ) {
   const box = wordTextBox(0, width, indent);
   const measured = runs.length ? runs.map(run => run.inlinePicture
@@ -316,7 +317,8 @@ function measurePictureParagraph(
   const measuredFixed = fixed && tallest && (tallest <= fixed || !runs.some(r => r.inlinePicture));
   const wrappedLines: CanvasCellParagraph["wrappedLines"] = measuredFixed && lines.length > 1
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
-  const autoLines = style.lineHeightRule === "auto" ? wordAutoCellLines(runs, lines, style.lineHeightPct ?? 120) : undefined;
+  const autoLines = style.lineHeightRule === "auto"
+    ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target) : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
     const boxes = lines.map(({ start, end }) => {
@@ -1171,6 +1173,7 @@ export class DocxCanvasParser {
                   paragraphIndent: index ? continuedIndent(element.paragraphIndent) : element.paragraphIndent,
                   bounds: { ...element.bounds, y: flowCursorY, height: part.height },
                   zIndex: nextFlowZ++, textRuns: part.runs, firstLineLeadingPt: part.firstLineLeadingPt,
+                  autoLineSpacingPct: part.autoLineSpacingPct,
                 });
                 flowCursorY += part.height;
                 index++;
@@ -1539,6 +1542,7 @@ export class DocxCanvasParser {
     const textRuns: CanvasTextRun[] = [];
     let paragraphIndent: CanvasParagraphIndent | undefined;
     let firstLineLeadingPt: number | undefined;
+    let autoLineSpacingPct: number[] | undefined;
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
@@ -1550,15 +1554,17 @@ export class DocxCanvasParser {
         paragraphIndent = wordIndent(pStyle, undefined, width);
       }
       const plainLineBox = tag === "rect" && !filled && !stroked && verticalAlign === "top" &&
-        pStyle.lineHeightRule === "exact" && !innerPaddingPt?.top && !innerPaddingPt?.bottom;
+        (pStyle.lineHeightRule === "exact" || pStyle.lineHeightRule === "auto") &&
+        !innerPaddingPt?.top && !innerPaddingPt?.bottom;
       if (parasToProcess.length === 1 && (hasPicture || plainLineBox)) {
-        // A hard break may leave a separate text-only box after an inline
-        // drawing. Restore its leading only when the box fits the exact lines.
+        // Restore leading on plain text boxes only if their height matches
+        // the measured paragraph. Keep arbitrary shape geometry intact.
         const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
-        const layout = measurePictureParagraph(pRuns, pStyle, innerWidth, wordIndent(pStyle, undefined, innerWidth));
+        const layout = measurePictureParagraph(pRuns, pStyle, innerWidth, wordIndent(pStyle, undefined, innerWidth), "flow");
         if (hasPicture || Math.abs(layout.height - height) < 0.05) {
           paragraphIndent = layout.paragraphIndent;
-          firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt;
+          firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt ?? layout.autoLines?.metrics?.firstLeadingPt;
+          autoLineSpacingPct = layout.autoLines?.metrics?.spacingPct;
         }
       }
       if (textRuns.length > 0) {
@@ -1626,6 +1632,7 @@ export class DocxCanvasParser {
       paragraphAlign: align,
       paragraphIndent,
       firstLineLeadingPt,
+      autoLineSpacingPct,
       verticalAlign,
       vectorPath,
       originalBounds,
@@ -1966,6 +1973,8 @@ export class DocxCanvasParser {
 
     const box = wordTextBox(marginLeftPt, contentWidthPt, indent);
     const lines = wordTextLines(runs, box.followingWidth, box.firstWidth);
+    const auto = style.lineHeightRule === "auto"
+      ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, "flow")?.metrics : undefined;
     const estH = wordTextHeight(lines);
 
     return {
@@ -1979,7 +1988,8 @@ export class DocxCanvasParser {
         zIndex,
         style: {},
         textRuns: runs,
-        firstLineLeadingPt: wordFirstLineLeading(runs, lines[0].end),
+        firstLineLeadingPt: auto?.firstLeadingPt ?? wordFirstLineLeading(runs, lines[0].end),
+        autoLineSpacingPct: auto?.spacingPct,
         paragraphAlign: style.align || "left",
         verticalAlign: "top",
         textAutoResize: "HEIGHT",

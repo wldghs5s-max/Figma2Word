@@ -1334,7 +1334,7 @@ ${paraPrEntries}
         elem.paragraphAlign,
         spacingRun?.lineHeightPt,
         spacingRun?.lineHeightRule,
-        spacingRun?.lineHeightPct,
+        elem.autoLineSpacingPct?.[line] ?? spacingRun?.lineHeightPct,
         maxFs, 0, 0, elem.paragraphIndent, line > 0
       );
 

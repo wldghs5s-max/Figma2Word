@@ -1,11 +1,16 @@
 import type { CanvasCellParagraph, CanvasTextRun } from "../types.js";
 import { hangulFont, scriptFontRuns, wordFontLineEm } from "../utils/scriptFonts.js";
 
-interface TextLine {
+interface PageLine {
+  height: number;
+  extraAfterPt?: number;
+}
+
+interface TextLine extends PageLine {
   start: number;
   end: number;
-  height: number;
   wrapInsetPt?: number;
+  auto?: { spacingPct: number; leadingPt: number; hardStart: boolean };
 }
 
 const eastAsian = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Extended_Pictographic}]/u;
@@ -88,33 +93,57 @@ export function wordLineHeight(run: CanvasTextRun): number {
   return size * Math.max(100, run.lineHeightPct ?? 120) / 100;
 }
 
+// A soft wrap stays editable as one paragraph. If the script changes
+// between visual lines, preserve the distance from the first to last em.
+function flowSpacing(lines: TextLine[], size: number) {
+  const percentages: number[] = [];
+  for (let i = 0; i < lines.length;) {
+    const first = lines[i].auto!;
+    let last = i, distance = 0, mixed = false;
+    while (last + 1 < lines.length && !lines[last + 1].auto!.hardStart) {
+      distance += lines[last++].height;
+      mixed ||= lines[last].auto!.spacingPct !== first.spacingPct;
+    }
+    distance += lines[last].auto!.leadingPt - first.leadingPt;
+    percentages.push(mixed ? Math.round(100 * distance / ((last - i) * size)) : first.spacingPct);
+    i = last + 1;
+  }
+  return percentages;
+}
+
 /** In Word the measured Korean faces use approximately 1.30 times their
  * horizontal font header height for single spacing. Keep Word's own multiple
- * intact and translate to percentages of the em only for HWPX. */
-export function wordAutoCellLines(
-  runs: CanvasTextRun[], lines: TextLine[], pct: number
+ * intact and translate to percentages of the em only for HWPX. Apply the
+ * heights to the visual lines before widow control and page splitting. */
+export function measureWordAutoLines(
+  runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow"
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length || !runs.every(r => !r.inlinePicture && r.fontSizePt === runs[0].fontSizePt) ||
     !lines.every(line => line.height === lines[0].height)) return;
   const fallback = pct > 120 ? { count: lines.length, heightPt: lines[0].height } : undefined;
+  const latin = (face?: string) => target === "flow" && /^(arial|times new roman)$/i.test(face?.trim() ?? "");
   const known = runs.some(r => wordFontLineEm(r.fontFamily) || wordFontLineEm(r.eastAsiaFontFamily) ||
-    wordFontLineEm(r.highAnsiFontFamily));
+    wordFontLineEm(r.highAnsiFontFamily) || latin(r.fontFamily) || latin(r.highAnsiFontFamily));
   if (!known) return fallback;
   const size = runs[0].fontSizePt ?? 10;
   const spans = scriptFontRuns(runs);
   const text = spans.map(r => r.text).join("");
   const take = wordRunSlicer(spans);
   const spacingPct: number[] = [];
+  const measurements: Pick<TextLine, "height" | "auto" | "extraAfterPt">[] = [];
   let firstLeadingPt = 0, lastTrailingPt = 0, totalHeightPt = 0, heightPt = 0;
   let measured = false;
   for (const { start, end } of lines) {
     let em = 0;
+    let latinOnly = true;
     // An empty manual line uses the break's Latin face.
     if (start === end) {
       const mark = take(start, start + 1)[0] ?? spans.at(-1)!;
       em = wordFontLineEm(mark.fontFamily) ?? 0;
+      latinOnly = latin(mark.fontFamily);
     } else {
       for (const run of take(start, end)) {
+        latinOnly &&= latin(run.fontFamily) && /^[\p{Script=Latin}\p{M}\x20-\x7e\t]+$/u.test(run.text);
         if (/\p{Script=Hangul}/u.test(run.text)) {
           em = Math.max(em, wordFontLineEm(run.eastAsiaFontFamily ?? run.fontFamily) ?? 0);
         }
@@ -123,20 +152,31 @@ export function wordAutoCellLines(
         }
       }
     }
-    const single = em ? 1.3 * em : 1.2;
+    // Arial and Times New Roman have the same hhea height in em.
+    const single = em ? 1.3 * em : latinOnly ? 2355 / 2048 : 1.2;
     const percent = Math.round(pct * single / 1.2);
     // A soft wrap must still be editable as one paragraph with one line rule.
-    if (!start || /[\r\n]/.test(text[start - 1])) spacingPct.push(percent);
-    else if (percent !== spacingPct.at(-1)) return fallback;
-    const leading = em ? size * (single - 1) / 2 : 0;
+    const hardStart = !start || /[\r\n]/.test(text[start - 1]);
+    if (target === "cell") {
+      if (hardStart) spacingPct.push(percent);
+      else if (percent !== spacingPct.at(-1)) return fallback;
+    }
+    const leading = em || latinOnly ? size * (single - 1) / 2 : 0;
     if (!start) firstLeadingPt = leading;
     heightPt = size * single * pct / 120;
+    if (target === "flow") measurements.push({
+      height: heightPt, auto: { spacingPct: percent, leadingPt: leading, hardStart },
+      extraAfterPt: Math.max(0, heightPt - size * single),
+    });
     totalHeightPt += heightPt;
-    lastTrailingPt = heightPt - (em ? size + leading : 1.2 * size);
-    measured ||= em > 0;
+    lastTrailingPt = heightPt - (em || latinOnly ? size + leading : 1.2 * size);
+    measured ||= em > 0 || latinOnly;
   }
-  return measured ? { count: lines.length, heightPt,
-    metrics: { spacingPct, totalHeightPt, firstLeadingPt, lastTrailingPt } } : fallback;
+  if (!measured) return fallback;
+  if (target === "flow") lines.forEach((line, i) => Object.assign(line, measurements[i]));
+  const percentages = target === "flow" ? flowSpacing(lines, size) : spacingPct;
+  return { count: lines.length, heightPt,
+    metrics: { spacingPct: percentages, totalHeightPt, firstLeadingPt, lastTrailingPt } };
 }
 
 /** An inline picture ends at the baseline and may be taller than the ordinary text ascent. */
@@ -263,20 +303,26 @@ export function wordTextHeight(lines: { height: number }[]): number {
   return lines.reduce((total, line) => total + line.height, 0);
 }
 
+// The extra part of a line multiple advances the following line, but
+// doesn't have to fit below the last glyph on a Word page.
+function fitHeight(lines: PageLine[]) {
+  return wordTextHeight(lines) - (lines.at(-1)?.extraAfterPt ?? 0);
+}
+
 /** A two- or three-line paragraph cannot leave two lines on both pages. */
 export function wordMinimumHeight(
-  lines: { height: number }[], fullHeight: number, style: { keepLines?: boolean; widowControl?: boolean }
+  lines: PageLine[], fullHeight: number, style: { keepLines?: boolean; widowControl?: boolean }
 ) {
   if (style.keepLines) {
-    const height = wordTextHeight(lines);
+    const height = fitHeight(lines);
     if (height <= fullHeight) return height;
   }
   const count = style.widowControl === false ? 1 : lines.length <= 3 ? lines.length : 2;
-  return wordTextHeight(lines.slice(0, count));
+  return fitHeight(lines.slice(0, count));
 }
 
 /** Paginate measured rows before deciding how to represent their content. */
-export function* wordLinePages(lines: { height: number }[], firstHeight: number, fullHeight: number, widowControl: boolean) {
+export function* wordLinePages(lines: PageLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
   let first = 0;
   while (first < lines.length) {
     const available = first === 0 ? firstHeight : fullHeight;
@@ -284,9 +330,9 @@ export function* wordLinePages(lines: { height: number }[], firstHeight: number,
     let height = 0;
     do {
       height += lines[end++].height;
-    } while (end < lines.length && height + lines[end].height <= available);
+    } while (end < lines.length && height + lines[end].height - (lines[end].extraAfterPt ?? 0) <= available);
     if (widowControl && end - first > 2 && end === lines.length - 1 &&
-        lines[end - 1].height + lines[end].height <= fullHeight) {
+        fitHeight(lines.slice(end - 1, end + 1)) <= fullHeight) {
       height -= lines[--end].height;
     }
     yield { first, end, height };
@@ -319,6 +365,11 @@ export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHe
     const from = lines[first].start;
     const to = lines[end - 1].end;
     const slice = takeRuns(from, to);
-    yield { runs: slice, height, firstLineLeadingPt: wordFirstLineLeading(slice, lines[first].end - from) };
+    const auto = lines[first].auto;
+    yield {
+      runs: slice, height,
+      firstLineLeadingPt: auto?.leadingPt ?? wordFirstLineLeading(slice, lines[first].end - from),
+      autoLineSpacingPct: auto ? flowSpacing(lines.slice(first, end), runs[0].fontSizePt ?? 10) : undefined,
+    };
   }
 }

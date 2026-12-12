@@ -373,6 +373,8 @@ export interface CanvasElement {
   innerPaddingPt?: CanvasPadding;
   /** Space above the first glyph within its measured line box, separate from source padding. */
   firstLineLeadingPt?: number;
+  /** HWPX percentages for hard lines of a Word paragraph. The source runs keep Word's own multiple. */
+  autoLineSpacingPct?: number[];
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
   singleLine?: boolean;
   contentHeightPt?: number;

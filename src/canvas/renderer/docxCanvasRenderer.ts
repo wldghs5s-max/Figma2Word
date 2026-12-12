@@ -1516,7 +1516,8 @@ export class DocxCanvasRenderer {
 
       const isTightLine = !!(firstLineHeight && firstLineHeight < maxFontSize * 1.25);
       const isVerticallyCenteredSingleLine = elem.verticalAlign === "center" && isSingleLine;
-      const spacingRun = inline && !isTableCell ? elem.textRuns.find(run => run.lineHeightRule) : undefined;
+      const spacingRun = !isTableCell
+        ? elem.textRuns.find(run => inline ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
       const lineRule = spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
 
       const spacingXml = lineRule === "auto"
