@@ -22,7 +22,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
-import { wordTableFragments, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
+import { wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThemeFonts.js";
 import { WordThemeColors } from "./wordThemeColors.js";
@@ -2086,14 +2086,9 @@ export class DocxCanvasParser {
   private parseCellParagraphs(
     tcParaXmls: string[], innerWidth: number, styleSheet: WordStyleSheet, images: Map<string, string>,
     numbering?: WordNumbering, tableTextStyle?: PartialParagraphStyle
-  ): { content: WordCellContent; height: number } {
-    const cellParagraphs: CanvasTextRun[][] = [];
-    const paragraphLayouts: CanvasCellParagraph[] = [];
+  ) {
+    const parts: MeasuredCellParagraph[] = [];
     let previous: PartialParagraphStyle | undefined;
-    const flatRuns: CanvasTextRun[] = [];
-    let cellAlign: "left" | "center" | "right" | "justify" = "left";
-    let estCellTextH = 0;
-    let firstLineLeadingPt: number | undefined;
 
     for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
       const pXml = tcParaXmls[pIdx];
@@ -2102,7 +2097,6 @@ export class DocxCanvasParser {
       pStyle.kerningMinPt ??= 0;
       const mark = pXml.match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1]?.match(/<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/)?.[1];
       const markSize = Number(parseXmlAttributes(mark?.match(/<w:sz\b[^>]*>/)?.[0] ?? "")["w:val"]) / 2;
-      if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
       const spaceBeforePt = paragraphGap(previous, pStyle);
       previous = pStyle;
       const spaceAfterPt = pIdx === tcParaXmls.length - 1 ? Math.max(0, pStyle.spaceAfterPt ?? 0) : 0;
@@ -2111,31 +2105,22 @@ export class DocxCanvasParser {
       const box = wordTextBox(0, innerWidth, indent);
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images);
       prependListLabel(pRuns, label, indent.firstLinePt);
-      cellParagraphs.push(pRuns);
-      if (pRuns.length > 0) {
-        if (flatRuns.length > 0) flatRuns[flatRuns.length - 1] = { ...flatRuns[flatRuns.length - 1], text: `${flatRuns[flatRuns.length - 1].text}\n` };
-        flatRuns.push(...pRuns);
-      }
       const measuredStyle = !pRuns.length && markSize > 0 ? { ...pStyle, fontSizePt: markSize } : pStyle;
       const layout = measurePictureParagraph(pRuns, measuredStyle, innerWidth, indent);
-      paragraphLayouts.push({
-        paragraphIndent: layout.paragraphIndent,
-        singleLineOffsetPt: layout.singleLineOffsetPt,
-        wrappedLines: layout.wrappedLines,
-        align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
-        lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
-        lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,
+      parts.push({
+        runs: pRuns, heightPt: spaceBeforePt + layout.height + spaceAfterPt,
+        firstLineLeadingPt: layout.firstLineLeadingPt,
+        layout: {
+          paragraphIndent: layout.paragraphIndent,
+          singleLineOffsetPt: layout.singleLineOffsetPt,
+          wrappedLines: layout.wrappedLines,
+          align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
+          lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
+          lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,
+        },
       });
-      if (pIdx === 0) firstLineLeadingPt = layout.firstLineLeadingPt;
-      estCellTextH += spaceBeforePt + layout.height + spaceAfterPt;
     }
-    return {
-      height: estCellTextH,
-      content: {
-        textRuns: flatRuns, paragraphs: cellParagraphs.length > 1 ? cellParagraphs : undefined,
-        paragraphLayouts, align: cellAlign, firstLineLeadingPt,
-      },
-    };
+    return { content: wordCellContent(parts), height: parts.reduce((sum, p) => sum + p.heightPt, 0), parts };
   }
 
   private parseNativeWordTable(
@@ -2193,6 +2178,7 @@ export class DocxCanvasParser {
 
     const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
     const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();
+    const mergeParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
     const fixedRows = new Set<number>();
@@ -2244,7 +2230,7 @@ export class DocxCanvasParser {
         Object.assign(insets, tableMargins, rowMargins, wordCellMargins(tcPrXml, "tcMar", rtl));
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
-        const { content, height } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, numbering, tableTextStyle);
+        const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, numbering, tableTextStyle);
         const neededCellH = Math.max(1, height + insets.top + insets.bottom);
         // Word includes the top inset in an exact height. A minimum refers to the content area.
         if (fixedRows.has(r)) rowHeight = Math.max(rowHeight, explicitRowHPt + insets.bottom);
@@ -2264,6 +2250,7 @@ export class DocxCanvasParser {
           verticalAlign,
         };
 
+        if (vMergeVal === "restart" && parts.length > 1) mergeParagraphs.set(cellObj, parts);
         rowCells.push(cellObj);
         for (let dc = 0; dc < colSpan && colCursor + dc < colCount; dc++) {
           activeVMerge[colCursor + dc] = vMergeVal === "restart" ? cellObj : null;
@@ -2295,7 +2282,7 @@ export class DocxCanvasParser {
     return {
       x: tableX, width: tableTotalW,
       headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
-      colWidthsPt, rowHeightsPt, cells, fixedRows, borders, mergeBorders,
+      colWidthsPt, rowHeightsPt, cells, fixedRows, borders, mergeBorders, mergeParagraphs,
     };
   }
 
