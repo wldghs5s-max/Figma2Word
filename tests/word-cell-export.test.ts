@@ -84,6 +84,17 @@ it("keeps plain text and empty paragraphs with exact, minimum and proportional h
   expect(word).toContain('w:line="360" w:lineRule="auto"');
 });
 
+function fixedCellSpacing(header: string, section: string) {
+  const styles = new Map([...header.matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/hh:paraPr>/g)]
+    .map(m => [m[1], m[2]]));
+  const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+  return cells.map(c => [...c.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(m => {
+    const style = styles.get(m[1])!;
+    return [Number(style.match(/<hh:lineSpacing type="FIXED" value="(\d+)"/)![1]) / 200,
+      Number(style.match(/<hc:prev value="(-?\d+)"/)![1]) / 200];
+  }));
+}
+
 it("positions adjacent fixed lines by their baselines without changing the source heights or exceeding the gap", async () => {
   const line = (height: number, before: number) =>
     '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="' + height * 20 + '" w:before="' + before * 20 +
@@ -98,15 +109,42 @@ it("positions adjacent fixed lines by their baselines without changing the sourc
   const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
   const header = await pkg.file("Contents/header.xml")!.async("string");
   const section = await pkg.file("Contents/section0.xml")!.async("string");
-  const styles = new Map([...header.matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/hh:paraPr>/g)]
-    .map(m => [m[1], m[2]]));
-  const content = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
-  const layout = [...content.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(m => {
-    const style = styles.get(m[1])!;
-    return [Number(style.match(/<hh:lineSpacing type="FIXED" value="(\d+)"/)![1]) / 200,
-      Number(style.match(/<hc:prev value="(\d+)"/)![1]) / 200];
-  });
+  const [layout] = fixedCellSpacing(header, section);
   expect(layout).toEqual([[20, 0], [22, 18], [20, 0]]);
+});
+
+it("preserves measured zero leading between exact lines shorter and taller than the font", async () => {
+  const paragraph = (height: number, br = false) =>
+    '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="' + height * 20 + '"/></w:pPr>' +
+    '<w:r><w:rPr><w:sz w:val="26"/></w:rPr><w:t>Text</w:t>' +
+    (br ? "<w:br/><w:t>Next</w:t>" : "") + "</w:r></w:p>";
+  const row = (content: string) => "<w:tr><w:tc>" + content + "</w:tc></w:tr>";
+  const xml = "<w:document><w:body><w:tbl>" +
+    row(paragraph(12) + paragraph(18) + paragraph(20)) +
+    row(paragraph(18) + paragraph(12) + paragraph(20)) +
+    row(paragraph(18) + paragraph(12, true) + paragraph(20)) +
+    "</w:tbl></w:body></w:document>";
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(input);
+  const via = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  for (const doc of [direct, via]) {
+    const table = doc.canvasDocument.pages[0].elements[0].tableData!;
+    expect(table.rowHeightsPt).toEqual([50, 50, 62]);
+    const pkg = await JSZip.loadAsync(doc.hwpxBuffer!);
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    // Word measures 0, 4 and 5.6pt above 13pt text in 12, 18 and 20pt lines.
+    expect(fixedCellSpacing(header, section)).toEqual([
+      [[12, 0], [18, 4], [20, 1.6]],
+      [[14, 0], [12, 0], [20, 5.6]],
+      [[14, 0], [12, 0], [12, 0], [20, 5.6]],
+    ]);
+    const [a, b, c] = table.cells.flat().map(cell => cell.paragraphLayouts!);
+    expect(a[0].singleLineOffsetPt).toBe(0);
+    expect(b[1].singleLineOffsetPt).toBe(0);
+    expect(c[1].wrappedLines).toMatchObject({ count: 2, firstLineLeadingPt: 0 });
+  }
 });
 
 async function wrappedCells() {
@@ -150,14 +188,8 @@ it("retains measured wrap counts and first-line leading without inserting manual
 
 it("shifts only the paragraph boundary when the next wrapped line height changes", async () => {
   const { header, section } = await tableRoundtrip(await wrappedCells());
-  const styles = new Map([...header.matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/hh:paraPr>/g)]
-    .map(m => [m[1], m[2]]));
   const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
-  const spacing = cells.map(c => [...c.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(m => {
-    const style = styles.get(m[1])!;
-    return [Number(style.match(/<hh:lineSpacing type="FIXED" value="(\d+)"/)![1]) / 200,
-      Number(style.match(/<hc:prev value="(-?\d+)"/)![1]) / 200];
-  }));
+  const spacing = fixedCellSpacing(header, section);
   expect(spacing).toEqual([[[18, 0], [28, 13]], [[28, 0], [18, -6]], [[18, 0], [28, 14]]]);
   expect(cells.map(c => c.match(/<hp:cellMargin [^>]*top="(\d+)" bottom="(\d+)"/)!.slice(1)))
     .toEqual([["440", "300"], ["1240", "660"], ["680", "620"]]);

@@ -310,8 +310,11 @@ function measurePictureParagraph(
   const size = (r: CanvasTextRun) => r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10;
   const tallest = fixed ? runs.reduce((h, r) => Math.max(h, size(r)), 0) : 0;
   const firstLineLeadingPt = runs.length ? wordFirstLineLeading(measured, lines[0].end) : undefined;
-  const fits = fixed && tallest && tallest <= fixed;
-  const wrappedLines: CanvasCellParagraph["wrappedLines"] = fits && lines.length > 1
+  // A fixed line shorter than its font still has a known text offset of zero.
+  // Keep that boundary for adjacent paragraphs, but don't infer a baseline
+  // when an inline picture and its text don't fit the line.
+  const measuredFixed = fixed && tallest && (tallest <= fixed || !runs.some(r => r.inlinePicture));
+  const wrappedLines: CanvasCellParagraph["wrappedLines"] = measuredFixed && lines.length > 1
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
@@ -326,7 +329,7 @@ function measurePictureParagraph(
   }
   return {
     paragraphIndent: measuredIndent(inset, lines),
-    singleLineOffsetPt: fits && lines.length === 1 ? firstLineLeadingPt ?? 0 : undefined,
+    singleLineOffsetPt: measuredFixed && lines.length === 1 ? firstLineLeadingPt ?? 0 : undefined,
     wrappedLines,
     firstLineLeadingPt,
     height: wordTextHeight(lines),
