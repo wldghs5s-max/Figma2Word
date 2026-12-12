@@ -664,3 +664,40 @@ it.each([
     expect(header).toContain('<hh:lineSpacing type="PERCENT" value="' + pct + '"');
   }
 });
+
+it("fits Calibri paragraphs by glyph width and honors the page boundary on both routes", async () => {
+  const text = "Please submit the initial filing for invoice by Friday.";
+  const input = await automaticBody([text], "Calibri", 240, (460 - 40) * 20);
+  const direct = await convert(input);
+  const via = await convert(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+  for (const { pages, section } of [direct, via]) {
+    expect(pages).toHaveLength(1);
+    const [body, end] = pages[0].elements;
+    expect(body.bounds.height).toBeCloseTo(15.87, 1);
+    expect(end.bounds.y - body.bounds.y).toBeCloseTo(15.87, 1);
+    expect(section).toContain("<hp:t>" + text + "</hp:t>");
+  }
+});
+
+it("keeps Calibri as the primary face and limits the optional substitute to Latin prose", async () => {
+  const text = "Please confirm invoice 1048";
+  const direct = await convert(await automaticBody([text], "Calibri", 240));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(xml).toContain('w:ascii="Calibri"');
+  expect(xml).not.toContain("Gill Sans");
+  for (const { header, section } of [direct, await convert(docx)]) {
+    expect(faces(header, section, text)).toEqual([Array(4).fill("Calibri")]);
+    const latin = header.match(/<hh:fontface lang="LATIN"[^>]*>[\s\S]*?<\/hh:fontface>/)![0];
+    expect(latin).toContain('face="Calibri" type="TTF" isEmbedded="0"><hh:substFont face="Gill Sans" type="TTF" isEmbedded="0"/></hh:font>');
+    expect(header.match(/<hh:substFont\b/g)).toHaveLength(1);
+    expect(header).not.toMatch(/<hh:ratio [^>]*latin="(?!100")/);
+  }
+});
+
+it("leaves native fallback in place for capitals, Hangul and unrelated Latin faces", async () => {
+  for (const [text, face] of [["MWW WMW MW total", "Calibri"], ["내역 확인", "Calibri"], ["Memo", "Arial"]]) {
+    const { header } = await convert(await automaticBody([text], face, 240));
+    expect(header).not.toContain("substFont");
+  }
+});

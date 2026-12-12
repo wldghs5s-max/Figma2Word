@@ -468,3 +468,66 @@ it("accounts for spaces when a Korean phrase and its picture flow onto the next 
   }
   expect(word).not.toContain("<w:br");
 });
+
+it("places pictures after proportional Calibri text, preserving both wide and narrow glyphs", async () => {
+  const { direct } = await roundtrip(await pictureRows("Calibri", 12, 8, 240));
+  const images = direct.pages[0].elements.filter(e => e.type === "image");
+  // Word's 12pt advances for Invoice 1048, six i's and six l's, and WWW MMM.
+  for (const [index, width] of [61.92, 35.76, 65.52].entries()) {
+    expect(images[index].bounds.x).toBeCloseTo(30 + width, 1);
+  }
+});
+
+it.each([false, true])("fits a Calibri sentence beside an editable picture in one line (table=%s)", async table => {
+  const zip = await JSZip.loadAsync(await pictureRows("Calibri", 12, 8, 240, table));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const first = "Please check the delivery address and confirm ";
+  zip.file("word/document.xml", xml.replace("Invoice 1048", first).replace(" End", " the date."));
+  const { direct, via, word, section } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(3);
+  expect(section.match(/<hp:pic\b/g)).toHaveLength(3);
+  expect(word).not.toContain("<w:br");
+  for (const doc of [direct, via]) {
+    const item = doc.pages[0].elements[0];
+    if (table) {
+      const data = item.tableData!;
+      expect(data.cells[0][0].paragraphLayouts![0].autoLines?.count).toBe(1);
+      expect(data.rowHeightsPt![0]).toBeCloseTo(22.65, 1);
+    } else {
+      expect(item.bounds.height).toBeCloseTo(14.65, 1);
+      const next = doc.pages[0].elements.find(e => e.textRuns?.some(r => r.text.includes("iiiiii")));
+      expect(next!.bounds.y - item.bounds.y).toBeCloseTo(22.65, 1);
+    }
+  }
+});
+
+it("uses the bold Calibri advances without changing script fallback or list tabs", () => {
+  const run = { fontFamily: " Calibri ", fontSizePt: 12, fontWeight: 700, text: "WWW MMM " };
+  expect(wordTextWidth([run])).toBeCloseTo(69.52, 1);
+  expect(wordTextWidth([{ ...run, listTabWidthPt: 18 }])).toBeCloseTo(84.80, 1);
+  expect(wordTextWidth([{ ...run, text: "한字" }])).toBeCloseTo(24.48);
+  expect(wordTextWidth([{ ...run, text: "한", eastAsiaFontFamily: "맑은 고딕" }])).toBeCloseTo(12);
+  expect(wordTextWidth([{ ...run, text: "ß", highAnsiFontFamily: "Courier" }])).toBeCloseTo(7.2);
+});
+
+it.each([false, true])("protects a line of capitals beside a picture in a Calibri report (table=%s)", async table => {
+  const zip = await JSZip.loadAsync(await pictureRows("Calibri", 12, 8, 240, table));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  // The capitals fit in the 360pt body with the substitute, but the
+  // additional 12pt icon would send it to a second line.
+  const caps = "WWW MMM ".repeat(4) + "MMMMMM ";
+  const phrase = "Please check the delivery address and confirm ";
+  const input = xml.replace(" End", "end").replace("Invoice 1048", caps).replace("iiiiii llllll", phrase)
+    .replace("WWW MMM</w:t>", phrase + "</w:t>").replaceAll("<w:rPr>", "<w:rPr><w:b/>");
+  zip.file("word/document.xml", input);
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const via = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  for (const result of [direct, via]) {
+    const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+    expect(await pkg.file("Contents/header.xml")!.async("string")).not.toContain("substFont");
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(3);
+    expect(section).toContain(caps);
+  }
+});

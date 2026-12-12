@@ -22,6 +22,7 @@ import {
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { multiStopTexture } from "./gradientTexture.js";
+import { CalibriFallback } from "./calibriFallback.js";
 import { inlineParagraphs } from "./inlineParagraphs.js";
 
 type BinaryItem = { binId: string; ext: string; mimeType: string };
@@ -149,7 +150,10 @@ function linearBrushXml(gradient: CanvasGradient | undefined, alpha: number): st
   return `<hc:fillBrush><hc:gradation type="LINEAR" angle="${angle}" centerX="${centerX}" centerY="${centerY}" step="50" colorNum="2" stepCenter="50" alpha="${alpha}"><hc:color value="#${cleanHex(start.color)}"/><hc:color value="#${cleanHex(end.color)}"/></hc:gradation></hc:fillBrush>`;
 }
 
-type CharacterId = (run: CanvasTextRun, offsetPct?: number) => number;
+interface CharacterStyles {
+  id(run: CanvasTextRun, offsetPct?: number): number;
+  calibri: CalibriFallback;
+}
 
 // Character offsets move glyphs but not the picture itself. Use the tallest
 // picture-bearing line as the reference, even when the first line is plain.
@@ -596,7 +600,7 @@ export class HwpxCanvasRenderer {
       fontRegistry.set(face, id);
       return id;
     };
-    const getCharPrId: CharacterId = (run, offsetPct = 0) => {
+    const getCharPrId = (run: CanvasTextRun, offsetPct = 0) => {
       const font = run.fontFamily?.trim() || "맑은 고딕";
       const fontId = registerFont(font);
       const eastAsiaId = registerFont(run.eastAsiaFontFamily?.trim() || font);
@@ -746,11 +750,12 @@ export class HwpxCanvasRenderer {
     };
 
     // 7. Contents/section0.xml (builds shapes & populates charPrRegistry / paraPrRegistry / borderFillRegistry)
-    const section0Xml = this.buildSection0Xml(doc, imageBinMap, gradientBrush, getCharPrId, getParaPrId, getBorderFillId);
+    const characters = { id: getCharPrId, calibri: new CalibriFallback() };
+    const section0Xml = this.buildSection0Xml(doc, imageBinMap, gradientBrush, characters, getParaPrId, getBorderFillId);
     zip.file("Contents/section0.xml", section0Xml);
 
     // 8. Contents/header.xml (outputs registered fontfaces, charPr, paraPr & borderFill styles)
-    zip.file("Contents/header.xml", this.buildHeaderXml(charPrList, fontRegistry, paraPrList, borderFillList, 1));
+    zip.file("Contents/header.xml", this.buildHeaderXml(charPrList, fontRegistry, paraPrList, borderFillList, characters.calibri.enabled));
     const binaries = [...imageBinMap.values(), ...textures.values()];
     zip.file("META-INF/manifest.xml", this.buildManifestXml(binaries));
     zip.file("Contents/content.hpf", this.buildContentHpf(doc, binaries));
@@ -850,6 +855,7 @@ ${items}
     fontRegistry: Map<string, number>,
     paraPrList: ParaPrEntry[],
     borderFillList: BorderFillEntry[],
+    substituteCalibri: boolean,
     secCnt: number = 1
   ): string {
     const borderFillEntries = borderFillList
@@ -918,14 +924,22 @@ ${items}
 
     const langs = ["HANGUL", "LATIN", "HANJA", "JAPANESE", "OTHER", "SYMBOL", "USER"];
     const fontCnt = fontRegistry.size;
-    const fontXmlEntries = Array.from(fontRegistry.entries())
-      .map(([face, id]) => `<hh:font id="${id}" face="${escapeXml(face)}" type="TTF" isEmbedded="0"/>`)
+    const fontXmlEntries = (latin: boolean) => Array.from(fontRegistry.entries())
+      .map(([face, id]) => {
+        const font = `<hh:font id="${id}" face="${escapeXml(face)}" type="TTF" isEmbedded="0"`;
+        if (latin && /^calibri$/i.test(face)) {
+          return font + '><hh:substFont face="Gill Sans" type="TTF" isEmbedded="0"/></hh:font>';
+        }
+        return font + "/>";
+      })
       .join("\n        ");
 
+    const primaryFonts = fontXmlEntries(false);
+    const latinFonts = substituteCalibri ? fontXmlEntries(true) : primaryFonts;
     const fontfaceBlocks = langs
       .map(
         (lang) => `<hh:fontface lang="${lang}" fontCnt="${fontCnt}">
-        ${fontXmlEntries}
+        ${lang === "LATIN" ? latinFonts : primaryFonts}
       </hh:fontface>`
       )
       .join("\n      ");
@@ -956,7 +970,7 @@ ${paraPrEntries}
     doc: CanvasDocument,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     gradientBrush: GradientBrush,
-    getCharPrId: CharacterId,
+    characters: CharacterStyles,
     getParaPrId: ParagraphId,
     getBorderFillId: (params: BorderFillParams) => number
   ): string {
@@ -1010,7 +1024,7 @@ ${paraPrEntries}
           elem,
           imageBinMap,
           gradientBrush,
-          getCharPrId,
+          characters,
           getParaPrId,
           getBorderFillId,
           doc.resources
@@ -1082,7 +1096,7 @@ ${paraPrEntries}
     elem: CanvasElement,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     gradientBrush: GradientBrush,
-    getCharPrId: CharacterId,
+    characters: CharacterStyles,
     getParaPrId: ParagraphId,
     getBorderFillId: (params: BorderFillParams) => number,
     resources?: Record<string, CanvasResource>
@@ -1123,7 +1137,7 @@ ${paraPrEntries}
           tableData: elem.tableData,
           renderPicture,
           nextId,
-          getCharPrId,
+          characters,
           getParaPrId,
           getBorderFillId,
         }),
@@ -1352,7 +1366,9 @@ ${paraPrEntries}
         elem.bounds.height <= spacingRun.lineHeightPt + 0.01 && elem.firstLineLeadingPt !== undefined;
       const wrappedLeading = fixedLine ? undefined : wrappedPictureLeading(elem.textRuns, elem.firstLineLeadingPt, spacingRun);
       const measuredAuto = spacingRun?.lineHeightRule === "auto" && elem.autoLineSpacingPct !== undefined;
-      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture,
+      const padding = (elem.innerPaddingPt?.left ?? 0) + (elem.innerPaddingPt?.right ?? 0);
+      characters.calibri.observe(elem.textRuns, shapeW / 100 - padding, elem.paragraphIndent);
+      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, characters, renderPicture,
         fixedLine || wrappedLeading !== undefined || measuredAuto);
 
       const lineWrap = fixedLine && elem.singleLine && parasXml.length === 1 ? "SQUEEZE" : "BREAK";
@@ -1881,7 +1897,7 @@ ${paraPrEntries}
 
   private renderRunParagraphs(
     para: CanvasTextRun[], paraId: number | ((index: number, count: number) => number),
-    startId: number, getCharPrId: CharacterId,
+    startId: number, characters: CharacterStyles,
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string,
     alignToPicture: boolean, boxes?: CanvasCellLineBox[], markSize?: number
   ): string[] {
@@ -1891,7 +1907,7 @@ ${paraPrEntries}
     // use the measured line type to lower the text without shifting the image.
     const lowerText = alignToPicture && para.some(r => r.inlinePicture);
     for (const { run, offset } of lineSpans(para, lowerText, boxes)) {
-      const charId = getCharPrId(run, offset);
+      const charId = characters.id(run, offset);
       if (run.inlinePicture) {
         const pic = renderPicture(run.inlinePicture);
         if (pic) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}">${pic}</hp:run>`);
@@ -1911,7 +1927,7 @@ ${paraPrEntries}
         if (part) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}"><hp:t>${escapeXml(part)}</hp:t></hp:run>`);
       }
     }
-    const markId = markSize !== undefined ? getCharPrId({ text: "", fontSizePt: markSize }) : 0;
+    const markId = markSize !== undefined ? characters.id({ text: "", fontSizePt: markSize }) : 0;
     return lines.map((line, i) => {
       const content = line.join("") || `<hp:run charPrIDRef="${breakStyles[i] ?? markId}"><hp:t/></hp:run>`;
       const id = typeof paraId === "number" ? paraId : paraId(i, lines.length);
@@ -1932,7 +1948,7 @@ ${paraPrEntries}
     tableData: CanvasTableData;
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string;
     nextId: () => number;
-    getCharPrId: CharacterId;
+    characters: CharacterStyles;
     getParaPrId: ParagraphId;
     getBorderFillId: (params: BorderFillParams) => number;
   }): string {
@@ -2030,6 +2046,7 @@ ${paraPrEntries}
         const parasXml: string[] = [];
         const paragraphs = cell.paragraphs?.length ? cell.paragraphs : [cell.textRuns];
         const pad = cell.innerPaddingPt ?? {};
+        const innerWidth = cellWHwpu / 100 - (pad.left ?? 0) - (pad.right ?? 0);
         const innerHeight = cellHHwpu / 100 - (pad.top ?? 0) - (pad.bottom ?? 0);
         const offsets = paragraphs.map((para, index) => {
           const layout = cell.paragraphLayouts?.[index];
@@ -2071,7 +2088,8 @@ ${paraPrEntries}
             percentages?.[line] ?? spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
-          parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture,
+          p.characters.calibri.observe(para, innerWidth, layout?.paragraphIndent);
+          parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.characters, p.renderPicture,
             offsets[index] !== undefined, layout?.wrappedLines?.boxes, para.length ? undefined : layout?.fontSizePt));
         }
 

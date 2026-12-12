@@ -15,12 +15,12 @@ interface TextLine extends PageLine {
 
 const eastAsian = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Extended_Pictographic}]/u;
 
-// Rounded advance classes in thousandths of an em. Use the same estimates for
+// Group characters by horizontal advance. Use the same measurements for
 // body, cell and picture-adjacent text without depending on host font APIs.
-function advances(groups: Record<number, string>) {
+function advances(groups: Record<number, string>, unitsPerEm = 1000) {
   const map = new Map<string, number>();
   for (const [width, chars] of Object.entries(groups)) {
-    for (const ch of chars) map.set(ch, Number(width) / 1000);
+    for (const ch of chars) map.set(ch, Number(width) / unitsPerEm);
   }
   return map;
 }
@@ -42,6 +42,26 @@ const serifBold = advances({
   556: "bdhknpquS", 611: "FP", 667: "BELTZ", 722: "wACDNRUVXY", 778: "GHKOQ", 833: "m", 944: "M", 1000: "W",
 });
 
+// Calibri horizontal advances for printable ASCII in native design units.
+const calibri = advances({
+  452: "'", 463: " ", 470: "il", 490: "j", 511: ",", 516: "I", 517: ".", 548: ":;", 596: "`", 621: "()",
+  625: "f", 627: "-", 628: "[]", 644: "{}", 653: "J", 667: "!", 686: "t", 714: "r", 791: "/\\", 801: "s",
+  809: "z", 821: "\"", 861: "L", 866: "c", 887: "x", 925: "v", 927: "y", 931: "k", 941: "FS", 943: "|",
+  949: "?", 959: "Z", 964: "g", 981: "a", 998: "TY", 1000: "E", 1019: "e", 1020: "#*+<=>^_~",
+  1038: "$0123456789", 1058: "P", 1063: "X", 1064: "K", 1076: "bdhnpqu", 1080: "o", 1092: "C", 1112: "R",
+  1114: "B", 1162: "V", 1185: "A", 1260: "D", 1276: "H", 1292: "G", 1314: "U", 1322: "N", 1356: "O", 1378: "Q",
+  1397: "&", 1464: "%w", 1636: "m", 1751: "M", 1822: "W", 1831: "@",
+}, 2048);
+const calibriBold = advances({
+  463: " ", 478: "'", 503: "il", 523: "j", 528: ",", 546: "I", 547: ".", 565: ":;", 615: "`", 627: "-",
+  638: "()", 648: "f", 665: "[]", 667: "!", 678: "J", 704: "{}", 710: "t", 728: "r", 814: "z", 817: "s",
+  857: "c", 866: "L", 880: "/\\", 898: "\"", 940: "F", 941: "x", 949: "?", 968: "S", 969: "v", 970: "y",
+  971: "g", 973: "|", 979: "Z", 983: "k", 999: "E", 1011: "a", 1014: "T", 1020: "#*+<=>^_~", 1031: "e",
+  1038: "$0123456789", 1064: "Y", 1084: "C", 1090: "P", 1099: "bdhnpqu", 1101: "o", 1120: "K", 1128: "X",
+  1148: "B", 1153: "R", 1211: "V", 1241: "A", 1291: "D", 1292: "H", 1305: "G", 1337: "U", 1349: "N", 1385: "O",
+  1405: "Q", 1443: "&", 1493: "%", 1526: "w", 1666: "m", 1790: "M", 1840: "@", 1856: "W",
+}, 2048);
+
 // Courier New uses 1229 design units per 2048-unit em. Even a fraction of a point
 // changes which word fits at the right edge of a paragraph or cell.
 const courierNew = 1229 / 2048;
@@ -51,6 +71,7 @@ function latinAdvances(run: CanvasTextRun): number | Map<string, number> | undef
   switch (run.fontFamily?.trim().toLowerCase()) {
     case "arial": case "helvetica": return bold ? sansBold : sans;
     case "times new roman": case "times": return bold ? serifBold : serif;
+    case "calibri": return bold ? calibriBold : calibri;
     case "courier new": return courierNew;
     case "courier": return 0.6;
   }
@@ -58,7 +79,8 @@ function latinAdvances(run: CanvasTextRun): number | Map<string, number> | undef
 
 function runAdvances(run: CanvasTextRun) {
   const latin = latinAdvances(run);
-  const wide = latin ? 1 : 1.02;
+  // Calibri's ASCII advances don't describe the fallback face used for CJK.
+  const wide = latin && latin !== calibri && latin !== calibriBold ? 1 : 1.02;
   const hangul = hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.advance ?? wide;
   return { latin, wide, hangul };
 }
