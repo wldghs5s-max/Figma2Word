@@ -19,9 +19,11 @@ export function readWordBorders(xml: string, tag: "tblBorders" | "tcBorders", th
     const attrs = parseXmlAttributes(text);
     const val = attrs["w:val"] ?? "single";
     const size = Number(attrs["w:sz"]);
+    const stroke = Number.isFinite(size) && size > 0 ? size / 8 : 0.5;
     result[key as keyof Rules] = val === "nil" || val === "none" ? none : {
       color: theme.resolve(attrs, "color") ?? "#000000",
-      widthPt: Number.isFinite(size) && size > 0 ? size / 8 : 0.5,
+      // Word specifies one stroke. A double rule also reserves a gap of the same size.
+      widthPt: val === "double" ? 3 * stroke : stroke,
       style: val === "double" ? "DOUBLE_SLIM" : val === "dotted" ? "DOT" : /dash/i.test(val) ? "DASH" : "SOLID",
     };
   }

@@ -320,6 +320,43 @@ it("recovers the adjusted inset once after Word saves a cell, retaining later ma
   expect(word).toContain('inset="5.40pt,0.00pt,4.80pt,0.00pt"');
 });
 
+it("reserves the complete double rule in automatic rows and reimports its VML width only once", async () => {
+  const row = (fixed: boolean) =>
+    '<w:tr>' + (fixed ? '<w:trPr><w:trHeight w:hRule="exact" w:val="700"/></w:trPr>' : '') +
+    '<w:tc><w:tcPr><w:tcBorders><w:bottom w:val="double" w:sz="16" w:color="A81522"/></w:tcBorders></w:tcPr>' +
+    '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:t>Rate</w:t></w:r></w:p></w:tc></w:tr>';
+  const xml = '<w:document><w:body><w:tbl>' + row(false) + row(false) + row(true) + '</w:tbl></w:body></w:document>';
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const { source, target, word, header } = await tableRoundtrip(input);
+  for (const table of [source, target]) {
+    expect(table.cells[1][0].borders?.top).toEqual({ color: "#A81522", widthPt: 6, style: "DOUBLE_SLIM" });
+    expect(table.rowHeightsPt).toEqual([23, 26, 35]);
+  }
+  expect(word.match(/strokeweight="6pt"><v:stroke linestyle="thinThin"/g)).toHaveLength(3);
+  expect(header).toContain('<hh:bottomBorder type="DOUBLE_SLIM" width="2.0 mm" color="#A81522"');
+});
+
+it("counts double rules when paginating automatic rows and repeats only the header", async () => {
+  const rows = Array.from({ length: 17 }, (_, i) =>
+    '<w:tr>' + (i === 0 ? '<w:trPr><w:tblHeader/></w:trPr>' : "") +
+    '<w:tc><w:tcPr><w:tcBorders><w:bottom w:val="double" w:sz="24"/></w:tcBorders></w:tcPr>' +
+    '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:t>Row ' +
+    (i + 1) + '</w:t></w:r></w:p></w:tc></w:tr>').join("");
+  const body = '<w:document><w:body><w:tbl>' + rows + '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="9800"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>';
+  const input = await new JSZip().file("word/document.xml", body).generateAsync({ type: "nodebuffer" });
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(input);
+  const via = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  for (const result of [direct, via]) {
+    const tables = result.canvasDocument.pages.map(p => p.elements[0].tableData!);
+    expect(tables.map(t => t.rowCount)).toEqual([14, 4]);
+    expect(tables[1].cells.map(row => row[0].textRuns[0].text)).toEqual(["Row 1", "Row 15", "Row 16", "Row 17"]);
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(section.match(/pageBreak="1"/g)).toHaveLength(1);
+  }
+});
+
 it("reads saved grid lines in inches and leaves moved or unrelated lines as drawings", async () => {
   const rule = (id: string, alt: string, y: number) =>
     '<w:r><w:pict><v:line id="' + id + '" o:spid="_x0000_s' + (1300 + y) + '" alt="' + alt +

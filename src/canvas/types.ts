@@ -238,6 +238,7 @@ export interface CanvasTextRun {
 
 export interface CanvasBorder {
   color: string;
+  /** Total width across the border, including the gap in a double rule. */
   widthPt: number;
   style: "SOLID" | "DASH" | "DOT" | "DOUBLE_SLIM" | "NONE";
 }
