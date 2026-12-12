@@ -16,6 +16,28 @@ export function wordLineHeight(run: CanvasTextRun): number {
   return size * Math.max(100, run.lineHeightPct ?? 120) / 100;
 }
 
+/**
+ * Word distributes extra exact-line space around the baseline. Hancom starts
+ * the first em at the top and uses fixed spacing only between lines.
+ * Approximate ascent/descent as 4:1. Auto spacing has no fixed surplus.
+ */
+export function wordFirstLineLeading(runs: CanvasTextRun[], firstLineLength: number): number | undefined {
+  let size = 0;
+  for (const run of runs) {
+    if (firstLineLength <= 0) break;
+    if (run.inlinePicture) return;
+    if (run.text) size = Math.max(size, run.fontSizePt ?? 10);
+    firstLineLength -= run.text.length;
+  }
+  const first = runs[0];
+  if (!size || !first?.lineHeightPt || first.lineHeightRule === "auto") return;
+  const height = first.lineHeightPt;
+  const leading = first.lineHeightRule === "atLeast"
+    ? Math.max(0, height - size * 1.1)
+    : Math.max(0, height - size) * 0.8;
+  return leading || undefined;
+}
+
 /** Measure flow text only. Absolute Figma text retains the geometry supplied by its frame. */
 export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] {
   const text = runs.map(r => r.text).join("");
@@ -108,7 +130,7 @@ export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHe
       runStart = runEnd;
       runIndex++;
     }
-    yield { runs: slice, height };
+    yield { runs: slice, height, firstLineLeadingPt: wordFirstLineLeading(slice, lines[first].end - from) };
     first = end;
   }
 }

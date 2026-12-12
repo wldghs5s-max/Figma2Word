@@ -256,6 +256,8 @@ export interface CanvasTableCell {
   widthPt: number;
   heightPt: number;
   innerPaddingPt?: CanvasPadding;
+  /** Space above the first glyph within its measured line box, separate from source padding. */
+  firstLineLeadingPt?: number;
   backgroundColor?: string;
   borderColor?: string;
   borderWidth?: number;
@@ -325,6 +327,8 @@ export interface CanvasElement {
   paragraphAlign?: "left" | "center" | "right" | "justify";
   verticalAlign?: "top" | "center" | "bottom";
   innerPaddingPt?: CanvasPadding;
+  /** Space above the first glyph within its measured line box, separate from source padding. */
+  firstLineLeadingPt?: number;
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
   singleLine?: boolean;
   contentHeightPt?: number;

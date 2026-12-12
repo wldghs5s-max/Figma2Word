@@ -23,7 +23,7 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
-import { wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
+import { wordFirstLineLeading, wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
 
@@ -963,7 +963,7 @@ export class DocxCanvasParser {
                 currentElements.push({
                   ...element, id: index ? element.id + "_part_" + index : element.id,
                   bounds: { ...element.bounds, y: flowCursorY, height: part.height },
-                  zIndex: nextFlowZ++, textRuns: part.runs,
+                  zIndex: nextFlowZ++, textRuns: part.runs, firstLineLeadingPt: part.firstLineLeadingPt,
                 });
                 flowCursorY += part.height;
                 index++;
@@ -1257,7 +1257,7 @@ export class DocxCanvasParser {
           rotation,
           style,
           imageRef: resId,
-          imageScaleMode: hasCrop ? "CROP" : "FILL",
+          imageScaleMode: hasCrop ? "CROP" : "STRETCH",
           imageCrop: hasCrop ? { top: cTop, bottom: cBottom, left: cLeft, right: cRight } : undefined,
         };
       }
@@ -1642,6 +1642,7 @@ export class DocxCanvasParser {
         zIndex,
         style: {},
         textRuns: runs,
+        firstLineLeadingPt: wordFirstLineLeading(runs, lines[0].end),
         paragraphAlign: style.align || "left",
         verticalAlign: "top",
         textAutoResize: "HEIGHT",
@@ -1741,7 +1742,7 @@ export class DocxCanvasParser {
         bounds, zIndex,
         style: {},
         imageRef: resId,
-        imageScaleMode: imageCrop ? "CROP" : "FIT",
+        imageScaleMode: imageCrop ? "CROP" : /<a:stretch\b/.test(dXml) ? "STRETCH" : "FIT",
         imageCrop,
       });
     }
@@ -1813,15 +1814,16 @@ export class DocxCanvasParser {
     for (const [r, row] of rows.entries()) {
       const trPrXml = row.trPr;
       const rowMargins = wordCellMargins(trPrXml, "tblCellMar", rtl);
-      const trHMatch = trPrXml.match(/<w:trHeight\b[\s\S]*?>/);
-      const explicitRowHPt = trHMatch
-        ? Math.max(0, parseInt(parseXmlAttributes(trHMatch[0])["w:val"] || "0", 10) / 20)
-        : 0;
+      const trHeight = parseXmlAttributes(trPrXml.match(/<w:trHeight\b[^>]*>/)?.[0] ?? "");
+      const requested = Number(trHeight["w:val"]) / 20;
+      const explicitRowHPt = trHeight["w:hRule"] !== "auto" && Number.isFinite(requested) && requested > 0
+        ? requested : 0;
+      if (explicitRowHPt && trHeight["w:hRule"] === "exact") fixedRows.add(r);
 
       const rowCells: CanvasTableCell[] = [];
       let colCursor = row.before;
       activeVMerge.fill(null, 0, colCursor);
-      let maxRowCellContentH = explicitRowHPt;
+      let rowHeight = explicitRowHPt;
 
       for (const {xml: tcXml, tcPr: tcPrXml, span: colSpan} of row.cells) {
         const inherited = cellStyleAt(r, colCursor, colSpan);
@@ -1858,6 +1860,7 @@ export class DocxCanvasParser {
         const flatRuns: CanvasTextRun[] = [];
         let cellAlign: "left" | "center" | "right" | "justify" = "left";
         let estCellTextH = 0;
+        let firstLineLeadingPt: number | undefined;
 
         for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
           const pXml = tcParaXmls[pIdx];
@@ -1883,13 +1886,15 @@ export class DocxCanvasParser {
           const measuredRuns = pRuns.length ? pRuns.map(run => run.inlinePicture
             ? { ...pStyle, ...run, text: "\uFFFC" + run.text } : run)
             : [{ ...pStyle, text: " " }];
-          estCellTextH += spaceBeforePt + wordTextHeight(wordTextLines(measuredRuns, innerWidth)) + spaceAfterPt;
+          const lines = wordTextLines(measuredRuns, innerWidth);
+          if (pIdx === 0) firstLineLeadingPt = wordFirstLineLeading(pRuns, lines[0].end);
+          estCellTextH += spaceBeforePt + wordTextHeight(lines) + spaceAfterPt;
         }
 
         const neededCellH = Math.max(1, estCellTextH + insets.top + insets.bottom);
-        if (!vMergeMatch) {
-          maxRowCellContentH = Math.max(maxRowCellContentH, neededCellH);
-        }
+        // Word includes the top inset in an exact height. A minimum refers to the content area.
+        if (fixedRows.has(r)) rowHeight = Math.max(rowHeight, explicitRowHPt + insets.bottom);
+        else if (!vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH, explicitRowHPt + insets.top + insets.bottom);
 
         const cellObj: CanvasTableCell = {
           row: r,
@@ -1899,6 +1904,7 @@ export class DocxCanvasParser {
           widthPt: Math.round(spannedW * 100) / 100,
           heightPt: neededCellH,
           innerPaddingPt: insets,
+          firstLineLeadingPt,
           backgroundColor: backgroundColor ?? undefined,
           borders: edges,
           textRuns: flatRuns,
@@ -1916,13 +1922,22 @@ export class DocxCanvasParser {
       }
 
       activeVMerge.fill(null, colCursor);
-      const fixedHeight = trHMatch && parseXmlAttributes(trHMatch[0])["w:hRule"] === "exact";
-      if (fixedHeight && explicitRowHPt > 0) fixedRows.add(r);
-      rowHeightsPt.push(fixedRows.has(r) ? explicitRowHPt : maxRowCellContentH || (styleSheet.defaults.fontSizePt ?? 10) * 1.2);
+      rowHeightsPt.push(rowHeight || (styleSheet.defaults.fontSizePt ?? 10) * 1.2);
       cells.push(rowCells);
     }
 
     borders.finish(cells);
+    // Measure shared grid lines only after resolving the neighbouring sides.
+    for (const [r, row] of cells.entries()) {
+      let ruleHeight = 0;
+      for (const cell of row) {
+        const { top, bottom } = cell.borders!;
+        const allowance = (top.widthPt + bottom.widthPt) / 2;
+        if (cell.rowSpan) cell.heightPt += allowance;
+        else ruleHeight = Math.max(ruleHeight, allowance);
+      }
+      if (!fixedRows.has(r)) rowHeightsPt[r] += ruleHeight;
+    }
     // A vertically merged cell may be the only content that sets a minimum for these rows.
     for (const row of cells) {
       for (const cell of row) {

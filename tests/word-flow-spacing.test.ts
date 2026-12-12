@@ -74,8 +74,10 @@ it("resolves table and conditional cell margins per side and keeps explicit zero
   const table = pages[0].elements[0].tableData!;
   expect(table.rowHeightsPt).toEqual([26, 35, 23]);
   expect(table.cells.flat().map(c => c.verticalAlign)).toEqual(["bottom", "center", "top"]);
-  expect(xml).toContain('<hp:cellMargin left="1700" right="900" top="300" bottom="500"/>');
-  expect(xml).toContain('<hp:cellMargin left="0" right="900" top="0" bottom="500"/>');
+  expect(table.cells.flat().map(c => c.innerPaddingPt?.top)).toEqual([3, 12, 0]);
+  // 18pt exact line on a 10pt run adds 6.4pt of leading in the viewer, independent of the Word insets.
+  expect(xml).toContain('<hp:cellMargin left="1700" right="900" top="940" bottom="500"/>');
+  expect(xml).toContain('<hp:cellMargin left="0" right="900" top="640" bottom="500"/>');
   expect(xml).toContain('vertAlign="CENTER"');
   expect(xml).toContain('vertAlign="BOTTOM"');
 });
@@ -85,11 +87,15 @@ it("applies RTL style margins before wrapping and preserves explicit all-zero in
     '<w:start w:w="460"/><w:end w:w="180"/></w:tblCellMar></w:tblPr></w:style>';
   const row = (props: string) => "<w:tr><w:tc>" + props + paragraph("ABCDE") + "</w:tc></w:tr>";
   const body = '<w:tbl><w:tblPr><w:bidiVisual/></w:tblPr><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid>' +
-    row("") + row('<w:tcPr><w:tcMar><w:left w:w="0"/><w:right w:w="0"/></w:tcMar></w:tcPr>') + '</w:tbl>';
+    row("") + row('<w:tcPr><w:tcMar><w:left w:w="0"/><w:right w:w="0"/></w:tcMar></w:tcPr>') +
+    '<w:tr><w:tc><w:tcPr><w:tcMar><w:left w:w="0"/><w:right w:w="0"/></w:tcMar></w:tcPr>' +
+    '<w:p><w:r><w:t>ABCDE</w:t></w:r></w:p></w:tc></w:tr></w:tbl>';
   const { pages, xml } = await convert(body, style);
   const table = pages[0].elements[0].tableData!;
   expect(table.cells[0][0].innerPaddingPt).toEqual({ left: 9, right: 23, top: 0, bottom: 0 });
-  expect(table.rowHeightsPt).toEqual([36, 18]);
+  expect(table.rowHeightsPt).toEqual([36, 18, 12]);
+  expect(table.cells[1][0].innerPaddingPt).toEqual({ left: 0, right: 0, top: 0, bottom: 0 });
+  expect(xml).toContain('<hp:cellMargin left="0" right="0" top="640" bottom="0"/>');
   expect(xml).toContain('<hp:cellMargin left="0" right="0" top="0" bottom="0"/>');
 });
 
@@ -116,4 +122,76 @@ it("keeps the register boundaries, running content, pictures and appendix of a m
     const footer = page.elements.find(e => e.id.startsWith("footer_"));
     expect(footer!.textRuns!.map(r => r.text).join("")).toBe("Page " + page.pageNumber + "/5");
   }
+});
+
+it("places surplus first-line leading inside a fixed line without changing paragraph gaps or the row budget", async () => {
+  const mixed = '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="400"/></w:pPr>' +
+    '<w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t>Small</w:t></w:r>' +
+    '<w:r><w:rPr><w:sz w:val="30"/></w:rPr><w:t>Big</w:t><w:br/></w:r>' +
+    '<w:r><w:rPr><w:sz w:val="40"/></w:rPr><w:t>Next</w:t></w:r></w:p>';
+  const { pages, xml } = await convert(mixed + '<w:tbl><w:tr><w:tc><w:tcPr><w:tcMar><w:top w:w="60"/>' +
+    '</w:tcMar></w:tcPr>' + mixed + '</w:tc></w:tr></w:tbl>' + paragraph("Tight", 0, 0, "", 9));
+  const [body, table, tight] = pages[0].elements;
+  expect(body.bounds.height).toBe(40);
+  expect(body.firstLineLeadingPt).toBeCloseTo(4);
+  const cell = table.tableData!.cells[0][0];
+  expect(cell.innerPaddingPt?.top).toBe(3);
+  expect(cell.paragraphLayouts![0].spaceBeforePt).toBe(0);
+  expect(cell.heightPt).toBe(43);
+  expect(tight.bounds.y).toBe(113);
+  expect(tight.firstLineLeadingPt ?? 0).toBe(0);
+  expect(xml).toContain('<hp:textMargin left="0" right="0" top="400" bottom="0"/>');
+  expect(xml).toContain('<hp:cellMargin left="540" right="540" top="700" bottom="0"/>');
+});
+
+it("keeps the full bitmap and Word extent for stretched floating and inline pictures", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeWordFlowReport());
+  const pictures = result.canvasDocument.pages.flatMap(p => p.elements.filter(e => e.type === "image"));
+  expect(pictures.map(p => p.imageScaleMode)).toEqual(["STRETCH", "STRETCH"]);
+  const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+  const xml = await pkg.file("Contents/section0.xml")!.async("string");
+  const tags = xml.match(/<hp:pic\b[\s\S]*?<\/hp:pic>/g)!;
+  expect(tags).toHaveLength(3);
+  for (const tag of tags) {
+    expect(tag).toContain('<hp:curSz width="1800" height="1200"/>');
+    expect(tag).toContain('<hp:imgClip left="0" right="150" top="0" bottom="150"/>');
+  }
+});
+
+it("includes bottom padding on exact rows and both insets plus half of each border on minimum rows", async () => {
+  const edges = ["top", "insideH", "bottom"].map(side =>
+    '<w:' + side + ' w:val="single" w:sz="8"/>').join("");
+  const row = (rule: string, top: number, bottom: number, height = 36) =>
+    '<w:tr><w:trPr><w:trHeight w:val="' + height * 20 + '" w:hRule="' + rule + '"/></w:trPr>' +
+    '<w:tc><w:tcPr><w:tcMar><w:top w:w="' + top * 20 + '"/><w:bottom w:w="' + bottom * 20 +
+    '"/></w:tcMar></w:tcPr>' + paragraph("Label", 0, 0, "", 12) + '</w:tc></w:tr>';
+  const { pages } = await convert('<w:tbl><w:tblPr><w:tblBorders>' + edges + '</w:tblBorders></w:tblPr>' +
+    row("exact", 5, 0) + row("exact", 0, 5) + row("exact", 10, 5) + row("atLeast", 5, 5) +
+    row("atLeast", 10, 0) + row("auto", 2, 3, 50) + '</w:tbl>' + paragraph("End"));
+  const [table, end] = pages[0].elements;
+  expect(table.tableData!.rowHeightsPt).toEqual([36, 41, 41, 47, 47, 18]);
+  expect(end.bounds.y).toBe(260);
+});
+
+it("recomputes leading at page boundaries and leaves automatic line spacing alone", async () => {
+  const body = '<w:p><w:pPr><w:spacing w:line="800" w:lineRule="exact"/></w:pPr>' +
+    Array.from({ length: 12 }, (_, i) => '<w:r><w:rPr><w:sz w:val="' + (i < 10 ? 40 : 60) +
+      '"/></w:rPr>' + (i ? '<w:br/>' : '') + '<w:t>Line</w:t></w:r>').join("") + '</w:p>' +
+    '<w:p><w:pPr><w:spacing w:line="480" w:lineRule="auto"/></w:pPr><w:r><w:t>Auto</w:t></w:r></w:p>';
+  const { pages } = await convert(body);
+  expect(pages.map(p => p.elements[0].firstLineLeadingPt)).toEqual([16, 8]);
+  expect(pages[1].elements[1].firstLineLeadingPt).toBeUndefined();
+});
+
+it("preserves an uncropped VML picture extent through DOCX re-export", async () => {
+  const { DocxCanvasRenderer } = await import("../src/canvas/renderer/docxCanvasRenderer.js");
+  const pipeline = new CanvasPipeline();
+  const native = await pipeline.convertDocxToHwpx(await makeWordFlowReport());
+  const docx = await new DocxCanvasRenderer().renderToBuffer(native.canvasDocument);
+  const round = await pipeline.convertDocxToHwpx(docx);
+  expect(round.canvasDocument.pages[0].elements.find(e => e.type === "image")).toMatchObject({
+    imageScaleMode: "STRETCH", bounds: { width: 18, height: 12 },
+  });
+  const xml = await (await JSZip.loadAsync(round.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(xml).toContain('<hp:imgClip left="0" right="150" top="0" bottom="150"/>');
 });

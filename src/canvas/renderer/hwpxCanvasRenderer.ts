@@ -1008,7 +1008,7 @@ ${paraPrEntries}
           clipRight = dimW;
           clipTop = 0;
           clipBottom = dimH;
-        } else if (imgW > 0 && imgH > 0) {
+        } else if (elem.imageScaleMode !== "STRETCH" && imgW > 0 && imgH > 0) {
           const arImg = imgW / imgH;
           const arBox = wHwpu / hHwpu;
 
@@ -1192,10 +1192,10 @@ ${paraPrEntries}
           ? "BOTTOM"
           : "TOP";
 
-      // Margin in OWPML textMargin: strictly use explicit innerPaddingPt, otherwise 0 matching authentic Hancom standard
+      // Native Word line boxes include their own leading. Absolute canvas text retains its supplied insets.
       const marginL = elem.innerPaddingPt?.left ? ptToHwpu(elem.innerPaddingPt.left) : 0;
       const marginR = elem.innerPaddingPt?.right ? ptToHwpu(elem.innerPaddingPt.right) : 0;
-      const marginT = elem.innerPaddingPt?.top ? ptToHwpu(elem.innerPaddingPt.top) : 0;
+      const marginT = ptToHwpu((elem.innerPaddingPt?.top ?? 0) + (elem.firstLineLeadingPt ?? 0));
       const marginB = elem.innerPaddingPt?.bottom ? ptToHwpu(elem.innerPaddingPt.bottom) : 0;
 
       // Hancom keeps shape text upright. Vertical writing turns Latin glyphs clockwise.
@@ -1853,9 +1853,11 @@ ${paraPrEntries}
           cell.verticalAlign === "center" ? "CENTER" : cell.verticalAlign === "bottom" ? "BOTTOM" : "TOP";
         const cellId = p.nextId();
         const isHeader = r < (td.headerRowCount ?? 1) ? "1" : "0";
-        const pad = cell.innerPaddingPt;
-        const hasPadding = pad !== undefined;
-        const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(pad.top ?? 0)}" bottom="${ptToHwpu(pad.bottom ?? 0)}"/>` : "";
+        // Leading belongs inside the first line. Do not add it to row height or repeat it on hard breaks.
+        const pad = cell.innerPaddingPt ?? {};
+        const top = (pad.top ?? 0) + (cell.firstLineLeadingPt ?? 0);
+        const hasPadding = cell.innerPaddingPt !== undefined || top > 0;
+        const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(top)}" bottom="${ptToHwpu(pad.bottom ?? 0)}"/>` : "";
 
         trCells.push(`    <hp:tc id="${cellId}" name="" header="${isHeader}" hasMargin="${hasPadding ? 1 : 0}" protect="0" editable="1" dirty="0" borderFillIDRef="${cellBorderFillId}">
       <hp:cellAddr colAddr="${c}" rowAddr="${r}"/>
