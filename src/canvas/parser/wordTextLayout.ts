@@ -311,8 +311,50 @@ export function matchHangulAdvance(runs: CanvasTextRun[], includeSpaces = false)
 
 const viewerSyllableEm = 0.97;
 const viewerSpaceEm = 0.30;
+const maxHangulRatio = 108; // Upper end of the measured short-word samples.
 
-/** Find a single editable HWPX scale for the lines that can still reflow
+/** Width and offsets depend on the current measure and page boundaries. */
+export function clearHangulFit(runs: CanvasTextRun[]) {
+  for (const run of runs) {
+    delete run.hwpxHangulRatioPct;
+    delete run.hwpxHangulRatioChanges;
+  }
+}
+
+/** Store changes relative to the original runs. Only the HWPX writer
+ * needs to split a run that crosses a change of width. */
+function applyLineRatios(runs: CanvasTextRun[], text: string, lines: TextLine[], ratios: number[]) {
+  const changes: { start: number; ratioPct: number }[] = [];
+  // Manual rows can have independent source offsets. Walk the actual
+  // text, including any CRLF between those rows, in UTF-16 units.
+  let end = 0;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    end += lines[i].end - lines[i].start;
+    if (ratios[i] !== ratios[i + 1]) {
+      let start = end;
+      while (start && text[start - 1] === " ") start--;
+      changes.push({ start, ratioPct: ratios[i + 1] });
+    }
+    if (text[end] === "\r") end++;
+    if (text[end] === "\n") end++;
+  }
+  let offset = 0, index = 0, ratio = ratios[0];
+  for (const run of runs) {
+    const first = run.text.search(/[가-힣]/u);
+    if (first >= 0) {
+      while (changes[index]?.start <= offset + first) ratio = changes[index++].ratioPct;
+      run.hwpxHangulRatioPct = ratio;
+      while (changes[index]?.start < offset + run.text.length) {
+        const change = changes[index++];
+        ratio = change.ratioPct;
+        (run.hwpxHangulRatioChanges ??= []).push({ start: change.start - offset, ratioPct: ratio });
+      }
+    }
+    offset += run.text.length;
+  }
+}
+
+/** Prefer a single editable HWPX scale for lines that can reflow
  * together. A page cut removes the constraint imposed by the next word. */
 export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[]) {
   if (lines.length < 2 || !lines.some((l, i) => i + 1 < lines.length && l.hangulFit?.next)) return;
@@ -320,21 +362,44 @@ export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[]) {
   if (runs.some(r => r.inlinePicture || r.listTabWidthPt || r.letterSpacingPt || (r.fontSizePt ?? 10) !== size ||
       hangulFont(r.fontFamily)?.face !== "맑은 고딕" ||
       hangulFont(r.eastAsiaFontFamily ?? r.fontFamily)?.face !== "맑은 고딕")) return;
-  let min = 100, max = 105;
+  const caps: number[] = [];
+  let min = 100, max = maxHangulRatio;
   for (const [i, line] of lines.entries()) {
     if (!line.hangulFit) return;
     const { width, syllables, fixedEm, next } = line.hangulFit;
     // A whole word must still overflow, but every existing line must fit.
     // Viewer scales Hangul syllables independently of ordinary spaces.
     const room = (width + 1e-6) / size - fixedEm;
-    if (syllables) max = Math.min(max, Math.floor(100 * room / (viewerSyllableEm * syllables)));
+    const cap = syllables ? Math.floor(100 * room / (viewerSyllableEm * syllables)) : maxHangulRatio;
+    caps.push(Math.min(maxHangulRatio, cap));
+    max = Math.min(max, cap);
     if (next && i + 1 < lines.length) {
       const extended = viewerSyllableEm * (syllables + next.syllables);
       min = Math.max(min, Math.floor(100 * (room - next.gapEm) / extended) + 1);
     }
   }
-  if (min <= 100 || min > max) return;
-  const preferred = hangulRatio(runs.map(r => r.text).join(""), true);
+  if (min <= 100 || min > maxHangulRatio || max < 100) return;
+  const text = runs.map(r => r.text).join("");
+  if (min > max) {
+    // A tight line may only have room for the nominal syllable width.
+    // The next word uses the NEXT line's scale even when pulled back.
+    const ratios = caps.map(cap => cap < min ? Math.min(103, cap) : min);
+    for (let i = 0; i + 1 < lines.length; i++) {
+      const { syllables, fixedEm, next, width } = lines[i].hangulFit!;
+      if (!next) continue;
+      const spills = () => size * (fixedEm + next.gapEm + viewerSyllableEm *
+        (syllables * ratios[i] + next.syllables * ratios[i + 1]) / 100) > width + 1e-6;
+      if (spills()) continue;
+      // Raising either scale within its cap can only help adjacent
+      // boundaries. If even both caps fail, leave the paragraph alone.
+      ratios[i] = caps[i];
+      ratios[i + 1] = caps[i + 1];
+      if (!spills()) return;
+    }
+    applyLineRatios(runs, text, lines, ratios);
+    return;
+  }
+  const preferred = hangulRatio(text, true);
   if (!preferred) return;
   const ratio = Math.min(max, Math.max(min, preferred));
   for (const run of runs) if (/[가-힣]/u.test(run.text)) run.hwpxHangulRatioPct = ratio;
@@ -580,6 +645,7 @@ export function measureWordAutoLines(
   runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow", breakHangulWords = false
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length) return;
+  clearHangulFit(runs);
   if (runs.some(r => r.inlinePicture)) {
     if (target === "flow" && lines.length > 1 && runs.some(r => /[\r\n]/.test(r.text))) {
       return manualPictureLines(runs, lines, pct, breakHangulWords);
@@ -860,15 +926,31 @@ export function* wordLinePages(lines: PageLine[], firstHeight: number, fullHeigh
 export function wordRunSlicer(runs: CanvasTextRun[]) {
   let runIndex = 0;
   let runStart = 0;
+  let changeIndex = 0;
   return (from: number, to: number) => {
     const slice: CanvasTextRun[] = [];
     while (runIndex < runs.length && runStart < to) {
       const run = runs[runIndex];
       const runEnd = runStart + run.text.length;
-      if (runEnd > from) slice.push({ ...run, text: run.text.slice(Math.max(0, from - runStart), to - runStart) });
+      if (runEnd > from) {
+        const start = Math.max(0, from - runStart);
+        const fragment = { ...run, text: run.text.slice(start, to - runStart) };
+        const changes = run.hwpxHangulRatioChanges;
+        if (changes) {
+          delete fragment.hwpxHangulRatioChanges;
+          while (changes[changeIndex]?.start <= start) changeIndex++;
+          if (changeIndex) fragment.hwpxHangulRatioPct = changes[changeIndex - 1].ratioPct;
+          while (changes[changeIndex]?.start < to - runStart) {
+            const change = changes[changeIndex++];
+            (fragment.hwpxHangulRatioChanges ??= []).push({ start: change.start - start, ratioPct: change.ratioPct });
+          }
+        }
+        slice.push(fragment);
+      }
       if (runEnd > to) break;
       runStart = runEnd;
       runIndex++;
+      changeIndex = 0;
     }
     return slice;
   };
@@ -885,7 +967,7 @@ export function wordTextRange(
   // Inline rows are joined later. Only a real page boundary changes
   // which words can reflow together in the exported text box.
   if (auto?.refitHangul && kind === "page" && (first || end < lines.length)) {
-    for (const run of textRuns) delete run.hwpxHangulRatioPct;
+    clearHangulFit(textRuns);
     if (visible.some((l, i) => i + 1 < visible.length && l.punctuationWrap)) matchHangulAdvance(textRuns, true);
     else fitHangulWords(textRuns, visible);
   }

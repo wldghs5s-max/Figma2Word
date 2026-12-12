@@ -32,7 +32,7 @@ import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, word
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
+  clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
   wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordPictureLine, wordRunSlicer,
   wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";
@@ -563,7 +563,7 @@ function fitManualText(rows: InlineRow[]) {
     // break must not be counted as a space between two Korean words.
     return i && !row.index ? [{ ...span[0], text: "\n" }, ...span] : span;
   });
-  for (const run of runs) delete run.hwpxHangulRatioPct;
+  clearHangulFit(runs);
   if (!rows.some((row, i) => i > 0 && row.index)) return;
   const spaces = rows.some((row, i) => row.manual!.text.breakHangulWords ||
     (rows[i + 1]?.index && row.plainLines?.[row.index ?? 0].punctuationWrap));

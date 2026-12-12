@@ -23,6 +23,26 @@ export function hangulFont(name?: string) {
   return name ? hangulFonts.get(name.trim().toLowerCase()) : undefined;
 }
 
+/** Materialize HWPX character styles before splitting runs by script or hard break. */
+export function expandHangulRatios(runs: CanvasTextRun[]): CanvasTextRun[] {
+  if (!runs.some(r => r.hwpxHangulRatioChanges?.length)) return runs;
+  return runs.flatMap(run => {
+    const { hwpxHangulRatioChanges: changes, ...style } = run;
+    if (!changes?.length || run.inlinePicture) return [style];
+    const parts: CanvasTextRun[] = [];
+    let start = 0, ratio = run.hwpxHangulRatioPct;
+    for (const change of changes) {
+      if (change.start <= start) continue;
+      if (change.start >= run.text.length) break;
+      parts.push({ ...style, text: run.text.slice(start, change.start), hwpxHangulRatioPct: ratio });
+      start = change.start;
+      ratio = change.ratioPct;
+    }
+    parts.push({ ...style, text: run.text.slice(start), hwpxHangulRatioPct: ratio });
+    return parts;
+  });
+}
+
 // Mac Word measures Hangul at 1.30em under the localized name and
 // 1.50em under the two English names. Keep the same HWPX family.
 const localizedMyeongjo = { lineEm: 1, descentEm: 0.15 };

@@ -236,6 +236,8 @@ export interface CanvasTextRun {
   letterSpacingPt?: number;
   /** Horizontal Hangul scale for measured Word soft wraps in HWPX. */
   hwpxHangulRatioPct?: number;
+  /** Changes within this run, in UTF-16 offsets. Word retains the original run. */
+  hwpxHangulRatioChanges?: { start: number; ratioPct: number }[];
 }
 
 export interface CanvasBorder {

@@ -669,6 +669,52 @@ it.each([
   }
 });
 
+it.each([false, true])("keeps short Korean words beyond the 105 percent boundary editable (table=%s)", async table => {
+  const sentence = ["한 달 두 달 세 달 네 달 다섯 달 여섯 달 ", "일곱", " 달 여덟 달 아홉 달 열 달"];
+  const body = hangulBody([239.9, 241.45, 250, 228].map(width =>
+    hangulParagraph(sentence, '<w:ind w:right="' + (Math.round((360 - width) * 20) - (table ? 216 : 0)) + '"/>')), table);
+  const direct = await convert(body);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  for (const pages of [direct.pages, via.canvasDocument.pages]) {
+    const elements = pages[0].elements;
+    const rows = table ? elements[0].tableData!.cells.map(row => row[0].textRuns!) : elements.map(e => e.textRuns!);
+    expect(rows.map(row => row.map(r => r.text).join(""))).toEqual(Array(4).fill(sentence.join("")));
+    expect(rows.map(row => row[0].hwpxHangulRatioPct)).toEqual([106, 107, 105, undefined]);
+  }
+  const header = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/header.xml")!.async("string");
+  expect(header.match(/<hh:ratio hangul="(\d+)"/)?.[1]).toBe("100");
+  expect(header).toContain('<hh:ratio hangul="106"');
+  expect(header).toContain('<hh:ratio hangul="107"');
+  expect(direct.xml).not.toContain("<hp:lineBreak");
+});
+
+it.each([false, true])("keeps both boundaries in a hanging paragraph without splitting the Word run (table=%s)", async table => {
+  const start = "국제학술대회 참가자는 기념품수령신청서를 ";
+  const rest = "작성한 후 안내소에서 교환권을 받습니다";
+  const text = start + rest;
+  const rows = [[text], [start, rest], [start.slice(0, 7), text.slice(7)]].map(parts =>
+    hangulParagraph(parts, '<w:ind w:left="480" w:hanging="480" w:right="' + (table ? 624 : 840) + '"/>')
+      .replaceAll('w:sz w:val="24"', 'w:sz w:val="32"'));
+  const direct = await convert(hangulBody(rows, table));
+  const output = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const xml = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+  expect(xml).toContain(text);
+  expect(xml).not.toContain("<w:br");
+  const via = await new CanvasPipeline().convertDocxToHwpx(output);
+  const pkg = await JSZip.loadAsync(via.hwpxBuffer!);
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  const ratios = new Map([...header.matchAll(/<hh:charPr id="(\d+)"[^>]*>[\s\S]*?<hh:ratio hangul="(\d+)"/g)]
+    .map(m => [m[1], Number(m[2])]));
+  const section = await pkg.file("Contents/section0.xml")!.async("string");
+  expect(section).not.toContain("<hp:lineBreak");
+  const spans = [...section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t>([^<]+)<\/hp:t>/g)];
+  expect(spans.map(m => m[2]).join("")).toBe(text.repeat(3));
+  const actual = spans.flatMap(m => [...m[2]].filter(c => c !== " ").map(() => ratios.get(m[1])));
+  const expected = [...Array(19).fill(103), ...Array(17).fill(105)];
+  expect(actual).toEqual([...expected, ...expected, ...expected]);
+});
+
 it.each([false, true])("keeps a Korean word together across formatting runs with a paragraph override (table=%s)", async table => {
   // With no mid-word break the red prefix moves with the rest of 확인하시고.
   // Splitting after the third syllable would fit all of the text on two lines.

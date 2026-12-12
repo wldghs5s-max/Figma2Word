@@ -1,7 +1,7 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
-import { hangulFont, scriptFontRuns } from "../utils/scriptFonts.js";
+import { expandHangulRatios, hangulFont, scriptFontRuns } from "../utils/scriptFonts.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -1940,7 +1940,7 @@ ${paraPrEntries}
     // Word puts the bottom of the image on the text baseline. In Hancom,
     // use the measured line type to lower the text without shifting the image.
     const lowerText = alignToPicture && para.some(r => r.inlinePicture);
-    for (const { run, offset } of lineSpans(para, lowerText, boxes)) {
+    for (const { run, offset } of lineSpans(expandHangulRatios(para), lowerText, boxes)) {
       const charId = characters.id(run, offset);
       if (run.inlinePicture) {
         const pic = renderPicture(run.inlinePicture);

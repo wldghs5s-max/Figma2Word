@@ -1,7 +1,8 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import type { CanvasTextRun } from "../src/canvas/types.js";
-import { measureWordAutoLines, wordTextLines, wordTextPages, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
+import { measureWordAutoLines, wordRunSlicer, wordTextLines, wordTextPages, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
+import { expandHangulRatios } from "../src/canvas/utils/scriptFonts.js";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer, doesRunNeedEastAsiaScale } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { makeHangulWidthReport, makeScriptFontsReport, makeScriptWrapReport, makeThemeFontsReport } from "./fixtures/generalization/wordFlowReport.js";
@@ -740,13 +741,15 @@ it("moves the Korean word with its final punctuation across runs and a page boun
   expect(wordTextLines(runs, letters + 4)).toHaveLength(1);
 });
 
+const hangingText = "국제학술대회 참가자는 기념품수령신청서를 작성한 후 안내소에서 교환권을 받습니다";
 it.each([
   [14, 276, 252, 103],
-  [16, 316, 292, undefined],
-] as const)("protects an earlier line when widening a later Korean word at %spt", (fontSizePt, first, width, expected) => {
-  const text = "국제학술대회 참가자는 기념품수령신청서를 작성한 후 안내소에서 교환권을 받습니다";
-  // The first line permits at most 103%. The second needs at least
-  // 102% at 14pt, but 104% at 16pt. Never trade one bad wrap for another.
+  [16, 316, 292, 104],
+  [16, 318, 294, 105],
+] as const)("protects an earlier line when widening a later Korean word at %spt across %spt", (fontSizePt, first, width, tail) => {
+  const text = hangingText;
+  // Only the 14pt case can use a common scale. At 16pt, applying the
+  // second line's minimum to the whole paragraph overflows the first.
   for (const parts of [[text], text.split(/( )/), text.match(/.{1,3}/gu)!]) {
     const runs: CanvasTextRun[] = parts.map(text => ({ text, fontSizePt, fontFamily: "Malgun Gothic" }));
     const lines = wordTextLines(runs, width, first);
@@ -754,8 +757,49 @@ it.each([
       "국제학술대회 참가자는 기념품수령신청서를", "작성한 후 안내소에서 교환권을", "받습니다",
     ]);
     measureWordAutoLines(runs, lines, 120, "flow");
-    expect(runs.filter(r => r.text.trim()).every(r => r.hwpxHangulRatioPct === expected)).toBe(true);
+    expect(runs.map(r => r.text)).toEqual(parts);
+    const expanded = expandHangulRatios(runs);
+    expect(expanded.map(r => r.text).join("")).toBe(text);
+    expect(expanded.flatMap(r => [...r.text.trim().replaceAll(" ", "")].map(() => r.hwpxHangulRatioPct)))
+      .toEqual([...Array(19).fill(103), ...Array(17).fill(tail)]);
   }
+});
+
+it("refits widths on a new page and keeps changes relative to sliced rows across CRLF", () => {
+  const tight = "가".repeat(17) + " 가";
+  const text = [hangingText, tight, "끝"].join("\r\n");
+  const runs: CanvasTextRun[] = [{ text, fontSizePt: 16, fontFamily: "Malgun Gothic", color: "#B71212" }];
+  const lines = wordTextLines(runs, 294, 318);
+  measureWordAutoLines(runs, lines, 120, "flow");
+  const take = wordRunSlicer(runs);
+  const span = expandHangulRatios(take(lines[1].start, lines[3].end));
+  expect(span.map(r => [r.text, r.hwpxHangulRatioPct, r.color])).toEqual([
+    ["작성한 후 안내소에서 교환권을 받습니다", 105, "#B71212"], ["\r\n" + tight, 103, "#B71212"],
+  ]);
+  expect(take(lines[4].start, lines[4].end)[0].hwpxHangulRatioPct).toBe(105);
+  const pages = [...wordTextPages(runs, lines, 30, 60, false)];
+  expect(pages.map(p => p.runs[0].hwpxHangulRatioPct)).toEqual([undefined, 105, undefined]);
+  expect(pages.flatMap(p => p.runs).some(r => r.hwpxHangulRatioChanges)).toBe(false);
+});
+
+it("replaces earlier HWPX width changes when measuring the same editable run again", () => {
+  const text = [hangingText, "가".repeat(17) + " 가", "끝"].join("\r\n");
+  const runs: CanvasTextRun[] = [{ text, fontSizePt: 16, fontFamily: "Malgun Gothic" }];
+  for (const width of [294, 294, 800]) {
+    measureWordAutoLines(runs, wordTextLines(runs, width, width + 24), 120, "flow");
+    const spans = expandHangulRatios(runs);
+    expect(spans.map(r => r.text).join("")).toBe(text);
+    expect(spans.map(r => r.hwpxHangulRatioPct)).toEqual(width === 294 ? [103, 105, 103, 105] : [undefined]);
+  }
+});
+
+it("limits short-word corrections to the measured 108 percent range", () => {
+  const runs: CanvasTextRun[] = [{ text: Array(15).fill("가").join(" "), fontSizePt: 12, fontFamily: "맑은 고딕" }];
+  // The 14th word narrowly overflows in Word but would fit at 108% in Viewer.
+  const lines = wordTextLines(runs, 12 * (14 + 13 * 720 / 2048) - 0.01);
+  expect(lines[0].end).toBe(26);
+  measureWordAutoLines(runs, lines, 120, "flow");
+  expect(runs[0].hwpxHangulRatioPct).toBeUndefined();
 });
 
 it("counts all the spaces before a word when checking Viewer capacity", () => {
