@@ -1,4 +1,7 @@
-import { makeInlineBreakReport, makeInlineReport, makeInlineStoryReport, makeWordFlowReport } from "./fixtures/generalization/wordFlowReport.js";
+import {
+  makeInlineBreakReport, makeInlinePageReport, makeInlineReport, makeInlineStoryReport, makeInlineWrapReport,
+  makeWordFlowReport, makeWrappedHeaderReport,
+} from "./fixtures/generalization/wordFlowReport.js";
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
@@ -327,4 +330,90 @@ it("retains run formatting across breaks on both sides of a picture", async () =
   ]);
   expect([start, left, right, end, next].map(e => e.bounds.y)).toEqual([30, 54, 54, 78, 110]);
   expect([left.inlineRow!.id, right.inlineRow!.id]).toEqual([image.inlineRow!.id, image.inlineRow!.id]);
+});
+
+it("fits mixed Latin and Korean paragraphs to the printable width across inline pictures", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeInlineWrapReport());
+  expect(result.canvasDocument.pages).toHaveLength(1);
+  const elements = result.canvasDocument.pages[0].elements;
+  const images = elements.filter(e => e.type === "image");
+  expect(images.map(e => Math.round(e.bounds.y * 10) / 10)).toEqual([35.6, 87.6, 139.6, 191.6, 221.6, 295.6]);
+  expect(elements.at(-1)!.bounds.y).toBe(320);
+  const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+  const xml = await pkg.file("Contents/section0.xml")!.async("string");
+  const boxes = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
+  expect(boxes).toHaveLength(7);
+  expect(xml.match(/<hp:pic\b/g)).toHaveLength(6);
+  for (const box of boxes.slice(0, 6)) {
+    expect(box.match(/<hp:p\b/g)).toHaveLength(1);
+    expect(box).toMatch(/<hp:t>[^<]+<\/hp:t>[\s\S]*?<hp:pic\b[\s\S]*?treatAsChar="1"[\s\S]*?<hp:t>[^<]+<\/hp:t>/);
+  }
+});
+
+it("measures proportional glyphs, equal-width glyphs and spacing in ordinary Word flow", async () => {
+  const row = (label: string, font: string, props = "") =>
+    '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="' +
+    font + '"/><w:sz w:val="24"/>' + props + '</w:rPr><w:t>' + label + '</w:t></w:r></w:p>';
+  const { pages } = await convert(row("i".repeat(70), "Arial") + row("W".repeat(40), "Arial") +
+    row("i".repeat(51), "Courier New") + row("W".repeat(50), "Courier New") +
+    row("i".repeat(70), "Arial", '<w:spacing w:val="60"/>') + row("한".repeat(30), "Arial"));
+  expect(pages[0].elements.map(e => e.bounds.height)).toEqual([20, 40, 40, 20, 40, 20]);
+});
+
+it("flows a single wrapped paragraph across pages without duplicating text, picture runs or styles", async () => {
+  const input = await makeInlinePageReport();
+  const source = await (await JSZip.loadAsync(input)).file("word/document.xml")!.async("string");
+  const result = await new CanvasPipeline().convertDocxToHwpx(input);
+  const pages = result.canvasDocument.pages;
+  expect(pages.map(p => p.elements.filter(e => e.type === "image").length)).toEqual([4, 3, 1]);
+  const elements = pages.flatMap(p => p.elements);
+  expect(new Set(elements.map(e => e.id)).size).toBe(elements.length);
+  for (const e of elements) {
+    expect(e.bounds.y).toBeGreaterThanOrEqual(30);
+    expect(e.bounds.y + e.bounds.height).toBeLessThanOrEqual(230);
+  }
+  const runs = elements.flatMap(e => e.textRuns ?? []);
+  const original = [...source.matchAll(/<w:t\b[^>]*>([^<]*)<\/w:t>/g)].map(m => m[1]).join("");
+  expect(runs.map(r => r.text).join("")).toBe(original);
+  expect(runs.filter(r => r.fontWeight === 700).map(r => r.text).join(""))
+    .toBe(" Keep the reference sheet for review. ".repeat(8));
+  const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect([...xml.matchAll(/<hp:t>([^<]*)<\/hp:t>/g)].map(m => m[1]).join("")).toBe(original);
+  expect(xml).not.toContain("\uFFFC");
+  expect(xml.match(/<hp:pic\b/g)).toHaveLength(8);
+  expect(xml.match(/<hp:drawText\b/g)).toHaveLength(4);
+});
+
+it("keeps a text-only continuation editable as one paragraph per page before the first picture", async () => {
+  const zip = await JSZip.loadAsync(await makeInlinePageReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  let index = 0;
+  zip.file("word/document.xml", xml.replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, drawing => ++index === 8 ? drawing : ""));
+  const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const pages = result.canvasDocument.pages;
+  expect(pages.length).toBeGreaterThan(1);
+  expect(pages[0].elements.every(e => e.type === "text")).toBe(true);
+  const out = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(out.match(/<hp:pic\b/g)).toHaveLength(1);
+  expect(out.match(/<hp:drawText\b/g)).toHaveLength(pages.length + 1);
+});
+
+it("wraps header and footer pictures within margins and sizes table rows from the same glyph advances", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeWrappedHeaderReport());
+  const elements = result.canvasDocument.pages[0].elements;
+  expect(elements[0].tableData!.rowHeightsPt).toEqual([44.5, 22.5, 44.5]);
+  expect(elements[0].tableData!.cells[0][0].firstLineLeadingPt).toBeCloseTo(5.6);
+  expect(elements[1].bounds.y).toBe(221.5);
+  for (const [kind, top] of [["header", 20], ["footer", 404]] as const) {
+    const story = elements.filter(e => e.id.startsWith(kind));
+    expect(story[0].bounds.y).toBe(top);
+    expect(story.at(-1)!.bounds.y).toBe(top + 44);
+    for (const part of story.slice(0, -1)) {
+      expect(part.inlineRow?.id).toBe(story[0].inlineRow!.id);
+      expect(part.bounds.x + part.bounds.width).toBeLessThanOrEqual(390);
+    }
+  }
+  const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(xml.match(/<hp:pic\b/g)).toHaveLength(3);
+  expect(xml.match(/<hp:drawText\b/g)).toHaveLength(5);
 });

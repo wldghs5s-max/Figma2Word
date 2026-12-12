@@ -8,6 +8,61 @@ interface TextLine {
 
 const eastAsian = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Extended_Pictographic}]/u;
 
+// Rounded advance classes in thousandths of an em. Use the same estimates for
+// body, cell and picture-adjacent text without depending on host font APIs.
+function advances(groups: Record<number, string>) {
+  const map = new Map<string, number>();
+  for (const [width, chars] of Object.entries(groups)) {
+    for (const ch of chars) map.set(ch, Number(width) / 1000);
+  }
+  return map;
+}
+
+const sans = advances({
+  190: "'", 222: "ijl", 278: "ftI .,:;![]/", 333: "r()-", 500: "cksvxyzJ",
+  556: "abdeghnopquL0123456789?", 611: "FTZ", 667: "ABEKPSVXY", 722: "wCDHNRU", 778: "GOQ", 833: "mM", 944: "W",
+});
+const sansBold = advances({
+  238: "'", 278: "ijlI .,/", 333: "ft:;!()[]-", 389: "r", 500: "z", 556: "aceksvxyJ0123456789",
+  611: "bdghnopquFLTZ?", 667: "EPSVXY", 722: "ABCDHKNRU", 778: "wGOQ", 833: "M", 889: "m", 944: "W",
+});
+const serif = advances({
+  180: "'", 250: " .,", 278: "ijlt:;/", 333: "frI!()[]-", 389: "sJ", 444: "acez?", 500: "bdghknopquvxy0123456789",
+  556: "FPS", 611: "ELTZ", 667: "BCR", 722: "wADGHKNOQUVXY", 778: "m", 889: "M", 944: "W",
+});
+const serifBold = advances({
+  250: " .,", 278: "il/'", 333: "fjt:;!()[]-", 389: "sI", 444: "cerz", 500: "agovxyJ0123456789?",
+  556: "bdhknpquS", 611: "FP", 667: "BELTZ", 722: "wACDNRUVXY", 778: "GHKOQ", 833: "m", 944: "M", 1000: "W",
+});
+
+function runAdvances(run: CanvasTextRun): number | Map<string, number> | undefined {
+  const bold = (run.fontWeight ?? 400) >= 600;
+  switch (run.fontFamily?.trim().toLowerCase()) {
+    case "arial": case "helvetica": return bold ? sansBold : sans;
+    case "times new roman": case "times": return bold ? serifBold : serif;
+    case "courier new": case "courier": return 0.6;
+  }
+}
+
+function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof runAdvances>, wide: boolean) {
+  if (/^\p{M}$/u.test(ch)) return 0;
+  const em = wide ? (widths ? 1 : 1.02) : typeof widths === "number" ? widths : widths?.get(ch) ?? 0.56;
+  return Math.max(0, (run.fontSizePt || 10) * em + (run.letterSpacingPt ?? 0));
+}
+
+/** Trailing spaces stay in the text but do not consume the right edge of a wrapped line. */
+export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
+  let width = 0, visible = 0;
+  for (const run of runs) {
+    const widths = runAdvances(run);
+    for (const ch of run.text) {
+      width += advancePt(ch, run, widths, eastAsian.test(ch));
+      if (trimEnd && !/\s/u.test(ch)) visible = width;
+    }
+  }
+  return trimEnd ? visible : width;
+}
+
 export function wordLineHeight(run: CanvasTextRun): number {
   const size = run.fontSizePt ?? 10;
   if (run.lineHeightPt && run.lineHeightRule !== "auto") {
@@ -16,22 +71,33 @@ export function wordLineHeight(run: CanvasTextRun): number {
   return size * Math.max(100, run.lineHeightPct ?? 120) / 100;
 }
 
+/** An inline picture ends at the baseline and may be taller than the ordinary text ascent. */
+export function wordInlineBaseline(height: number, tallest: number) {
+  return Math.max(tallest, height * 0.8);
+}
+
 /**
  * Word distributes extra exact-line space around the baseline. Hancom starts
  * the first em at the top and uses fixed spacing only between lines.
  * Approximate ascent/descent as 4:1. Auto spacing has no fixed surplus.
  */
 export function wordFirstLineLeading(runs: CanvasTextRun[], firstLineLength: number): number | undefined {
-  let size = 0;
+  let size = 0, pictureHeight = 0;
   for (const run of runs) {
     if (firstLineLength <= 0) break;
-    if (run.inlinePicture) return;
-    if (run.text) size = Math.max(size, run.fontSizePt ?? 10);
+    if (run.inlinePicture) pictureHeight = Math.max(pictureHeight, run.inlinePicture.heightPt);
+    else if (run.text) size = Math.max(size, run.fontSizePt ?? 10);
     firstLineLength -= run.text.length;
   }
   const first = runs[0];
-  if (!size || !first?.lineHeightPt || first.lineHeightRule === "auto") return;
+  if (!first?.lineHeightPt || first.lineHeightRule === "auto") return;
   const height = first.lineHeightPt;
+  if (pictureHeight) {
+    if (first.lineHeightRule !== "exact") return;
+    const tallest = Math.max(size, pictureHeight);
+    return wordInlineBaseline(height, tallest) - tallest || undefined;
+  }
+  if (!size) return;
   const leading = first.lineHeightRule === "atLeast"
     ? Math.max(0, height - size * 1.1)
     : Math.max(0, height - size) * 0.8;
@@ -43,6 +109,7 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
   const text = runs.map(r => r.text).join("");
   const lines: TextLine[] = [];
   let runIndex = 0;
+  let widths = runs.length ? runAdvances(runs[0]) : undefined;
   let runEnd = runs[0]?.text.length ?? 0;
   let start = 0;
   let used = 0;
@@ -56,7 +123,10 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
   for (const match of text.matchAll(/\r\n|[\s\S]/gu)) {
     const ch = match[0];
     const index = match.index!;
-    while (runEnd <= index && runIndex + 1 < runs.length) runEnd += runs[++runIndex].text.length;
+    while (runEnd <= index && runIndex + 1 < runs.length) {
+      runEnd += runs[++runIndex].text.length;
+      widths = runAdvances(runs[runIndex]);
+    }
     const run = runs[runIndex];
     const size = run.fontSizePt || 10;
     let lh = wordLineHeight(run);
@@ -75,14 +145,14 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
     const wide = eastAsian.test(ch);
     const space = /^\s$/u.test(ch);
     const word = !wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch);
-    const advance = picture?.widthPt ?? (/^\p{M}$/u.test(ch) ? 0 : Math.max(0, size * (wide ? 1.02 : 0.56) + (run.letterSpacingPt ?? 0)));
+    const advance = picture?.widthPt ?? advancePt(ch, run, widths, wide);
     if (!word || !inWord) {
       wordStart = index;
       wordWidth = wordHeight = 0;
       precedingHeight = height;
     }
-    if (!space && used + advance > width && index > start) {
-      const breakAtWord = word && wordStart > start && wordWidth + advance <= width;
+    if (!space && used + advance > width + 1e-6 && index > start) {
+      const breakAtWord = word && wordStart > start && wordWidth + advance <= width + 1e-6;
       const end = breakAtWord ? wordStart : index;
       lines.push({ start, end, height: breakAtWord ? precedingHeight : height });
       start = end;
@@ -134,13 +204,11 @@ export function* wordLinePages(lines: { height: number }[], firstHeight: number,
   }
 }
 
-/** Slices retain the source run formatting. A page boundary consumes any hard break at that boundary. */
-export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
+/** Visit non-overlapping UTF-16 ranges in source order, preserving the original run styles. */
+export function wordRunSlicer(runs: CanvasTextRun[]) {
   let runIndex = 0;
   let runStart = 0;
-  for (const { first, end, height } of wordLinePages(lines, firstHeight, fullHeight, widowControl)) {
-    const from = lines[first].start;
-    const to = lines[end - 1].end;
+  return (from: number, to: number) => {
     const slice: CanvasTextRun[] = [];
     while (runIndex < runs.length && runStart < to) {
       const run = runs[runIndex];
@@ -150,6 +218,17 @@ export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHe
       runStart = runEnd;
       runIndex++;
     }
+    return slice;
+  };
+}
+
+/** Slices retain the source run formatting. A page boundary consumes any hard break at that boundary. */
+export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
+  const takeRuns = wordRunSlicer(runs);
+  for (const { first, end, height } of wordLinePages(lines, firstHeight, fullHeight, widowControl)) {
+    const from = lines[first].start;
+    const to = lines[end - 1].end;
+    const slice = takeRuns(from, to);
     yield { runs: slice, height, firstLineLeadingPt: wordFirstLineLeading(slice, lines[first].end - from) };
   }
 }

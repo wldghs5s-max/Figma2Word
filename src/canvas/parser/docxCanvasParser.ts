@@ -24,7 +24,8 @@ import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDraw
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  wordFirstLineLeading, wordLineHeight, wordLinePages, wordMinimumHeight, wordTextHeight, wordTextLines, wordTextPages,
+  wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordRunSlicer,
+  wordTextHeight, wordTextLines, wordTextPages, wordTextWidth,
 } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
@@ -226,8 +227,7 @@ function* paragraphParts(xml: string) {
 }
 
 /** Oversized fixed-line drawings need the independent boxes used for VML and floating objects. */
-function canSplitInlineLines(xml: string, style: PartialParagraphStyle): boolean {
-  if (!/<w:(?:br|cr)\b|<w:t\b[^>]*>[^<]*[\r\n]/.test(xml)) return false;
+function fitsInlineLines(xml: string, style: PartialParagraphStyle): boolean {
   if (style.lineHeightRule === "exact" && style.lineHeightPt) {
     for (const [inline] of xml.matchAll(/<wp:inline\b[^>]*>[\s\S]*?<\/wp:inline>/g)) {
       const extent = inline.match(/<wp:extent\b[^>]*>/)?.[0];
@@ -238,21 +238,106 @@ function canSplitInlineLines(xml: string, style: PartialParagraphStyle): boolean
   return true;
 }
 
-function estimateSingleLineRunWidthPt(runs: CanvasTextRun[]): number {
-  let w = 0;
-  for (const r of runs) {
-    const fs = r.fontSizePt || 10;
-    for (const ch of r.text) {
-      const code = ch.charCodeAt(0);
-      const isCjk =
-        (code >= 0x1100 && code <= 0x11ff) ||
-        (code >= 0x3130 && code <= 0x318f) ||
-        (code >= 0xac00 && code <= 0xd7a3) ||
-        (code >= 0x4e00 && code <= 0x9fff);
-      w += isCjk ? fs * 1.02 : fs * 0.56;
+function hasManualLines(xml: string) {
+  return /<w:(?:br|cr)\b|<w:t\b[^>]*>[^<]*[\r\n]/.test(xml);
+}
+
+/** Measure the text and pictures as a continuous stream, then recover the original objects. */
+function wrapInlineRow(parts: CanvasElement[], width: number): CanvasElement[][] | undefined {
+  const text = parts.find(p => p.type === "text");
+  const format = text?.textRuns?.[0];
+  if (!text || !format) return;
+  const pictures: CanvasElement[] = [];
+  const exact = format.lineHeightRule === "exact" ? format.lineHeightPt : undefined;
+  const runs: CanvasTextRun[] = [];
+  for (const part of parts) {
+    if (part.type === "image" && part.imageRef && !part.rotation && part.imageScaleMode !== "FIT") {
+      pictures.push(part);
+      runs.push({ ...format, text: "\uFFFC", inlinePicture: {
+        imageRef: part.imageRef, widthPt: part.bounds.width, heightPt: part.bounds.height,
+      } });
+    } else if (part.type === "text" && part.textRuns?.length) {
+      if (exact && part.textRuns.some(r => (r.fontSizePt ?? 10) > exact)) return;
+      runs.push(...part.textRuns);
+    } else {
+      return;
     }
   }
-  return w;
+
+  const lines = wordTextLines(runs, width);
+  if (!pictures.length && lines.length === 1) return;
+  const takeRuns = wordRunSlicer(runs);
+  let picture = 0;
+  let fragment = 0;
+  return lines.map(line => {
+    const row: CanvasElement[] = [];
+    let chunk: CanvasTextRun[] = [];
+    const flushText = (last = false) => {
+      if (!chunk.length) return;
+      const w = Math.min(width, Math.max(1, wordTextWidth(chunk, last)));
+      const height = chunk.reduce((h, r) => Math.max(h, wordLineHeight(r)), 0);
+      const id = fragment ? text.id + "_span_" + fragment : text.id;
+      fragment++;
+      row.push({ ...text, id, textRuns: chunk, bounds: { x: 0, y: 0, width: w, height } });
+      chunk = [];
+    };
+    for (const run of takeRuns(line.start, line.end)) {
+      if (run.inlinePicture) {
+        flushText();
+        row.push(pictures[picture++]);
+      } else {
+        chunk.push(run);
+      }
+    }
+    flushText(true);
+    return row;
+  });
+}
+
+/** Keep unsupported drawings separate and wrap only at existing object boundaries. */
+function objectRows(parts: CanvasElement[], width: number) {
+  const rows: CanvasElement[][] = [];
+  let start = 0, used = 0;
+  for (const [i, part] of parts.entries()) {
+    if (i > start && used + part.bounds.width > width) {
+      rows.push(parts.slice(start, i));
+      start = i;
+      used = 0;
+    }
+    used += part.bounds.width;
+  }
+  rows.push(parts.slice(start));
+  return rows;
+}
+
+interface InlineLayout {
+  id?: string;
+  reflow: boolean;
+  manual: boolean;
+  emptyHeight: number;
+}
+
+function* measureInlineRows(
+  parts: CanvasElement[], left: number, width: number, style: PartialParagraphStyle, layout: InlineLayout
+) {
+  if (!parts.length) {
+    if (layout.emptyHeight) yield { elements: [], height: layout.emptyHeight };
+    return;
+  }
+  const wide = layout.reflow && parts.reduce((w, e) => w + e.bounds.width, 0) >= width;
+  const wrapped = wide ? wrapInlineRow(parts, width) : undefined;
+  const rows = wrapped ?? (wide ? objectRows(parts, width) : [parts]);
+  for (const [i, elements] of rows.entries()) {
+    const id = !wrapped && i > 0 && layout.id ? layout.id + "_line_" + i : layout.id;
+    const height = layoutInlineRow(elements, left, width, style, id, layout.manual || !!wrapped);
+    // A page containing only part of this paragraph may have no pictures of its own.
+    if (wrapped && id) {
+      for (const element of elements) element.inlineRow ??= {
+        id, leftPt: left, widthPt: width, align: style.align, firstLineLeadingPt: element.firstLineLeadingPt,
+      };
+    }
+    yield { elements, height };
+  }
 }
 
 function layoutInlineRow(
@@ -275,7 +360,7 @@ function layoutInlineRow(
     x += element.bounds.width;
   }
   if (splitLines && style.lineHeightRule === "exact" && style.lineHeightPt && row.every(e => e.type === "image")) {
-    const baseline = Math.max(style.lineHeightPt * 0.8, ...row.map(e => e.bounds.height));
+    const baseline = wordInlineBaseline(style.lineHeightPt, Math.max(...row.map(e => e.bounds.height)));
     for (const image of row) image.bounds.y = baseline - image.bounds.height;
     return Math.max(baseline, style.lineHeightPt);
   }
@@ -297,7 +382,7 @@ function positionInlineRow(row: CanvasElement[], line?: CanvasElement["inlineRow
       for (const element of row) element.inlineRow = line;
       if (exact) {
         // The image rests on the baseline within the fixed line, without increasing its advance.
-        const baseline = Math.max(tallest, exact * 0.8);
+        const baseline = wordInlineBaseline(exact, tallest);
         line.firstLineLeadingPt = baseline - tallest;
         for (const e of row) if (e.type === "image") e.bounds.y = baseline - e.bounds.height;
         return exact;
@@ -893,10 +978,11 @@ export class DocxCanvasParser {
           let partIdx = 0;
           const nextPartId = () => `inline_${bIdx}_${segIdx}_${partIdx++}`;
 
-          const splitLines = !hasInlineVml && canSplitInlineLines(pStr, pStyle);
+          const fits = !hasInlineVml && fitsInlineLines(pStr, pStyle);
+          const splitLines = fits && hasManualLines(pStr);
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
           const pending: { elements: CanvasElement[]; height: number }[] | undefined =
-            splitLines && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
+            fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
               element.bounds.y += flowCursorY + before;
@@ -908,19 +994,21 @@ export class DocxCanvasParser {
             placedInline = true;
           };
           const finishRow = (emptyHeight = 0) => {
-            if (!row.length && !emptyHeight) return;
-            const height = row.length ? layoutInlineRow(row, spec.margin.left, contentW, pStyle,
-              hasInlineVml ? undefined : row[0].id, splitLines) : emptyHeight;
-            if (pending) pending.push({ elements: row, height });
-            else {
-              if (ensureVerticalSpace(before + height)) before = 0;
-              appendRow(row, height);
+            const rows = measureInlineRows(row, spec.margin.left, contentW, pStyle, {
+              id: hasInlineVml ? undefined : row[0]?.id, reflow: !!pending, manual: splitLines, emptyHeight,
+            });
+            for (const line of rows) {
+              if (pending) pending.push(line);
+              else {
+                if (ensureVerticalSpace(before + line.height)) before = 0;
+                appendRow(line.elements, line.height);
+              }
             }
             row = [];
             rowWidth = 0;
           };
           const addInline = (element: CanvasElement) => {
-            if (rowWidth + element.bounds.width > contentW) finishRow();
+            if (!pending && rowWidth + element.bounds.width > contentW) finishRow();
             row.push(element);
             rowWidth += element.bounds.width;
           };
@@ -1447,7 +1535,7 @@ export class DocxCanvasParser {
     width: number, splitLines: boolean
   ) {
     const textPart = (runs: CanvasTextRun[]) => {
-      const w = Math.min(width, Math.max(1, estimateSingleLineRunWidthPt(runs) + 4));
+      const w = Math.min(width, Math.max(1, wordTextWidth(runs) + 4));
       const element: CanvasElement = {
         id: "", type: "text", style: {}, zIndex: 0,
         bounds: { x: 0, y: 0, width: w, height: wordTextHeight(wordTextLines(runs, w)) },
@@ -1672,21 +1760,23 @@ export class DocxCanvasParser {
       }
       if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
       const row: CanvasElement[] = [];
-      const splitLines = inline && canSplitInlineLines(block.xml, style);
+      const fits = inline && fitsInlineLines(block.xml, style);
+      const splitLines = fits && hasManualLines(block.xml);
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
-        if (!row.length && !emptyHeight) return;
-        const height = row.length
-          ? layoutInlineRow(row, margin.left, width, style, `${kind}_${i}_${line++}`, splitLines)
-          : emptyHeight;
-        for (const element of row) element.bounds.y += y;
-        elements.push(...row);
+        const rows = measureInlineRows(row, margin.left, width, style, {
+          id: `${kind}_${i}_${line++}`, reflow: fits, manual: splitLines, emptyHeight,
+        });
+        for (const measured of rows) {
+          for (const element of measured.elements) element.bounds.y += y;
+          elements.push(...measured.elements);
+          y += measured.height;
+          cursor = y;
+          bottom = y;
+          previous = style;
+        }
         row.length = 0;
-        y += height;
-        cursor = y;
-        bottom = y;
-        previous = style;
       };
       for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines)) {
         if (part.kind === "drawing") {
@@ -2004,7 +2094,7 @@ export class DocxCanvasParser {
             ? { ...pStyle, ...run, text: "\uFFFC" + run.text } : run)
             : [{ ...pStyle, text: " " }];
           const lines = wordTextLines(measuredRuns, innerWidth);
-          if (pIdx === 0) firstLineLeadingPt = wordFirstLineLeading(pRuns, lines[0].end);
+          if (pIdx === 0 && pRuns.length) firstLineLeadingPt = wordFirstLineLeading(measuredRuns, lines[0].end);
           estCellTextH += spaceBeforePt + wordTextHeight(lines) + spaceAfterPt;
         }
 

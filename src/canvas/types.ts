@@ -323,7 +323,7 @@ export interface CanvasElement {
   style: CanvasStyle;
   
   // Text details
-  /** Adjacent parts of a Word line, retained separately for absolute-layout consumers. */
+  /** Word text and pictures that can reflow together up to the next hard line or page break. */
   inlineRow?: {
     id: string;
     leftPt: number;

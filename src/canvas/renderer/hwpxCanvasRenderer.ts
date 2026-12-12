@@ -20,7 +20,7 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { multiStopTexture } from "./gradientTexture.js";
 
-/** Keep text shaping and picture advances in the same Hancom paragraph. */
+/** Keep soft wraps in one editable paragraph, even on pages with only text before or after an image. */
 function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasElement> {
   for (let i = 0; i < elements.length;) {
     const first = elements[i++];
@@ -33,8 +33,7 @@ function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasElement> 
     while (i < elements.length && elements[i].inlineRow?.id === row.id) i++;
     const parts = elements.slice(start, i);
     const text = parts.find(e => e.type === "text");
-    if (!text || !parts.some(e => e.type === "image") ||
-        parts.some(e => e.type !== "text" && !(e.type === "image" && e.imageRef))) {
+    if (!text || parts.some(e => e.type !== "text" && !(e.type === "image" && e.imageRef))) {
       yield* parts;
       continue;
     }

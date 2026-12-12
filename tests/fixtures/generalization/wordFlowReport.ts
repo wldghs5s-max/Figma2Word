@@ -113,3 +113,67 @@ export function makeInlineStoryReport() {
     ],
   }] }));
 }
+
+export function makeInlineWrapReport() {
+  const samples = [
+    ["Arial", "The registration status for the north office has changed ", " Please open the document and check the revision date."],
+    ["Arial", "일정 확인 후 Project Alpha 진행 상황을 공유합니다. ", " 제출 자료와 변경 사항을 모두 확인해 주세요."],
+    ["Courier New", "A simple set of column labels and values ", " can flow into the next line automatically."],
+    ["Arial", "Fill in the list of file titles in the initial listing ", " then review it."],
+    ["Times New Roman", "The invoice was sent to the central administration office. ", " Please include the original file and receipt."],
+    ["Arial", "Before sending the final copy, please read the instructions and check the list below. ", " Save the document."],
+  ];
+  const spacing = { line: 440, lineRule: LineRuleType.EXACT, before: 0, after: 160 };
+  const children = samples.map(([font, left, right]) => new Paragraph({ spacing, children: [
+    new TextRun({ text: left, font, size: 24, color: "1F54AB" }),
+    new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } }),
+    new TextRun({ text: right, font, size: 24, color: "B71212" }),
+  ] }));
+  children.push(new Paragraph({ spacing, children: [new TextRun({ text: "End of report", font: "Arial", size: 24 })] }));
+  return Packer.toBuffer(new Document({ sections: [{ children, properties: { page: {
+    size: { width: 8400, height: 9800 }, margin: { top: 600, bottom: 600, left: 600, right: 600 },
+  } } }] }));
+}
+
+export function makeInlinePageReport() {
+  const spacing = { line: 440, lineRule: LineRuleType.EXACT, before: 0, after: 100 };
+  const children = Array.from({ length: 8 }, (_, index) => {
+    const number = String(index + 1).padStart(2, "0");
+    return [
+      new TextRun({ text: "Chapter " + number + " lists the scheduled activities and materials for the workshop ",
+        font: "Courier New", size: 24, color: "1F54AB" }),
+      new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } }),
+      new TextRun({ text: " Keep the reference sheet for review. ", font: "Courier New", size: 24,
+        bold: true, color: "B71212" }),
+    ];
+  }).flat();
+  return Packer.toBuffer(new Document({ sections: [{
+    children: [new Paragraph({ spacing, children }), new Paragraph({ spacing, text: "End" })],
+    properties: { page: { size: { width: 8400, height: 5200 },
+      margin: { top: 600, bottom: 600, left: 600, right: 600 } } },
+  }] }));
+}
+
+export function makeWrappedHeaderReport() {
+  const spacing = { line: 440, lineRule: LineRuleType.EXACT, before: 0, after: 0 };
+  const text = (label: string, color = "1F54AB") => new TextRun({ text: label, font: "Arial", size: 24, color });
+  const mixed = () => new Paragraph({ spacing, children: [
+    text("The registration status for the north office has changed "),
+    new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } }),
+    text(" Please open the document and check the revision date.", "B71212"),
+  ] });
+  const marker = (name: string) => new Paragraph({ spacing, children: [text(name, "111111")] });
+  return Packer.toBuffer(new Document({ sections: [{
+    headers: { default: new Header({ children: [mixed(), marker("Header end")] }) },
+    footers: { default: new Footer({ children: [mixed(), marker("Footer end")] }) },
+    properties: { page: { size: { width: 8400, height: 9800 },
+      margin: { top: 2200, bottom: 2200, left: 600, right: 600, header: 400, footer: 400 } } },
+    children: [
+      new Table({ width: { size: 7200, type: WidthType.DXA }, columnWidths: [7200],
+        rows: [mixed(), new Paragraph({ spacing, children: [text("Fill in the list of file titles in the initial listing before filing.")] }),
+          new Paragraph({ spacing, children: [text("WWW MMM WWW MMM WWW MMM WWW MMM WWW MMM WWW MMM")] })]
+          .map(p => new TableRow({ children: [new TableCell({ children: [p] })] })) }),
+      marker("Table end"),
+    ],
+  }] }));
+}
