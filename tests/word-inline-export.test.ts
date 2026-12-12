@@ -707,3 +707,93 @@ it("avoids estimating compressed wraps when the drawing no longer fits the line"
   expect(wordPictureLine(runs, 24, 90, lines)).toBeDefined();
   expect(wordPictureLine(runs, 24, 84, lines)).toBeUndefined();
 });
+
+async function mixedPictureRows(table: boolean, emphasisLine: number, picture: number) {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, picture, 320, table));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  // Keep the picture in the middle of the second visual line. The three
+  // larger syllables take the same space as four ordinary syllables.
+  const start = [6, 36, 66][emphasisLine];
+  const text = "가".repeat(start) + "재검토" + "나".repeat(75 - start);
+  const body = xml.replace(/<w:r>[\s\S]*?<\/w:r>/g, r => {
+    if (!r.includes("<w:t ")) return r;
+    const span = r.includes(" End") ? text.slice(44) : text.slice(0, 44);
+    return span.split(/(재검토)/).filter(Boolean).map(part => {
+      const run = r.replace(/(<w:t [^>]*>)[^<]*/, "$1" + part);
+      return part === "재검토" ? run.replaceAll('w:val="24"', 'w:val="32"') : run;
+    }).join("");
+  });
+  zip.file("word/document.xml", body);
+  return { text, ...await roundtrip(await zip.generateAsync({ type: "nodebuffer" })) };
+}
+
+it.each([false, true])("measures the large word only on its own picture paragraph line (table=%s)", async table => {
+  for (const line of [0, 1, 2]) {
+    const { text, direct, via, word, section } = await mixedPictureRows(table, line, 24);
+    const plain = 27.666;
+    const large = 36.888;
+    // Add the descent and one third of the single pitch for the
+    // largest font actually sharing the drawing's baseline.
+    const pt = line === 1 ? 16 : 12;
+    const raised = 24 + pt * (495 + 0.15 * 2724 + 1.3 * 2724 / 3) / 2048;
+    const total = plain + raised + (line === 1 ? plain : large);
+    expect(word).not.toContain("<w:br");
+    expect(word.match(/<wp:inline\b/g)).toHaveLength(3);
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(3);
+    if (table) {
+      for (const doc of [direct, via]) {
+        const data = doc.pages[0].elements[0].tableData!;
+        const auto = data.cells[0][0].paragraphLayouts![0].autoLines!;
+        expect(data.rowHeightsPt![0]).toBeCloseTo(total + 8, 1);
+        expect(auto.count).toBe(3);
+        expect(auto.heightPt).toBeCloseTo(line === 2 ? large : plain, 1);
+        expect(auto.metrics!.totalHeightPt).toBeCloseTo(total, 1);
+      }
+    } else {
+      const images = direct.pages[0].elements.filter(e => e.type === "image");
+      expect(images[0].bounds.y).toBeCloseTo(30 + (line === 0 ? large : plain), 1);
+      expect(images[1].bounds.y - images[0].bounds.y).toBeCloseTo(total + 8, 1);
+      const box = via.pages[0].elements[0];
+      expect(box.bounds.height).toBeCloseTo(total, 1);
+      expect(box.textRuns!.map(r => r.text).join("")).toBe(text);
+      expect(box.textRuns!.find(r => r.text === "재검토")?.fontSizePt).toBe(16);
+      expect(box.autoLineGapPt).toBeCloseTo(direct.pages[0].elements[0].autoLineGapPt!);
+    }
+  }
+});
+
+it("uses the larger text ascent for a small icon on a shared soft line", async () => {
+  const { direct, via } = await mixedPictureRows(false, 1, 8);
+  const picture = direct.pages[0].elements.find(e => e.type === "image")!;
+  expect(picture.bounds.y).toBeCloseTo(30 + 27.666 + 20.606 - 8, 1);
+  const box = via.pages[0].elements[0];
+  expect(box.bounds.height).toBeCloseTo(27.666 * 2 + 36.888, 1);
+  expect(box.autoLineSpacingPct).toEqual([231]);
+  expect(box.autoLineGapPt).toBeUndefined();
+});
+
+it("still measures an Arial icon as high as its em beside a taller drawing on another line", () => {
+  const text = { fontFamily: "Arial", fontSizePt: 12, text: "Order " };
+  const picture = (heightPt: number) => ({ ...text, text: "\uFFFC",
+    inlinePicture: { imageRef: "image", widthPt: 12, heightPt } });
+  const runs = [text, picture(12), text, picture(24)];
+  const lines = wordTextLines(runs, 56);
+  expect(lines).toHaveLength(2);
+  const layout = wordPictureLine(runs, 24, 160, lines);
+  expect(layout?.boxes.map(box => box.baseline)).toEqual([12, 24]);
+});
+
+it("balances the middle picture against both ends of a mixed-height paragraph", async () => {
+  const { direct, via } = await mixedPictureRows(false, 0, 24);
+  const first = direct.pages[0].elements[0];
+  const inset = first.inlineRow!.firstLineLeadingPt!;
+  const middle = inset + 16 + first.autoLineGapPt!;
+  const last = middle + 24 + first.autoLineGapPt!;
+  // Viewer can use only one interline gap for all three editable lines.
+  // Keep the middle picture and the two text tops within 1.5pt of Word.
+  const target = [5.83 - 3.6, 36.888, 36.888 + 36.21 + 4.37 - 3.6];
+  for (const [i, y] of [inset, middle, last].entries()) {
+    expect(Math.abs(target[i] - y)).toBeLessThan(1.5);
+  }
+  expect(via.pages[0].elements[0].firstLineLeadingPt).toBeCloseTo(inset, 2);
+});

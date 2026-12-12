@@ -31,7 +31,7 @@ import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, word
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  measureWordAutoLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight,
+  matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight,
   wordPictureLine, wordRunSlicer, wordTextHeight, wordTextLines, wordTextPages, wordTextWidth,
 } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
@@ -440,6 +440,13 @@ function setPageSpacing(rows: InlineRow[], first: number, end: number) {
     }
     const count = Math.min(end - i, measured.boxes.length - index);
     const metrics = measured.pageMetrics(index, index + count);
+    // When this page contains only mixed-size text, use the same Hangul
+    // widths as an ordinary text box on reimport. A drawing on another
+    // page must not widen the spaces between these words.
+    if (count < measured.boxes.length && !measured.boxes.slice(index, index + count).some(line => line.picture)) {
+      const runs = rows.slice(i, i + count).flatMap(r => r.elements.flatMap(e => e.textRuns ?? []));
+      if (runs.some(r => r.fontSizePt !== runs[0].fontSizePt)) matchHangulAdvance(runs);
+    }
     for (let j = i; j < i + count; j++) {
       for (const element of rows[j].elements) {
         if (element.inlineRow) element.inlineRow.firstLineLeadingPt = metrics.firstLeadingPt;
@@ -515,7 +522,7 @@ function layoutInlineRow(
 /** Fragments on one visual line share its height and the paragraph spacing rule. */
 function applyPictureLine(row: CanvasElement[], measured: NonNullable<ReturnType<typeof wordPictureLine>>, index = 0) {
   const { metrics } = measured.autoLines;
-  const { heightPt, baseline } = measured.boxes[index];
+  const { heightPt, baseline, extraAfterPt } = measured.boxes[index];
   for (const e of row) {
     e.bounds.y = e.type === "image" ? baseline - e.bounds.height : 0;
     if (e.type === "text") {
@@ -523,7 +530,7 @@ function applyPictureLine(row: CanvasElement[], measured: NonNullable<ReturnType
       if (measured.boxes.length === 1) e.autoLineSpacingPct = metrics.spacingPct;
     }
   }
-  return { height: heightPt, extraAfterPt: measured.extraAfterPt };
+  return { height: heightPt, extraAfterPt };
 }
 
 /** A Word inline picture rests on the text baseline. Text also needs room for descenders. */
