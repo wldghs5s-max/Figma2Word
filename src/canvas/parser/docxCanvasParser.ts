@@ -367,7 +367,7 @@ function wrapInlineRow(parts: CanvasElement[], width: number, firstWidth: number
   if (!pictures.length && lines.length === 1) return;
   const auto = format.lineHeightRule === "auto" && lines.length > 1
     ? wordPictureLine(runs, pictures.reduce((h, p) => Math.max(h, p.bounds.height), 0),
-      format.lineHeightPct ?? 120, lines.length) : undefined;
+      format.lineHeightPct ?? 120, lines) : undefined;
   const takeRuns = wordRunSlicer(runs);
   let picture = 0;
   let fragment = 0;
@@ -438,7 +438,7 @@ function* measureInlineRows(
     const lineWidth = i ? box.followingWidth : box.firstWidth;
     const x = box.x + (box.width - lineWidth);
     let advance = layoutInlineRow(elements, x, lineWidth, style, id, layout.manual || !!wrapped, rows.length === 1);
-    if (wrapped?.auto) advance = applyPictureLine(elements, wrapped.auto);
+    if (wrapped?.auto) advance = applyPictureLine(elements, wrapped.auto, i);
     // Objects use physical coordinates. The editable paragraph needs one common box across soft wraps.
     for (const element of elements) {
       if (!id || (!element.inlineRow && !wrapped)) continue;
@@ -481,9 +481,10 @@ function layoutInlineRow(
   return positionInlineRow(row, line, singleRow);
 }
 
-/** All fragments share the line box, including text-only lines in a soft wrap. */
-function applyPictureLine(row: CanvasElement[], measured: NonNullable<ReturnType<typeof wordPictureLine>>) {
-  const { heightPt, metrics } = measured.autoLines;
+/** Fragments on one visual line share its height and the paragraph spacing rule. */
+function applyPictureLine(row: CanvasElement[], measured: NonNullable<ReturnType<typeof wordPictureLine>>, index = 0) {
+  const { metrics } = measured.autoLines;
+  const heightPt = index === 0 ? measured.firstHeightPt : measured.autoLines.heightPt;
   for (const e of row) {
     e.bounds.y = e.type === "image" ? measured.baseline - e.bounds.height : 0;
     if (e.type === "text") {

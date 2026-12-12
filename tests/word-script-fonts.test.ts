@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
+import { wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer, doesRunNeedEastAsiaScale } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { makeHangulWidthReport, makeScriptFontsReport, makeScriptWrapReport, makeThemeFontsReport } from "./fixtures/generalization/wordFlowReport.js";
@@ -699,5 +700,16 @@ it("leaves native fallback in place for capitals, Hangul and unrelated Latin fac
   for (const [text, face] of [["MWW WMW MW total", "Calibri"], ["내역 확인", "Calibri"], ["Memo", "Arial"]]) {
     const { header } = await convert(await automaticBody([text], face, 240));
     expect(header).not.toContain("substFont");
+  }
+});
+
+it("uses the ASCII font slot for spaces in Korean text, including tracking and trimming", () => {
+  for (const [fontFamily, space] of [
+    ["Malgun Gothic", 3.516], ["나눔고딕", 2.8], ["Nanum Myeongjo", 2.998], ["Apple SD Gothic Neo", 2.63],
+  ] as const) {
+    const run = { text: " ", fontSizePt: 10, fontFamily, letterSpacingPt: 0.3 };
+    expect(wordTextWidth([run])).toBeCloseTo(space + 0.3, 2);
+    expect(wordTextWidth([run], true)).toBe(0);
+    expect(wordTextWidth([{ ...run, fontFamily: "Arial", eastAsiaFontFamily: fontFamily }])).toBeCloseTo(3.08);
   }
 });

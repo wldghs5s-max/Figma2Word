@@ -82,12 +82,15 @@ function runAdvances(run: CanvasTextRun) {
   // Calibri's ASCII advances don't describe the fallback face used for CJK.
   const wide = latin && latin !== calibri && latin !== calibriBold ? 1 : 1.02;
   const hangul = hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.advance ?? wide;
-  return { latin, wide, hangul };
+  // U+0020 follows the ASCII slot even beside Korean text.
+  const space = latin ? undefined : hangulFont(run.fontFamily)?.space;
+  return { latin, wide, hangul, space };
 }
 
 function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof runAdvances>, wide: boolean) {
   if (/^\p{M}$/u.test(ch)) return 0;
   const em = wide ? (/[가-힣]/u.test(ch) ? widths.hangul : widths.wide)
+    : ch === " " && widths.space ? widths.space
     : typeof widths.latin === "number" ? widths.latin : widths.latin?.get(ch) ?? 0.56;
   return Math.max(0, (run.fontSizePt || 10) * em + (run.letterSpacingPt ?? 0));
 }
@@ -235,16 +238,34 @@ function matchHangulAdvance(runs: CanvasTextRun[], inline = false) {
 
 /** An inline drawing sits on the text baseline. A Word line multiple
  * scales the text pitch, but not the part of the drawing above the font.
- * The pitch also holds over soft wraps when all lines have the same
- * font metrics and the image fits inside the normal ascent. */
-export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: number, count = 1) {
+ * For two visual lines we can preserve different heights and still
+ * express the distance between their tops with one HWPX percentage. */
+export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: number, lines?: TextLine[]) {
+  const count = lines?.length ?? 1;
   const text = scriptFontRuns(runs.filter(r => !r.inlinePicture && r.text));
   if (!text.length || !picturePt) return;
-  const { size, ascent, descent, unmeasured } = autoLineBox(text, false, "flow");
+  const { size, ascent, descent, leading, unmeasured } = autoLineBox(text, false, "flow");
   if (!ascent || unmeasured) return;
   const pitch = ascent + descent;
-  if (count > 1) {
-    if (picturePt > Math.min(ascent, size) || pct < 120) return;
+  let pictureFirst: boolean | undefined;
+  if (lines && count > 1) {
+    if (pct < 120) return;
+    // A drawing inside the em but above the ascent has no distinct
+    // taller em in Viewer. Keep its existing wrap behavior.
+    if (picturePt <= size && picturePt > ascent) return;
+    if (picturePt > size) {
+      if (count !== 2 || runs.filter(r => r.inlinePicture).length !== 1) return;
+      // Both the body stream and the cell measurement count a picture
+      // as one UTF-16 position. Cell runs keep the object out of text.
+      let offset = 0;
+      for (const run of runs) {
+        if (run.inlinePicture) break;
+        offset += run.text.length;
+      }
+      pictureFirst = offset < lines[0].end;
+      const line = lines[pictureFirst ? 0 : 1];
+      if (line.end - line.start <= 1) return;
+    }
     for (const run of text) {
       if ((run.fontSizePt ?? 10) !== size || /[\r\n]/.test(run.text)) return;
       const font = runLineMetrics(run, false, true);
@@ -260,11 +281,28 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   const baseline = Math.max(picturePt, ascent + Math.min(0, extra) * 0.8);
   const tallest = Math.max(picturePt, size);
   const firstLeadingPt = Math.max(0, baseline - tallest);
+  if (pictureFirst !== undefined) {
+    const plainHeight = pitch + extra;
+    // The HWPX picture paragraph lowers every run by 15% of the
+    // image height, including glyphs on the line without an image.
+    const plainLeading = leading - Math.min(size, 0.15 * picturePt);
+    const top = pictureFirst ? firstLeadingPt : Math.max(0, plainLeading);
+    const firstHeightPt = pictureFirst ? heightPt : plainHeight;
+    const last = pictureFirst ? plainHeight : heightPt;
+    const lastLeading = pictureFirst ? plainLeading : firstLeadingPt;
+    const distance = firstHeightPt + lastLeading - top;
+    const metrics = {
+      spacingPct: [Math.max(1, Math.round(distance * 100 / (pictureFirst ? tallest : size)))],
+      totalHeightPt: heightPt + plainHeight, firstLeadingPt: top,
+      lastTrailingPt: last - lastLeading - (pictureFirst ? size : tallest),
+    };
+    return { baseline, firstHeightPt, extraAfterPt: extra, autoLines: { count, heightPt: last, metrics } };
+  }
   const metrics = {
     spacingPct: [Math.max(1, Math.round(heightPt * 100 / tallest))],
     totalHeightPt: heightPt * count, firstLeadingPt, lastTrailingPt: heightPt - firstLeadingPt - tallest,
   };
-  return { baseline, extraAfterPt: Math.max(0, extra), autoLines: { count, heightPt, metrics } };
+  return { baseline, firstHeightPt: heightPt, extraAfterPt: Math.max(0, extra), autoLines: { count, heightPt, metrics } };
 }
 
 /** In Word the measured Korean faces use approximately 1.30 times their
@@ -277,7 +315,7 @@ export function measureWordAutoLines(
   if (!runs.length) return;
   if (runs.some(r => r.inlinePicture)) {
     const picture = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
-    return wordPictureLine(runs, picture, pct, lines.length)?.autoLines;
+    return wordPictureLine(runs, picture, pct, lines)?.autoLines;
   }
   const uniform = runs.every(r => r.fontSizePt === runs[0].fontSizePt) &&
     lines.every(line => line.height === lines[0].height);

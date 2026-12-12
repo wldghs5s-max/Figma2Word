@@ -5,19 +5,19 @@ interface WordFontMetrics {
   descentEm: number;
 }
 
-// Precomposed Hangul advance, horizontal header height and absolute
+// Precomposed Hangul and space advances, horizontal header height and absolute
 // descent in em. Keep the original spelling in Canvas for DOCX export.
-const hangulFonts = new Map<string, WordFontMetrics & { face: string; advance: number }>();
+const hangulFonts = new Map<string, WordFontMetrics & { face: string; advance: number; space: number }>();
 
-function register(face: string, advance: number, lineEm: number, descentEm: number, ...aliases: string[]) {
-  const metrics = { face, advance, lineEm, descentEm };
+function register(face: string, advance: number, space: number, lineEm: number, descentEm: number, ...aliases: string[]) {
+  const metrics = { face, advance, space, lineEm, descentEm };
   for (const name of [face, ...aliases]) hangulFonts.set(name.toLowerCase(), metrics);
 }
 
-register("맑은 고딕", 1, 2724 / 2048, 495 / 2048, "Malgun Gothic", "MalgunGothic");
-register("나눔고딕", 940 / 1000, 1150 / 1000, 230 / 1000, "Nanum Gothic", "NanumGothic");
-register("나눔명조", 973 / 1024, 1178 / 1024, 236 / 1024, "Nanum Myeongjo", "NanumMyeongjo");
-register("Apple SD 산돌고딕 Neo", 865 / 1000, 1200 / 1000, 300 / 1000, "Apple SD Gothic Neo", "AppleSDGothicNeo-Regular");
+register("맑은 고딕", 1, 720 / 2048, 2724 / 2048, 495 / 2048, "Malgun Gothic", "MalgunGothic");
+register("나눔고딕", 940 / 1000, 280 / 1000, 1150 / 1000, 230 / 1000, "Nanum Gothic", "NanumGothic");
+register("나눔명조", 973 / 1024, 307 / 1024, 1178 / 1024, 236 / 1024, "Nanum Myeongjo", "NanumMyeongjo");
+register("Apple SD 산돌고딕 Neo", 865 / 1000, 263 / 1000, 1200 / 1000, 300 / 1000, "Apple SD Gothic Neo", "AppleSDGothicNeo-Regular");
 
 export function hangulFont(name?: string) {
   return name ? hangulFonts.get(name.trim().toLowerCase()) : undefined;

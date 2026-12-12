@@ -531,3 +531,53 @@ it.each([false, true])("protects a line of capitals beside a picture in a Calibr
     expect(section).toContain(caps);
   }
 });
+
+it.each([
+  ["맑은 고딕", 27.67, 36.21],
+  ["나눔고딕", 23.92, 34.81],
+] as const)("reserves only the %s line that actually carries a tall picture", async (face, plain, raised) => {
+  for (const table of [false, true]) for (const later of [false, true]) {
+    const zip = await JSZip.loadAsync(await pictureRows(face, 12, 24, 320, table));
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const prefix = "일정".repeat(later ? 19 : 9);
+    const suffix = " 확인".repeat(later ? 4 : 10);
+    zip.file("word/document.xml", xml.replace(/(<w:t xml:space="preserve">)([^<]+)<\/w:t>/g,
+      (_, tag, text) => tag + (text === " End" ? suffix : prefix) + "</w:t>"));
+    const { direct, via, word, section } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+    expect(word.match(/<wp:inline\b/g)).toHaveLength(3);
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(3);
+    expect(word).not.toContain("<w:br");
+    if (table) {
+      for (const page of [direct.pages[0], via.pages[0]]) {
+        const data = page.elements[0].tableData!;
+        const lines = data.cells[0][0].paragraphLayouts![0].autoLines!;
+        expect(lines.count).toBe(2);
+        expect(lines.heightPt).toBeCloseTo(later ? raised : plain, 1);
+        expect(lines.metrics!.totalHeightPt).toBeCloseTo(plain + raised, 1);
+        expect(data.rowHeightsPt![0]).toBeCloseTo(plain + raised + 8, 1);
+      }
+    } else {
+      const items = direct.pages[0].elements;
+      const pictures = items.filter(e => e.type === "image");
+      expect(pictures[0].bounds.y).toBeCloseTo(30 + (later ? plain : 0), 1);
+      expect(pictures[1].bounds.y - pictures[0].bounds.y).toBeCloseTo(plain + raised + 8, 1);
+      const box = via.pages[0].elements[0];
+      expect(box.bounds.height).toBeCloseTo(plain + raised, 1);
+      expect(box.textRuns!.map(r => r.text).join("")).toBe(prefix + suffix);
+      expect(box.autoLineSpacingPct).toEqual(items[0].autoLineSpacingPct);
+    }
+  }
+});
+
+it("keeps an inline image on the first line when Korean spaces fit the remaining width", async () => {
+  const phrase = "신청 내역과 담당 부서 확인 후 사업장 담당자 연락처와 접수 번호를 안내";
+  const face = "Apple SD Gothic Neo";
+  const zip = await JSZip.loadAsync(await pictureRows(face, 12, 24, 320));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("Invoice 1048", phrase).replace(" End", " 다음 주까지 확인"));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const first = direct.pages[0].elements.find(e => e.type === "image")!;
+  expect(first.bounds.y).toBe(30);
+  expect(first.bounds.x).toBeCloseTo(365.74, 1);
+  expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(60.96, 1);
+});
