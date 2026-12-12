@@ -11,6 +11,7 @@ function register(face: string, advance: number, lineEm: number, ...aliases: str
 }
 
 // Horizontal font header ascent + absolute descent + line gap, in em.
+register("맑은 고딕", 1, 2724 / 2048, "Malgun Gothic", "MalgunGothic");
 register("나눔고딕", 940 / 1000, 1150 / 1000, "Nanum Gothic", "NanumGothic");
 register("나눔명조", 973 / 1024, 1178 / 1024, "Nanum Myeongjo", "NanumMyeongjo");
 register("Apple SD 산돌고딕 Neo", 865 / 1000, 1200 / 1000, "Apple SD Gothic Neo", "AppleSDGothicNeo-Regular");

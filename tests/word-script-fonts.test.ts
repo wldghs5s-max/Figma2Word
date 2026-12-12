@@ -183,6 +183,37 @@ async function automaticTable() {
   return new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
 }
 
+it("distinguishes explicit Malgun Gothic from fallback glyphs across localized Word names", async () => {
+  for (const face of ["맑은 고딕", "Malgun Gothic", "MalgunGothic"]) {
+    const direct = await convert(await automaticBody(["보고", "업무 Memo"], face, 320));
+    const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+    const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+    expect(xml).toContain('w:eastAsia="' + face + '"');
+    for (const { pages, header } of [direct, await convert(docx)]) {
+      const [body, next] = pages[0].elements;
+      expect(next.bounds.y - body.bounds.y).toBeCloseTo(59.94, 1);
+      expect(body.autoLineSpacingPct).toEqual([231, 231]);
+      expect(header).toContain('<hh:lineSpacing type="PERCENT" value="231"');
+    }
+  }
+});
+
+it("reserves the full height of a Malgun Gothic cell including its blank manual line", async () => {
+  const pkg = await JSZip.loadAsync(await automaticTable());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g)!;
+  const row = rows[2].replaceAll("Arial", "Malgun Gothic").replaceAll("Apple SD Gothic Neo", "맑은 고딕");
+  pkg.file("word/document.xml", xml.replace(rows.join(""), row));
+  const direct = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const round = await convert(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+  for (const { pages, header, section } of [direct, round]) {
+    const grid = pages[0].elements[0].tableData!;
+    expect(grid.rowHeightsPt![0]).toBeCloseTo(67.435, 1);
+    expect(grid.cells[0][0].paragraphLayouts![0].autoLines?.metrics?.spacingPct).toEqual([173, 173, 173]);
+    expect(faces(header, section, "보고")[0].slice(0, 2)).toEqual(["맑은 고딕", "맑은 고딕"]);
+  }
+});
+
 it("measures Hangul fallback in Word body text without replacing the source font", async () => {
   for (const face of ["Arial", "Times New Roman", "Courier New", "Helvetica", "Calibri"]) {
     const direct = await convert(await automaticBody(["보고", "업무 Memo"], face, 320));
