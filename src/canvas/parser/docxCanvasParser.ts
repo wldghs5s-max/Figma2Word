@@ -17,6 +17,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellFill } from "./wordTableStyles.js";
+import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
@@ -254,7 +255,7 @@ function positionInlineRow(row: CanvasElement[]): number {
 interface WordStyleSheet {
   defaults: PartialParagraphStyle;
   styles: Map<string, PartialParagraphStyle>;
-  tables: WordTableStyles<PartialParagraphStyle & { backgroundColor?: string | null }>;
+  tables: WordTableStyles<PartialParagraphStyle & WordBorderProperties & { backgroundColor?: string | null }>;
   theme: WordThemeColors;
   defaultParagraphId?: string;
 }
@@ -320,6 +321,8 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors): WordStyleShe
     if (attrs["w:type"] === "table") {
       tables.add(styleId, body, /^(1|true|on)$/i.test(attrs["w:default"] ?? ""), xml => ({
         ...extractStyleProps(xml),
+        tableBorders: readWordBorders(xml, "tblBorders", theme),
+        cellBorders: readWordBorders(xml, "tcBorders", theme),
         ...wordCellFill(xml.match(/<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/)?.[0] ?? "", theme),
       }));
       continue;
@@ -1772,30 +1775,11 @@ export class DocxCanvasParser {
       return { trPr, before: count(trPr, "gridBefore", 0), after: count(trPr, "gridAfter", 0), cells };
     });
 
-    let defaultBorderColor = "#CBD5E1";
-    let defaultBorderWidth = 0.75;
-    const tblBordersXml = tblPrXml.match(/<w:tblBorders\b[\s\S]*?<\/w:tblBorders>/)?.[0];
-    if (tblBordersXml) {
-      const sampleBorder =
-        tblBordersXml.match(/<w:(top|insideH|left)\b[\s\S]*?>/)?.[0] || "";
-      if (sampleBorder) {
-        const bAttrs = parseXmlAttributes(sampleBorder);
-        if (bAttrs["w:val"] === "none" || bAttrs["w:val"] === "nil") {
-          defaultBorderWidth = 0;
-        } else {
-          defaultBorderColor = styleSheet.theme.resolve(bAttrs, "color") ??
-            (bAttrs["w:color"] === "auto" ? "#000000" : defaultBorderColor);
-          if (bAttrs["w:sz"]) {
-            const sz = parseInt(bAttrs["w:sz"], 10);
-            if (!isNaN(sz) && sz > 0) defaultBorderWidth = Math.max(0.5, sz / 8);
-          }
-        }
-      }
-    }
 
     const colCount = rows.reduce((n, row) => Math.max(n, row.before + row.after +
       row.cells.reduce((width, cell) => width + cell.span, 0)), rawColWidthsPt.length);
     if (colCount === 0) return null;
+    const borders = wordBorderGrid(readWordBorders(tblPrXml, "tblBorders", styleSheet.theme), rows.length, colCount, rtl);
     const cellStyleAt = styleSheet.tables.forTable(tblPrXml, rows.length, colCount);
     // Reject an unrepresentable grid before allocating rectangular occupancy arrays in the renderers.
     if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
@@ -1828,6 +1812,8 @@ export class DocxCanvasParser {
       let maxRowCellContentH = explicitRowHPt;
 
       for (const {xml: tcXml, tcPr: tcPrXml, span: colSpan} of row.cells) {
+        const inherited = cellStyleAt(r, colCursor, colSpan);
+        const edges = borders.forCell(r, colCursor, colSpan, inherited, readWordBorders(tcPrXml, "tcBorders", styleSheet.theme));
         const vMergeMatch = tcPrXml.match(/<w:vMerge\b([^>]*)\/?>/);
         const vMergeVal = vMergeMatch ? parseXmlAttributes(`<w:vMerge ${vMergeMatch[1]}>`)["w:val"] : undefined;
         const isVMergeContinue = Boolean(vMergeMatch && vMergeVal !== "restart");
@@ -1836,6 +1822,7 @@ export class DocxCanvasParser {
           (activeVMerge[colCursor]?.colSpan ?? 1) === colSpan) {
           const anchor = activeVMerge[colCursor]!;
           anchor.rowSpan = (anchor.rowSpan || 1) + 1;
+          anchor.borders!.bottom = edges.bottom;
           colCursor += colSpan;
           continue;
         }
@@ -1845,27 +1832,8 @@ export class DocxCanvasParser {
           spannedW += colWidthsPt[colCursor + dc];
         }
 
-        const cellStyle = { ...cellStyleAt(r, colCursor, colSpan), ...wordCellFill(tcPrXml, styleSheet.theme) };
-        const { backgroundColor, ...tableTextStyle } = cellStyle;
-
-        let borderColor = defaultBorderColor;
-        let borderWidth = defaultBorderWidth;
-        const tcBordersXml = tcPrXml.match(/<w:tcBorders\b[\s\S]*?<\/w:tcBorders>/)?.[0];
-        if (tcBordersXml) {
-          const tb = tcBordersXml.match(/<w:(top|bottom|left|right)\b[\s\S]*?>/)?.[0];
-          if (tb) {
-            const ba = parseXmlAttributes(tb);
-            if (ba["w:val"] === "none" || ba["w:val"] === "nil") borderWidth = 0;
-            else {
-              borderColor = styleSheet.theme.resolve(ba, "color") ??
-                (ba["w:color"] === "auto" ? "#000000" : borderColor);
-              if (ba["w:sz"]) {
-                const sz = parseInt(ba["w:sz"], 10);
-                if (!isNaN(sz) && sz > 0) borderWidth = Math.max(0.5, sz / 8);
-              }
-            }
-          }
-        }
+        const { backgroundColor, tableBorders, cellBorders, ...tableTextStyle } =
+          { ...inherited, ...wordCellFill(tcPrXml, styleSheet.theme) };
 
         const vAlignMatch = tcPrXml.match(/<w:vAlign\b[\s\S]*?>/);
         let verticalAlign: "top" | "center" | "bottom" = "top";
@@ -1915,8 +1883,7 @@ export class DocxCanvasParser {
           heightPt: neededCellH,
           innerPaddingPt: insets,
           backgroundColor: backgroundColor ?? undefined,
-          borderColor,
-          borderWidth,
+          borders: edges,
           textRuns: flatRuns,
           paragraphs: cellParagraphs.length > 1 ? cellParagraphs : undefined,
           align: cellAlign,
@@ -1937,6 +1904,7 @@ export class DocxCanvasParser {
       cells.push(rowCells);
     }
 
+    borders.finish(cells);
     // A vertically merged cell may be the only content that sets a minimum for these rows.
     for (const row of cells) {
       for (const cell of row) {
@@ -1985,7 +1953,7 @@ export class DocxCanvasParser {
       type: "table",
       bounds: { x: tableX, y: cursorY, width: tableTotalW, height: tableTotalH },
       zIndex,
-      style: { strokeColor: defaultBorderColor, strokeWidth: defaultBorderWidth },
+      style: { strokeColor: cells[0]?.[0]?.borderColor, strokeWidth: cells[0]?.[0]?.borderWidth },
       tableData,
     };
   }

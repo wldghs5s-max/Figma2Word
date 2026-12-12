@@ -229,6 +229,14 @@ export interface CanvasTextRun {
   letterSpacingPt?: number;
 }
 
+export interface CanvasBorder {
+  color: string;
+  widthPt: number;
+  style: "SOLID" | "DASH" | "DOT" | "DOUBLE_SLIM" | "NONE";
+}
+
+export type CanvasCellBorders = Record<"left" | "right" | "top" | "bottom", CanvasBorder>;
+
 export interface CanvasTableCell {
   row: number;
   col: number;
@@ -240,6 +248,8 @@ export interface CanvasTableCell {
   backgroundColor?: string;
   borderColor?: string;
   borderWidth?: number;
+  /** Explicit four-sided grid. Older IR may provide only a uniform border. */
+  borders?: CanvasCellBorders;
   textRuns: CanvasTextRun[];
   paragraphs?: CanvasTextRun[][];
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";

@@ -10,6 +10,8 @@ import {
   CanvasShadow,
   CanvasTableData,
   CanvasTableCell,
+  CanvasCellBorders,
+  ptToMm,
   CanvasBounds,
   CanvasGradient,
   canvasRotationDegrees,
@@ -97,6 +99,24 @@ export interface BorderFillEntry {
   rightBorder: { type: string; width: string; color: string };
   topBorder: { type: string; width: string; color: string };
   bottomBorder: { type: string; width: string; color: string };
+}
+
+interface BorderFillParams {
+  backgroundColor?: string;
+  fillOpacity?: number;
+  borderColor?: string;
+  borderWidthPt?: number;
+  borderStyle?: "NONE" | "SOLID" | "DASH";
+  borders?: CanvasCellBorders;
+}
+
+const borderWidthsMm = [0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 1, 1.5, 2, 3, 4, 5];
+function tableEdge(edge: CanvasCellBorders["top"]) {
+  const mm = ptToMm(edge.widthPt);
+  const width = borderWidthsMm.reduce((a, b) => Math.abs(mm - b) < Math.abs(mm - a) ? b : a);
+  const type = ["NONE", "DASH", "DOT", "DOUBLE_SLIM", "SOLID"].includes(edge.style) ? edge.style : "SOLID";
+  return { type: mm > 0 ? type : "NONE", color: "#" + cleanHex(edge.color),
+    width: (Number.isInteger(width) ? width.toFixed(1) : String(width)) + " mm" };
 }
 
 interface ParaPrEntry {
@@ -554,13 +574,7 @@ export class HwpxCanvasRenderer {
       return "1.0 mm";
     };
 
-    const getBorderFillId = (params: {
-      backgroundColor?: string;
-      fillOpacity?: number;
-      borderColor?: string;
-      borderWidthPt?: number;
-      borderStyle?: "NONE" | "SOLID" | "DASH";
-    }): number => {
+    const getBorderFillId = (params: BorderFillParams): number => {
       const hasFill = !!params.backgroundColor;
       const faceColor = hasFill ? `#${cleanHex(params.backgroundColor)}` : "none";
       const alpha = hasFill ? Math.max(0, Math.min(255, Math.round((1 - (params.fillOpacity ?? 1)) * 255))) : 0;
@@ -578,7 +592,15 @@ export class HwpxCanvasRenderer {
         color: defaultBorderColor,
       };
 
-      const key = `${faceColor}_${alpha}_${borderSide.type}_${borderSide.width}_${borderSide.color}`;
+      const edges = params.borders;
+      const sides = {
+        leftBorder: edges ? tableEdge(edges.left) : borderSide,
+        rightBorder: edges ? tableEdge(edges.right) : borderSide,
+        topBorder: edges ? tableEdge(edges.top) : borderSide,
+        bottomBorder: edges ? tableEdge(edges.bottom) : borderSide,
+      };
+      const key = edges ? JSON.stringify([faceColor, alpha, sides]) :
+        `${faceColor}_${alpha}_${borderSide.type}_${borderSide.width}_${borderSide.color}`;
       if (borderFillRegistry.has(key)) {
         return borderFillRegistry.get(key)!;
       }
@@ -588,10 +610,7 @@ export class HwpxCanvasRenderer {
         id: newId,
         faceColor,
         alpha,
-        leftBorder: { ...borderSide },
-        rightBorder: { ...borderSide },
-        topBorder: { ...borderSide },
-        bottomBorder: { ...borderSide },
+        ...sides,
       });
       return newId;
     };
@@ -811,13 +830,7 @@ ${paraPrEntries}
       lineHeightPct?: number,
       fontSizePt?: number
     ) => number,
-    getBorderFillId: (params: {
-      backgroundColor?: string;
-      fillOpacity?: number;
-      borderColor?: string;
-      borderWidthPt?: number;
-      borderStyle?: "NONE" | "SOLID" | "DASH";
-    }) => number
+    getBorderFillId: (params: BorderFillParams) => number
   ): string {
     const pageParas: string[] = [];
     let globalShapeId = 1;
@@ -949,13 +962,7 @@ ${paraPrEntries}
       lineHeightPct?: number,
       fontSizePt?: number
     ) => number,
-    getBorderFillId: (params: {
-      backgroundColor?: string;
-      fillOpacity?: number;
-      borderColor?: string;
-      borderWidthPt?: number;
-      borderStyle?: "NONE" | "SOLID" | "DASH";
-    }) => number,
+    getBorderFillId: (params: BorderFillParams) => number,
     resources?: Record<string, CanvasResource>
   ): string[] {
     const xHwpu = ptToHwpu(elem.bounds.x);
@@ -1788,13 +1795,7 @@ ${paraPrEntries}
       lineHeightPct?: number,
       fontSizePt?: number
     ) => number;
-    getBorderFillId: (params: {
-      backgroundColor?: string;
-      fillOpacity?: number;
-      borderColor?: string;
-      borderWidthPt?: number;
-      borderStyle?: "NONE" | "SOLID" | "DASH";
-    }) => number;
+    getBorderFillId: (params: BorderFillParams) => number;
   }): string {
     const td = p.tableData;
     const rowCount = td.rowCount || td.cells.length;
@@ -1833,7 +1834,8 @@ ${paraPrEntries}
       }
     }
 
-    const tableBorderFillId = p.getBorderFillId({
+    const explicitGrid = td.cells.some(row => row.some(c => c.borders));
+    const tableBorderFillId = explicitGrid ? 1 : p.getBorderFillId({
       borderColor: "#D0D5DD",
       borderWidthPt: 1,
     });
@@ -1855,6 +1857,7 @@ ${paraPrEntries}
           col: c,
           widthPt: colWidthsHwpu[c] / 100,
           heightPt: rowHeightsHwpu[r] / 100,
+          borderWidth: explicitGrid ? 0 : undefined,
           textRuns: [],
         };
 
@@ -1880,6 +1883,7 @@ ${paraPrEntries}
 
         const cellBorderFillId = p.getBorderFillId({
           backgroundColor: cell.backgroundColor,
+          borders: cell.borders,
           borderColor: cell.borderColor || "#D0D5DD",
           borderWidthPt: cell.borderWidth !== undefined ? cell.borderWidth : 1,
         });

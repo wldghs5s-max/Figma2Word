@@ -1,5 +1,6 @@
 import { parseXmlAttributes } from "./wordXml.js";
 import { WordThemeColors } from "./wordThemeColors.js";
+import type { WordBorderProperties } from "./wordTableBorders.js";
 
 export function wordCellFill(tcPr: string, theme: WordThemeColors): { backgroundColor?: string | null } {
   const shading = tcPr.match(/<w:shd\b[^>]*>/)?.[0];
@@ -29,7 +30,14 @@ interface Definition<T> {
   rules: Map<string, T>;
 }
 
-export class WordTableStyles<T extends object> {
+function merge<T extends WordBorderProperties>(base: T, override?: Partial<T>): T {
+  if (!override) return base;
+  return { ...base, ...override,
+    tableBorders: { ...base.tableBorders, ...override.tableBorders },
+    cellBorders: { ...base.cellBorders, ...override.cellBorders } };
+}
+
+export class WordTableStyles<T extends WordBorderProperties> {
   private definitions = new Map<string, Definition<T>>();
   private defaultId?: string;
 
@@ -39,7 +47,7 @@ export class WordTableStyles<T extends object> {
       rules.set(parseXmlAttributes(attrs)["w:type"], read(props));
       return "";
     });
-    rules.set("wholeTable", { ...read(base), ...rules.get("wholeTable") });
+    rules.set("wholeTable", merge(read(base), rules.get("wholeTable")));
     this.definitions.set(id, { basedOn: value(base, "basedOn"), bands: bandSizes(base), rules });
     if (isDefault) this.defaultId = id;
   }
@@ -59,7 +67,10 @@ export class WordTableStyles<T extends object> {
     const sizes: BandSizes = {};
     for (const definition of chain) {
       Object.assign(sizes, definition.bands);
-      for (const [name, props] of definition.rules) rules.set(name, { ...rules.get(name), ...props });
+      for (const [name, props] of definition.rules) {
+        const inherited = rules.get(name);
+        rules.set(name, inherited ? merge(inherited, props) : props);
+      }
     }
     Object.assign(sizes, bandSizes(tblPr));
     const attrs = parseXmlAttributes(tblPr.match(/<w:tblLook\b[^>]*>/)?.[0] ?? "");
@@ -71,8 +82,8 @@ export class WordTableStyles<T extends object> {
     const rowBand = flag("noHBand", 0x200) ? 0 : sizes.row ?? 0;
     const colBand = flag("noVBand", 0x400) ? 0 : sizes.column ?? 0;
     return (row: number, col: number, span: number): Partial<T> => {
-      const result: Partial<T> = { ...rules.get("wholeTable") };
-      const apply = (name: string) => Object.assign(result, rules.get(name));
+      let result: Partial<T> = rules.get("wholeTable") ?? {};
+      const apply = (name: string) => { result = merge<Partial<T>>(result, rules.get(name)); };
       const top = firstRow && row === 0, bottom = lastRow && row === rows - 1;
       const left = firstCol && col === 0, right = lastCol && col + span === cols;
       if (rowBand && !top && !bottom) apply(Math.floor((row - Number(firstRow)) / rowBand) % 2 ? "band2Horz" : "band1Horz");
