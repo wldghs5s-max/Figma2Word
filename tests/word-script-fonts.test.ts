@@ -1,6 +1,6 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
-import { wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
+import { wordTextLines, wordTextPages, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer, doesRunNeedEastAsiaScale } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { makeHangulWidthReport, makeScriptFontsReport, makeScriptWrapReport, makeThemeFontsReport } from "./fixtures/generalization/wordFlowReport.js";
@@ -711,5 +711,63 @@ it("uses the ASCII font slot for spaces in Korean text, including tracking and t
     expect(wordTextWidth([run])).toBeCloseTo(space + 0.3, 2);
     expect(wordTextWidth([run], true)).toBe(0);
     expect(wordTextWidth([{ ...run, fontFamily: "Arial", eastAsiaFontFamily: fontFamily }])).toBeCloseTo(3.08);
+  }
+});
+
+it.each([
+  ["Malgun Gothic", 2048, 4033, 4353, 60.75],
+  ["나눔고딕", 1000, 2180, 2180, 69.084],
+  ["Apple SD Gothic Neo", 1000, 1663, 1788, 56.532],
+] as const)("uses the %s ASCII slot for dates and mixed identifiers", (fontFamily, em, normal, bold, date) => {
+  const run = { text: "Wi.1", fontSizePt: 12, fontFamily };
+  expect(wordTextWidth([run])).toBeCloseTo(12 * normal / em, 5);
+  expect(wordTextWidth([{ ...run, fontWeight: 700 }])).toBeCloseTo(12 * bold / em, 5);
+  expect(wordTextWidth([{ ...run, text: "2026.12.13." }])).toBeCloseTo(date, 5);
+  expect(wordTextWidth([{ ...run, fontFamily: "Arial", eastAsiaFontFamily: fontFamily }]))
+    .toBeCloseTo(12 * (0.944 + 0.222 + 0.278 + 0.556), 5);
+});
+
+it("moves the Korean word with its final punctuation across runs and a page boundary", () => {
+  const font = { fontFamily: "맑은 고딕", fontSizePt: 12, lineHeightRule: "exact" as const, lineHeightPt: 16 };
+  const runs = ["신청 ", "확인", "합니다", "."].map((text, i) => ({ ...font, text, color: i ? "#B71212" : "#1F54AB" }));
+  const story = runs.map(r => r.text).join("");
+  const letters = 7 * 12 + 12 * 720 / 2048;
+  const lines = wordTextLines(runs, letters + 1);
+  expect(lines.map(l => story.slice(l.start, l.end))).toEqual(["신청 ", "확인합니다."]);
+  const pages = [...wordTextPages(runs, lines, 16, 16, false)];
+  expect(pages.map(p => p.runs.map(r => r.text).join(""))).toEqual(["신청 ", "확인합니다."]);
+  expect(wordTextLines(runs, letters + 4)).toHaveLength(1);
+});
+
+it("keeps the opening and closing brackets with a Korean word when the group fits a fresh line", () => {
+  const text = "접수 (확인사항) [등록완료]";
+  const lines = wordTextLines([{ text, fontFamily: "맑은 고딕", fontSizePt: 12 }], 82);
+  expect(lines.map(l => text.slice(l.start, l.end))).toEqual(["접수 ", "(확인사항) ", "[등록완료]"]);
+});
+
+it("keeps a final syllable with its stop even when Word permits syllable breaks", () => {
+  const font = { fontFamily: "맑은 고딕", fontSizePt: 12 };
+  for (const mark of [".", ",", "?", "!", ")", "]"]) {
+    const text = "신청 확인합니다" + mark;
+    const runs = [text.slice(0, -1), mark].map(text => ({ ...font, text }));
+    const lines = wordTextLines(runs, 89, 89, true);
+    expect(lines.map(l => text.slice(l.start, l.end))).toEqual(["신청 확인합니", "다" + mark]);
+  }
+});
+
+it("keeps a stop with the last syllable of a long word and measures each line's own runs", () => {
+  const font = { fontFamily: "맑은 고딕", lineHeightRule: "exact" as const, fontSizePt: 12 };
+  const runs = ["가가가가가", "나", "."].map((text, i) => ({ ...font, text, lineHeightPt: i === 1 ? 24 : 16 }));
+  const text = runs.map(r => r.text).join("");
+  const lines = wordTextLines(runs, 37);
+  expect(lines.map(l => [text.slice(l.start, l.end), l.height])).toEqual([["가가가", 16], ["가가", 16], ["나.", 24]]);
+  expect(wordTextLines(runs, 10).map(l => text.slice(l.start, l.end)).join("")).toBe(text);
+});
+
+it("does not squeeze Korean text based on an estimated advance", () => {
+  for (const [fontFamily, eastAsiaFontFamily] of [["Unknown", "맑은 고딕"], ["나눔명조", "나눔명조"]]) {
+    const runs = [{ text: "ACME 123 가.", fontFamily, eastAsiaFontFamily, fontSizePt: 12 }];
+    const lines = wordTextLines(runs, wordTextWidth(runs) + 0.1);
+    expect(lines[0].fitSingleLine).toBeUndefined();
   }
 });

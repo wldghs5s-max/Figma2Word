@@ -343,6 +343,7 @@ function measurePictureParagraph(
   return {
     paragraphIndent: measuredIndent(inset, lines),
     multiline: lines.length > 1,
+    hwpxFitSingleLine: autoLines?.metrics && lines[0].fitSingleLine,
     breakHangulWords: split,
     singleLineOffsetPt: measuredFixed && lines.length === 1 ? firstLineLeadingPt ?? 0 : undefined,
     autoLines,
@@ -1636,6 +1637,7 @@ export class DocxCanvasParser {
     let autoLineGapPt: number | undefined;
     let breakBeforePicture: boolean | undefined;
     let splitHangul: boolean | undefined;
+    let hwpxFitSingleLine: boolean | undefined;
     let singleLine: boolean | undefined;
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
@@ -1659,6 +1661,7 @@ export class DocxCanvasParser {
           paragraphIndent = layout.paragraphIndent;
           // Word export uses wordWrap=0 for fitted one-line shapes too.
           splitHangul = layout.multiline ? layout.breakHangulWords : undefined;
+          hwpxFitSingleLine = layout.hwpxFitSingleLine;
           firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt ?? layout.autoLines?.metrics?.firstLeadingPt;
           autoLineSpacingPct = layout.autoLines?.metrics?.spacingPct;
           autoLineGapPt = layout.autoLines?.metrics?.gapPt;
@@ -1740,6 +1743,7 @@ export class DocxCanvasParser {
       autoLineGapPt,
       breakBeforePicture,
       breakHangulWords: splitHangul,
+      hwpxFitSingleLine,
       singleLine,
       verticalAlign,
       vectorPath,
@@ -2101,6 +2105,7 @@ export class DocxCanvasParser {
         textRuns: runs,
         firstLineLeadingPt: auto?.firstLeadingPt ?? wordFirstLineLeading(runs, lines[0].end),
         autoLineSpacingPct: auto?.spacingPct,
+        hwpxFitSingleLine: auto && lines[0].fitSingleLine,
         singleLine: style.lineHeightRule === "auto" && lines.length > 1 ? false : undefined,
         paragraphAlign: style.align || "left",
         verticalAlign: "top",

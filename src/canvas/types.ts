@@ -387,6 +387,8 @@ export interface CanvasElement {
   firstLineLeadingPt?: number;
   /** HWPX percentages for hard lines of a Word paragraph. The source runs keep Word's own multiple. */
   autoLineSpacingPct?: number[];
+  /** Keep a measured Word line within its HWPX box at a tight closing mark. */
+  hwpxFitSingleLine?: boolean;
   /** Use a constant HWPX gap when soft lines contain pictures of varying heights. */
   autoLineGapPt?: number;
   /** The picture wraps to a new line without taking the preceding Korean word. */

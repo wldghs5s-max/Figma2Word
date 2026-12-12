@@ -13,7 +13,7 @@ async function convert(body: string, styles = "") {
     .file("word/styles.xml", "<w:styles>" + styles + "</w:styles>");
   const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
   const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
-  return { pages: result.canvasDocument.pages, xml: await pkg.file("Contents/section0.xml")!.async("string") };
+  return { canvasDocument: result.canvasDocument, pages: result.canvasDocument.pages, xml: await pkg.file("Contents/section0.xml")!.async("string") };
 }
 
 function paragraph(text: string, before = 0, after = 0, props = "", line = 18) {
@@ -580,20 +580,55 @@ it("keeps automatic spacing on wrapped header and footer pictures without a body
   }
 });
 
-function hangulParagraph(size: number, properties = "") {
+function hangulParagraph(parts: string[], properties = "") {
   const run = (text: string, color = "1F54AB") => '<w:r><w:rPr><w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/>' +
     '<w:sz w:val="24"/><w:color w:val="' + color + '"/></w:rPr><w:t xml:space="preserve">' + text + '</w:t></w:r>';
   return '<w:p><w:pPr>' + properties + '<w:spacing w:after="0" w:line="320" w:lineRule="auto"/></w:pPr>' +
-    run("가".repeat(size) + " ") + run("확인", "B71212") + run("하시고") + run(" " + "나".repeat(size)) + '</w:p>';
+    parts.map((text, i) => run(text, i === 1 ? "B71212" : undefined)).join("") + '</w:p>';
 }
+
+function hangulBody(rows: string[], table: boolean) {
+  return table ? '<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid>' +
+    rows.map(row => '<w:tr><w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr>' + row + '</w:tc></w:tr>').join("") + '</w:tbl>' : rows.join("");
+}
+
+it.each([false, true])("measures Korean sentence endings and dates without extra lines (table=%s)", async table => {
+  const visit = ["신청하신 방문 날짜와 담당자 연락처를 ", "확인합니다."];
+  const parts = [visit, visit, ["참가 신청 기간은 2026.12.11.부터 ", "시작합니다."]];
+  // Word leaves 4pt or 1pt for the final period, and 5pt after the complete date sentence.
+  // The cell already has 216 twips of horizontal padding.
+  const right = [1658, 1718, 2135];
+  const rows = parts.map((runs, i) => hangulParagraph(runs, '<w:ind w:right="' + (right[i] - (table ? 216 : 0)) + '"/>'));
+  const direct = await convert(hangulBody(rows, table));
+  const output = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const word = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+  const via = await new CanvasPipeline().convertDocxToHwpx(output);
+  const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  for (const xml of [word, direct.xml, section]) {
+    const text = xml.split(/<\/(?:w|hp):p>/).map(p =>
+      [...p.matchAll(/<(?:w|hp):t\b[^>]*>([^<]*)<\/(?:w|hp):t>/g)].map(m => m[1]).join("")).filter(Boolean);
+    expect(text).toEqual(parts.map(runs => runs.join("")));
+    expect(xml).not.toMatch(/<w:br\b|<hp:lineBreak\b/);
+  }
+  for (const pages of [direct.pages, via.canvasDocument.pages]) {
+    expect(pages).toHaveLength(1);
+    const elements = pages[0].elements;
+    const heights = table ? elements[0].tableData!.rowHeightsPt! : elements.map(e => e.bounds.height);
+    expect(heights.map(Math.round)).toEqual([28, 55, 28]);
+    const runs = table ? elements[0].tableData!.cells.map(row => row[0].textRuns!) : elements.map(e => e.textRuns!);
+    // Viewer fits the word back onto the first line unless the measured
+    // Hangul advance includes the spaces before the displaced word.
+    expect(runs.map(r => r[0].hwpxHangulRatioPct)).toEqual([undefined, 104, undefined]);
+  }
+});
 
 it.each([false, true])("keeps a Korean word together across formatting runs with a paragraph override (table=%s)", async table => {
   // With no mid-word break the red prefix moves with the rest of 확인하시고.
   // Splitting after the third syllable would fit all of the text on two lines.
   const props = ['<w:pStyle w:val="Syllables"/>', '<w:pStyle w:val="Syllables"/><w:wordWrap/>', ""];
-  const rows = props.map(p => hangulParagraph(table ? 25 : 26, p));
-  const body = table ? '<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid>' +
-    rows.map(row => '<w:tr><w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr>' + row + '</w:tc></w:tr>').join("") + '</w:tbl>' : rows.join("");
+  const size = table ? 25 : 26;
+  const parts = ["가".repeat(size) + " ", "확인", "하시고", " " + "나".repeat(size)];
+  const body = hangulBody(props.map(p => hangulParagraph(parts, p)), table);
   const styles = '<w:style w:type="paragraph" w:styleId="Syllables"><w:pPr><w:wordWrap w:val="0"/></w:pPr></w:style>';
   const zip = new JSZip().file("word/document.xml", "<w:document><w:body>" + body +
     '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>')
@@ -625,4 +660,20 @@ it.each([false, true])("keeps a Korean word together across formatting runs with
   }
   expect(word.match(/<w:wordWrap w:val="0"/g)).toHaveLength(1);
   expect(word).not.toContain("<w:br");
+});
+
+it("allows Viewer to fit a one-line Korean ending without squeezing a real soft wrap", async () => {
+  // The closing parenthesis fits by 0.112pt. A square bracket pair
+  // exceeds the same 231.1pt measure by 0.464pt.
+  const pre = "신청하신 방문 날짜와 담당자 연락처를 ";
+  const xml = ["(확인사항)", "[등록완료]"].map(word =>
+    hangulParagraph([pre, word], '<w:ind w:right="2578"/>').replaceAll("맑은 고딕", "Apple SD Gothic Neo")).join("");
+  const direct = await convert(xml);
+  const word = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(word);
+  const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  for (const result of [direct.xml, section]) {
+    expect([...result.matchAll(/<hp:subList\b[^>]*\blineWrap="(\w+)"/g)].map(m => m[1])).toEqual(["SQUEEZE", "BREAK"]);
+    expect(result).not.toContain("<hp:lineBreak");
+  }
 });

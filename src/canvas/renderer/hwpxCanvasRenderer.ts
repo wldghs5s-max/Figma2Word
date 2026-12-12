@@ -1382,7 +1382,8 @@ ${paraPrEntries}
       const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, characters, renderPicture,
         fixedLine || wrappedLeading !== undefined || measuredAuto);
 
-      const lineWrap = fixedLine && elem.singleLine && parasXml.length === 1 ? "SQUEEZE" : "BREAK";
+      const fitLine = (fixedLine && elem.singleLine) || (measuredAuto && elem.hwpxFitSingleLine);
+      const lineWrap = fitLine && parasXml.length === 1 ? "SQUEEZE" : "BREAK";
       const drawName = escapeXml(elem.name || elem.id || "");
       const cornerRadiusPt = elem.style?.cornerRadius || 0;
       const isPillOrBadge =

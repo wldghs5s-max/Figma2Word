@@ -10,6 +10,8 @@ interface TextLine extends PageLine {
   start: number;
   end: number;
   wrapInsetPt?: number;
+  punctuationWrap?: boolean;
+  fitSingleLine?: boolean;
   breakBeforePicture?: boolean;
   auto?: { size: number; spacingPct: number; leadingPt: number; hardStart: boolean };
 }
@@ -78,14 +80,77 @@ function latinAdvances(run: CanvasTextRun): number | Map<string, number> | undef
   }
 }
 
+// Printable ASCII in the Korean faces, in native design units. Word
+// looks up dates, identifiers and punctuation in the ASCII font slot.
+// Spaces and Hangul syllables are measured separately by scriptFonts.
+const malgun = advances({
+  448: ",.:;", 475: "'", 490: "|", 504: "ijl", 553: "I", 557: "`", 592: "!", 624: "()[]{}", 648: "f", 706: "t",
+  724: "r", 737: "J", 809: "\"", 811: "/", 840: "-", 870: "*", 872: "_", 887: "s", 942: "?", 946: "z", 952: "x",
+  968: "c", 983: "L", 998: "v", 1009: "y", 1021: "F", 1036: "k", 1059: "E", 1065: "a", 1093: "T", 1096: "e",
+  1112: "S", 1128: "$0123456789", 1154: "Y", 1169: "P", 1184: "nu", 1185: "h", 1193: "Z", 1195: "B", 1209: "K",
+  1227: "o", 1230: "bp", 1231: "X", 1233: "dgq", 1242: "#", 1249: "R", 1299: "V", 1300: "C", 1348: "A",
+  1435: "+<=>^~", 1437: "G", 1439: "U", 1469: "D", 1484: "H", 1508: "w", 1564: "\\", 1567: "N", 1584: "OQ",
+  1675: "&", 1713: "%", 1802: "m", 1878: "M", 1953: "W", 2006: "@",
+}, 2048);
+const malgunBold = advances({
+  536: ",.:;", 562: "il", 572: "j", 577: "'", 632: "`|", 635: "I", 662: "!", 733: "()[]{}", 763: "f", 787: "t",
+  806: "r", 847: "-", 872: "_", 882: "J", 899: "/", 926: "?", 934: "*", 946: "s", 975: "\"", 990: "z", 998: "c",
+  1049: "L", 1074: "F", 1097: "y", 1099: "v", 1103: "Ex", 1112: "a", 1126: "e", 1137: "k", 1159: "S",
+  1187: "$0123456789", 1193: "T", 1242: "Y", 1243: "h", 1245: "#", 1246: "nu", 1252: "Z", 1259: "P", 1269: "o",
+  1282: "dgq", 1283: "bp", 1305: "B", 1308: "C", 1321: "K", 1338: "X", 1339: "R", 1374: "V", 1441: "A",
+  1473: "+<=>^~", 1479: "G", 1497: "U", 1527: "D", 1564: "\\", 1576: "H", 1590: "OQ", 1629: "w", 1634: "N",
+  1755: "&", 1793: "%", 1891: "m", 1975: "M", 2005: "@", 2068: "W",
+}, 2048);
+const nanum = advances({
+  242: "I`il|", 269: "j", 303: "',.:;{}", 363: "()-J[]frt", 375: "/", 424: "!s", 430: "\"", 464: "y",
+  484: "Lcvz", 503: "F", 510: "x", 520: "k", 545: "?STZ_ae", 547: "<>", 576: "E", 577: "P",
+  606: "#$*0123456789Bbdghnopqu", 622: "R", 641: "K", 654: "+=^~", 666: "VXY", 672: "C", 727: "&ADHNU",
+  787: "OQ", 797: "G", 848: "w", 872: "@", 908: "m", 966: "\\", 969: "M", 1029: "W", 1090: "%",
+});
+const appleSD = advances({
+  203: "'", 226: ",.", 227: "ijl", 258: "!", 259: "I", 282: "|", 284: ":;", 317: "()", 323: "f", 331: "\"",
+  336: "_", 338: "/\\", 341: "[]", 346: "r", 350: "t", 357: "1", 364: "{}", 371: "*", 415: "s", 422: "J",
+  432: "-", 450: "c", 451: "?z", 459: "^", 472: "a", 477: "x", 478: "k", 482: "y", 490: "7", 492: "v", 499: "5",
+  500: "e", 504: "S`", 505: "$L", 506: "g", 512: "#", 516: "F", 523: "=", 530: "u", 533: "2~", 534: "o",
+  536: "3hn", 542: "Zq", 543: "+", 544: "T", 545: "bdp", 550: "E", 553: "P", 554: "69", 555: "4", 556: "Y",
+  570: "C", 575: "8", 576: ">", 577: "<", 578: "R", 584: "K", 586: "B", 597: "X", 600: "V", 605: "A", 625: "&",
+  630: "0", 633: "G", 650: "D", 653: "U", 666: "N", 668: "H", 684: "O", 685: "Q", 728: "w", 796: "M", 803: "m",
+  827: "%", 853: "W", 883: "@",
+});
+const appleSDBold = advances({
+  209: "'", 251: ",.", 257: "ijl", 274: ":;", 279: "!", 286: "|", 292: "I", 341: "()", 351: "_", 353: "f",
+  358: "/\\", 359: "[]", 375: "1", 376: "-", 377: "rt{}", 383: "\"", 384: "*", 435: "?", 445: "s", 449: "J",
+  469: "c", 473: "^", 479: "z", 487: "<>", 504: "`", 506: "a", 513: "+5", 515: "7", 521: "$", 523: "kx",
+  524: "y", 527: "L", 530: "#", 531: "e", 532: "Sv", 534: "=", 535: "2", 536: "3", 537: "g", 543: "F", 561: "u",
+  565: "o", 567: "hn", 568: "Z", 571: "T", 574: "E", 576: "q", 577: "69bdp", 586: "C", 587: "4", 594: "8",
+  596: "P", 598: "Y", 619: "R", 621: "B", 632: "K", 642: "V", 646: "0X", 648: "~", 650: "A", 659: "G", 661: "&",
+  680: "D", 681: "U", 696: "N", 699: "H", 714: "OQ", 770: "w", 843: "M", 844: "m", 878: "%", 902: "@", 905: "W",
+});
+
+function koreanAscii(face: string | undefined, bold: boolean) {
+  switch (face) {
+    case "맑은 고딕": return bold ? malgunBold : malgun;
+    case "나눔고딕": return nanum;
+    case "Apple SD 산돌고딕 Neo": return bold ? appleSDBold : appleSD;
+  }
+}
+
+// Restrict fitting to paragraphs whose entire width is known. A
+// fallback estimate is enough for wrapping, but not for squeezing text.
+function measuredKoreanRun(run: CanvasTextRun) {
+  return !run.inlinePicture && !run.listTabWidthPt && /^[가-힣\x20-\x7e]*$/u.test(run.text) &&
+    hangulFont(run.eastAsiaFontFamily ?? run.fontFamily) &&
+    koreanAscii(hangulFont(run.fontFamily)?.face, (run.fontWeight ?? 400) >= 600) !== undefined;
+}
+
 function runAdvances(run: CanvasTextRun) {
   const latin = latinAdvances(run);
   // Calibri's ASCII advances don't describe the fallback face used for CJK.
   const wide = latin && latin !== calibri && latin !== calibriBold ? 1 : 1.02;
   const hangul = hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.advance ?? wide;
   // U+0020 follows the ASCII slot even beside Korean text.
-  const space = latin ? undefined : hangulFont(run.fontFamily)?.space;
-  return { latin, wide, hangul, space };
+  const ascii = latin ? undefined : hangulFont(run.fontFamily);
+  return { latin: latin ?? koreanAscii(ascii?.face, (run.fontWeight ?? 400) >= 600), wide, hangul, space: ascii?.space };
 }
 
 function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof runAdvances>, wide: boolean) {
@@ -427,8 +492,11 @@ export function measureWordAutoLines(
     measured ||= box.measured;
   }
   if (!measured) return fallback;
-  if ((breakHangulWords || !uniform) && measurements.some(line => !line.auto!.hardStart)) {
-    matchHangulAdvance(runs, breakHangulWords);
+  // A single mark can carry the whole preceding word to the next line.
+  // Viewer's narrower spaces can otherwise put that word back.
+  const includeSpaces = breakHangulWords || lines.some(line => line.punctuationWrap);
+  if ((includeSpaces || !uniform) && measurements.some(line => !line.auto!.hardStart)) {
+    matchHangulAdvance(runs, includeSpaces);
   }
   if (target === "flow") lines.forEach((line, i) => Object.assign(line, measurements[i]));
   const percentages = flowSpacing(measurements);
@@ -489,14 +557,13 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
   let wordHeight = 0;
   let precedingHeight = 0;
   let inWord = false, inHangul = false;
-  // A font or color change can split one Korean word across several runs.
-  // Look ahead only on overflow, using the remaining runs' actual advances.
+  // A bracket or final punctuation can be in a separate run. Identify
+  // each space-delimited group once and measure its suffix only on overflow.
+  const hangulGroup = /[(\[]?[가-힣]+[.,!?:;)\]]*/uy;
+  const closing = /[.,!?:;)\]]/u;
+  let hangulEnd = 0;
+  let lastSyllable: { index: number; advance: number; height: number; before: number } | undefined;
   const take = wordRunSlicer(runs);
-  const fitsHangulWord = (from: number, occupied: number) => {
-    let end = from;
-    while (end < text.length && /[가-힣]/u.test(text[end])) end++;
-    return end === from || occupied + wordTextWidth(take(from, end)) <= width + 1e-6;
-  };
   for (const match of text.matchAll(/\r\n|[\s\S]/gu)) {
     const ch = match[0];
     const index = match.index!;
@@ -521,7 +588,11 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     }
     const wide = eastAsian.test(ch);
     const space = /^\s$/u.test(ch);
-    const hangul = wide && !breakHangulWords && /[가-힣]/u.test(ch);
+    if (!breakHangulWords && index > start && text[index - 1] === " ") {
+      hangulGroup.lastIndex = index;
+      if (hangulGroup.test(text)) hangulEnd = hangulGroup.lastIndex;
+    }
+    const hangul = index < hangulEnd;
     const word = hangul || (!wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch));
     const tab = ch === " " && index + ch.length === runEnd ? run.listTabWidthPt : undefined;
     const advance = tab ?? picture?.widthPt ?? advancePt(ch, run, widths, wide);
@@ -537,9 +608,15 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       // Keep a space-delimited Korean word together if it fits the next
       // measure. A longer word still needs syllable breaks to make progress.
       const breakAtWord = word && wordStart > start && wordWidth + advance <= width + 1e-6 &&
-        (!hangul || (text[wordStart - 1] === " " && fitsHangulWord(index + 1, wordWidth + advance)));
-      const end = breakAtWord ? wordStart : index;
-      const line: TextLine = { start, end, height: breakAtWord ? precedingHeight : height };
+        (!hangul || index + 1 === hangulEnd ||
+          wordWidth + advance + wordTextWidth(take(index + 1, hangulEnd)) <= width + 1e-6);
+      // Even with syllable wrapping, Word keeps the last syllable with
+      // its stop. This also covers a word too long for a whole line.
+      const pair = !breakAtWord && lastSyllable && lastSyllable.index === index - 1 &&
+        lastSyllable.index > start && lastSyllable.advance + advance <= width + 1e-6 ? lastSyllable : undefined;
+      const end = breakAtWord ? wordStart : pair?.index ?? index;
+      const line: TextLine = { start, end, height: breakAtWord ? precedingHeight : pair?.before ?? height };
+      if ((breakAtWord && hangul && closing.test(ch)) || pair) line.punctuationWrap = true;
       if (picture && /[가-힣]/u.test(text[index - 1])) line.breakBeforePicture = true;
       // Viewer rounds the advance to 0.6 em. Reserve only the smallest HWPUNIT
       // inset needed when that rounding would put the overflow glyph back on this line.
@@ -553,9 +630,12 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       }
       lines.push(line);
       start = end;
-      used = breakAtWord ? wordWidth : 0;
+      used = breakAtWord ? wordWidth : pair?.advance ?? 0;
       rounding = breakAtWord ? wordRounding : 0;
-      height = breakAtWord ? wordHeight : 0;
+      height = breakAtWord ? wordHeight : pair?.height ?? 0;
+    }
+    if (wide && /[가-힣]/u.test(ch) && closing.test(text[index + 1] ?? "")) {
+      lastSyllable = { index, advance, height: lh, before: height };
     }
     used += advance;
     rounding += loss;
@@ -566,7 +646,14 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     inWord = word;
     inHangul = hangul;
   }
-  lines.push({ start, end: text.length, height: height || emptyHeight });
+  const final: TextLine = { start, end: text.length, height: height || emptyHeight };
+  // A sub-point difference at a closing mark can add a line in Viewer
+  // even when the entire Word paragraph fits inside the first measure.
+  if (!lines.length && lastSyllable?.index === text.length - 2 && used <= firstWidth + 1e-6 &&
+      firstWidth - used < 0.5 && runs.every(measuredKoreanRun)) {
+    final.fitSingleLine = true;
+  }
+  lines.push(final);
   return lines;
 }
 
