@@ -177,3 +177,75 @@ export function makeWrappedHeaderReport() {
     ],
   }] }));
 }
+
+export function makeIndentReport() {
+  const spacing = { line: 400, lineRule: LineRuleType.EXACT, before: 0, after: 160 };
+  const text = (s: string, next = false) => new TextRun({ text: s, font: "Courier New", size: 24,
+    color: next ? "B71212" : "1F54AB", break: next ? 1 : 0 });
+  const pair = (label: string) => [text(label), text("Continuation", true)];
+  const auto = "First line and a continuation line for this paragraph of text.";
+  return Packer.toBuffer(new Document({
+    styles: { paragraphStyles: [
+      { id: "Inset", name: "Inset", paragraph: { indent: { left: 720, right: 1080, firstLine: 480 } } },
+      { id: "Derived", name: "Derived", basedOn: "Inset", paragraph: { indent: { left: 1080 } } },
+    ] },
+    sections: [{ properties: { page: { size: { width: 8400, height: 9800 },
+      margin: { top: 600, bottom: 600, left: 600, right: 600 } } }, children: [
+      new Paragraph({ spacing, indent: { left: 360, firstLine: 720 }, children: pair("First") }),
+      new Paragraph({ spacing, indent: { left: 1080, hanging: 720 }, children: pair("Hanging") }),
+      new Paragraph({ spacing, style: "Derived", children: pair("Inherited") }),
+      new Paragraph({ spacing, style: "Derived", indent: { left: 0, firstLine: 0 }, children: pair("Reset") }),
+      new Paragraph({ spacing, indent: { left: 360, firstLine: 720, right: 720 }, children: [text(auto)] }),
+      new Paragraph({ spacing, indent: { left: 1080, hanging: 720, right: 720 }, children: [text(auto)] }),
+      new Paragraph({ spacing, alignment: "right", indent: { right: 1200 }, children: pair("Right") }),
+      new Paragraph({ spacing, indent: { left: 540, right: 1800 }, children: [text("Narrow lines leave less room for these words.")] }),
+      new Paragraph({ spacing, children: [text("End")] }),
+    ] }],
+  }));
+}
+
+export function makeListIndentReport() {
+  const spacing = { line: 400, lineRule: LineRuleType.EXACT, before: 0, after: 160 };
+  const text = (s: string, next = false) => new TextRun({ text: s, font: "Arial", size: 24,
+    color: next ? "B71212" : "1F54AB", break: next ? 1 : 0 });
+  return Packer.toBuffer(new Document({
+    numbering: { config: [{ reference: "agenda", levels: [0, 1].map(level => ({
+      level, format: LevelFormat.DECIMAL, text: level ? "%1.%2" : "%1.", start: 1,
+      alignment: "left" as const, style: { paragraph: { indent: { left: (level + 1) * 720, hanging: 720 } } },
+    })) }] },
+    sections: [{ properties: { page: { size: { width: 8400, height: 9800 },
+      margin: { top: 600, bottom: 600, left: 600, right: 600 } } }, children: [
+      ...[0, 1, 1, 0, 1, 0].map(level => new Paragraph({ spacing, numbering: { reference: "agenda", level },
+        children: [text("Agenda item"), text("Continuation", true)] })),
+      new Paragraph({ spacing, numbering: { reference: "agenda", level: 0 },
+        children: [text("Agenda item with enough text to automatically continue on the following line.")] }),
+      new Paragraph({ spacing, children: [text("End")] }),
+    ] }],
+  }));
+}
+
+export function makeMixedIndentReport() {
+  const spacing = { line: 400, lineRule: LineRuleType.EXACT, before: 0, after: 160 };
+  const text = (s: string, next = false) => new TextRun({ text: s, font: "Courier New", size: 24,
+    color: next ? "B71212" : "1F54AB", break: next ? 1 : 0 });
+  const pair = (hanging: boolean, wrap: boolean) => new Paragraph({
+    spacing, indent: hanging ? { left: 1080, hanging: 720, right: 720 } : { left: 360, firstLine: 720, right: 720 },
+    children: [
+      text(hanging ? "Hanging " : "First "),
+      new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } }),
+      text(wrap ? " followed by more text to trigger automatic wrapping for this line." : " marker"),
+      text("Continuation", true),
+    ],
+  });
+  return Packer.toBuffer(new Document({ sections: [{
+    properties: { page: { size: { width: 8400, height: 9800 },
+      margin: { top: 600, bottom: 600, left: 600, right: 600 } } },
+    children: [pair(false, false), pair(true, false), pair(false, true), pair(true, true),
+      new Table({ width: { size: 7200, type: WidthType.DXA }, columnWidths: [7200],
+        rows: [false, true].map(hanging => new TableRow({
+          children: [new TableCell({ children: [pair(hanging, true)] })],
+        })) }),
+      new Paragraph({ spacing, children: [text("End")] }),
+    ],
+  }] }));
+}

@@ -11,6 +11,7 @@ import {
   CanvasTableData,
   CanvasTableCell,
   CanvasCellBorders,
+  CanvasParagraphIndent,
   ptToMm,
   CanvasBounds,
   CanvasGradient,
@@ -45,7 +46,7 @@ function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasElement> 
       if (part.type === "text") {
         for (const run of part.textRuns ?? []) runs.push(run);
       } else {
-        runs.push({ ...text.textRuns?.[0], text: "", inlinePicture: {
+        runs.push({ ...text.textRuns?.[0], text: "", listTabWidthPt: undefined, inlinePicture: {
           imageRef: part.imageRef!, widthPt: part.bounds.width, heightPt: part.bounds.height, crop: part.imageCrop,
         } });
       }
@@ -53,7 +54,7 @@ function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasElement> 
     yield {
       ...text, bounds: { x: row.leftPt, y: top, width: row.widthPt, height: bottom - top },
       zIndex: first.zIndex, textRuns: runs, paragraphAlign: row.align,
-      firstLineLeadingPt: row.firstLineLeadingPt,
+      firstLineLeadingPt: row.firstLineLeadingPt, paragraphIndent: first.paragraphIndent,
     };
   }
 }
@@ -159,10 +160,14 @@ function tableEdge(edge: CanvasCellBorders["top"]) {
 
 type ParagraphId = (
   align?: CanvasTableCell["align"], lineHeightPt?: number, lineHeightRule?: CanvasTextRun["lineHeightRule"],
-  lineHeightPct?: number, fontSizePt?: number, beforePt?: number, afterPt?: number
+  lineHeightPct?: number, fontSizePt?: number, beforePt?: number, afterPt?: number,
+  indent?: CanvasParagraphIndent, continuation?: boolean
 ) => number;
 
 interface ParaPrEntry {
+  left?: number;
+  right?: number;
+  intent?: number;
   before?: number;
   after?: number;
   id: number;
@@ -523,7 +528,9 @@ export class HwpxCanvasRenderer {
       ["JUSTIFY_PERCENT_160", 3],
     ]);
 
-    const getParaPrId: ParagraphId = (align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0) => {
+    const getParaPrId: ParagraphId = (
+      align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation
+    ) => {
       const horizontal = align === "center" ? "CENTER" : align === "right" ? "RIGHT" : align === "justify" ? "JUSTIFY" : "LEFT";
       // Viewer 13 reads paragraph space and FIXED line height in half-HWPUNITs.
       // Use even values to avoid baseline jumps with fractional point sizes.
@@ -541,12 +548,18 @@ export class HwpxCanvasRenderer {
           spacingValue = Math.max(200, ptToHwpu(lineHeightPt) * 2);
         }
       }
-      const key = `${horizontal}_${spacingType}_${spacingValue}` + (before || after ? `_${before}_${after}` : "");
+      // HWPX paragraph distances use half-HWPUNITs. Only the first hard line carries the signed indent.
+      const firstLine = indent?.firstLinePt ?? 0;
+      const left = ptToHwpu((indent?.leftPt ?? 0) + (continuation ? Math.max(0, -firstLine) : 0)) * 2;
+      const right = ptToHwpu(indent?.rightPt ?? 0) * 2;
+      const intent = continuation ? 0 : ptToHwpu(firstLine) * 2;
+      const key = `${horizontal}_${spacingType}_${spacingValue}` + (before || after ? `_${before}_${after}` : "") +
+        (left || right || intent ? `_ind_${left}_${right}_${intent}` : "");
       const prior = paraPrRegistry.get(key);
       if (prior !== undefined) return prior;
       const id = paraPrList.length;
       paraPrRegistry.set(key, id);
-      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after,
+      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after, left, right, intent,
         spacingUnit: spacingType === "PERCENT" ? "PERCENT" : "HWPUNIT" });
       return id;
     };
@@ -770,14 +783,17 @@ ${items}
     </hh:charPr>`;
     }
 
+    const tabProperties = paraPrList.some(p => (p.intent ?? 0) < 0)
+      ? `<hh:tabProperties itemCnt="2"><hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/><hh:tabPr id="1" autoTabLeft="1" autoTabRight="0"/></hh:tabProperties>
+    ` : "";
     const paraPrEntries = paraPrList
       .map(
-        (p) => `      <hh:paraPr id="${p.id}" tabPrIDRef="0" condense="0" fontLineHeight="0" snapToGrid="0" suppressLineNumbers="0" checked="0">
+        (p) => `      <hh:paraPr id="${p.id}" tabPrIDRef="${(p.intent ?? 0) < 0 ? 1 : 0}" condense="0" fontLineHeight="0" snapToGrid="0" suppressLineNumbers="0" checked="0">
         <hh:align horizontal="${p.horizontal}" vertical="BASELINE"/>
         <hh:heading type="NONE" idRef="0" level="0"/>
         <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="BREAK_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
         <hh:autoSpacing eAsianEng="0" eAsianNum="0"/>
-        <hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="${p.before ?? 0}" unit="HWPUNIT"/><hc:next value="${p.after ?? 0}" unit="HWPUNIT"/></hh:margin>
+        <hh:margin><hc:intent value="${p.intent ?? 0}" unit="HWPUNIT"/><hc:left value="${p.left ?? 0}" unit="HWPUNIT"/><hc:right value="${p.right ?? 0}" unit="HWPUNIT"/><hc:prev value="${p.before ?? 0}" unit="HWPUNIT"/><hc:next value="${p.after ?? 0}" unit="HWPUNIT"/></hh:margin>
         <hh:lineSpacing type="${p.spacingType}" value="${p.spacingValue}" unit="${p.spacingUnit}"/>
         <hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>
       </hh:paraPr>`
@@ -810,7 +826,7 @@ ${borderFillEntries}
     </hh:borderFills>
     <hh:charProperties itemCnt="${Math.max(1, charPrList.length)}">${charPrEntries}
     </hh:charProperties>
-    <hh:paraProperties itemCnt="${paraPrList.length}">
+    ${tabProperties}<hh:paraProperties itemCnt="${paraPrList.length}">
 ${paraPrEntries}
     </hh:paraProperties>
     <hh:styles itemCnt="1">
@@ -1208,12 +1224,12 @@ ${paraPrEntries}
         (r) => (r.lineHeightPt && r.lineHeightPt > 0) || r.lineHeightRule || (r.lineHeightPct && r.lineHeightPct > 0)
       );
       const maxFs = elem.textRuns.reduce((m, r) => Math.max(m, r.fontSizePt || 10), 10);
-      const paraPrId = getParaPrId(
+      const paraPrId = (line: number) => getParaPrId(
         elem.paragraphAlign,
         spacingRun?.lineHeightPt,
         spacingRun?.lineHeightRule,
         spacingRun?.lineHeightPct,
-        maxFs
+        maxFs, 0, 0, elem.paragraphIndent, line > 0
       );
 
       const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture);
@@ -1753,6 +1769,11 @@ ${paraPrEntries}
         const pic = renderPicture(run.inlinePicture);
         if (pic) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}">${pic}</hp:run>`);
       }
+      if (run.listTabWidthPt && run.text.endsWith(" ")) {
+        const tab = `<hp:tab width="${ptToHwpu(run.listTabWidthPt)}" leader="0" type="1"/>`;
+        lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}"><hp:t>${escapeXml(run.text.slice(0, -1))}${tab}</hp:t></hp:run>`);
+        continue;
+      }
       const parts = run.text.split(/\r\n|\r|\n/);
       for (const [i, part] of parts.entries()) {
         if (i) lines.push([]);
@@ -1883,7 +1904,7 @@ ${paraPrEntries}
           const paraId = (line: number, count: number) => p.getParaPrId(
             layout?.align ?? cell.align ?? "left", spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? layout?.spaceBeforePt : 0,
-            line === count - 1 ? layout?.spaceAfterPt : 0);
+            line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture));
         }
 

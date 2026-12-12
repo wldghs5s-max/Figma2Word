@@ -252,3 +252,31 @@ Mac Word와 한컴뷰어에서 합성 문서 5종을 열었다. 각 화면의 42
 재현은 tests/fixtures/generalization/wordFlowReport.ts의 makeInlineWrapReport, makeInlinePageReport, makeWrappedHeaderReport와 `npm test -- tests/word-flow-spacing.test.ts`를 사용한다. 29개 통과, 관련 16개 파일 125개 통과. 격리한 전체 시험 851→856개 통과, 2개 건너뜀, 10개 실패로 실패 이름은 기준과 같다. 실제 Figma 자료 부재 8개와 Word 자동화 격리 2개다. 엔진·웹 빌드와 타입 검사, 156개 ZIP 패키지 및 XML 1,310개를 검사했다. 기존 합성 Word 13종의 HWPX 전체 내부 파일과 합성 Figma 13종의 직접·DOCX 경유 HWPX 본문 및 헤더 XML은 기준과 동일했다.
 
 다음은 문단의 좌우 들여쓰기와 첫 줄·내어쓰기, 글머리표 뒤 탭이 줄 폭과 쪽 경계에 미치는 영향을 확인한다. 글자 종류별로 w:rFonts의 ascii와 eastAsia가 다를 때 동일 글꼴을 쓰는 문제도 남아 있다.
+
+## 2026-12-12 · 본문·표의 들여쓰기, 목록 탭과 쪽 경계
+
+기준 3153573에서 일반 문단은 왼쪽 여백만 적용했다. 번호 문단의 첫 줄과 다음 줄에는 같은 폭을 썼고 번호 뒤에는 공백 한 칸을 넣었다. 셀과 인라인 그림 문단은 들여쓰기를 반영하지 않았다. 그 결과 오른쪽 여백이 큰 문단의 줄 수가 줄고, 목록의 둘째 줄이 번호 아래에서 시작했다. 표의 높이도 달라져 다음 쪽의 본문이 앞쪽으로 이동했다.
+
+- wordIndent.ts의 wordIndentProperties와 wordIndent가 스타일, 번호 단계, 직접 지정한 좌우 여백과 첫 줄·내어쓰기를 계산한다. 값이 생략된 경우와 0으로 재지정한 경우를 구분한다. wordTextBox와 continuedIndent가 첫 줄과 이후 줄의 폭을 나누며 다음 쪽에는 첫 줄 설정을 반복하지 않는다.
+- docxCanvasParser.ts의 parseFlowParagraph, measureInlineRows, parseNativeWordTable이 같은 폭 계산을 사용한다. types.ts에 문단 여백과 번호 뒤 탭 폭을 추가했다. wordNumbering.ts의 prependListLabel이 번호를 계산하고 hwpxCanvasRenderer.ts의 getParaPrId와 renderRunParagraphs가 한글 문단 속성 및 탭을 기록한다. 번호는 편집 가능한 텍스트다. 자동 번호 갱신은 지원하지 않는다.
+- wordTextLayout.ts의 wordTextLines에 첫 줄 폭과 Courier New의 실제 글자 폭 1229/2048em을 적용했다. Word에서 12pt 41자는 295.20pt를 넘고 295.25pt 안에 들어간다. 49자는 352.85pt를 넘고 352.90pt 안에 들어간다. 360pt 폭에 50자가 한 줄에 들어간다고 가정한 기존 시험도 실측에 맞춰 수정했다. 한컴뷰어에서 글자 폭 반올림으로 줄바꿈이 사라질 때 measuredIndent가 필요한 최소 오른쪽 여백을 더한다. 이번 표본에서는 0.01~0.06pt다.
+
+Mac Word와 한컴뷰어에서 같은 합성 문서를 열고, 화면상 종이 폭을 420pt로 환산했다. 줄 시작점은 같은 색의 첫 글자 왼쪽, 그림은 색상 영역 좌상단을 사용했다. 좌표 수치는 Word 대비 평균 절대 오차다.
+
+| 검증 내용 | 수정 전 | 수정 후 | 측정 방법 | 판정 |
+|---|---:|---:|---|---|
+| 일반 문단의 줄 시작점 14곳 | 28.48pt | 0.51pt | 첫 7개 문단의 대응하는 줄, 최대 오차 1.11pt | PARTIALLY_VERIFIED |
+| 오른쪽 여백을 포함한 전체 줄 수 | 16줄 | 17줄 | Word 17줄과 일치, 끝 문구 세로 오차 21.33→1.33pt | VERIFIED |
+| 두 단계 목록의 수동 줄바꿈 뒤 6곳 | 36.77pt | 0.65pt | 번호 뒤 본문과 연속 줄의 정렬 확인 | PARTIALLY_VERIFIED |
+| 기존 5쪽 보고서의 번호 뒤 본문 3곳 | 3.87pt | 0.76pt | 2쪽 목록 확인, 표 31행과 그림 3개 유지 | PARTIALLY_VERIFIED |
+| 본문·표의 그림 6개 가로·세로 오차 | 37.13·10.37pt | 0.19·0.66pt | 글자 폭 보정 전 중간 결과의 세로 오차 3.68pt | PARTIALLY_VERIFIED |
+| 같은 문서의 연속 줄 6개 가로·세로 오차 | 37.22·21.20pt | 0.27·1.64pt | 셀 안 세로 최대 오차 4.33pt | PARTIALLY_VERIFIED |
+| 표 다음 문구가 표시되는 쪽 | 1쪽 | 2쪽 | Word와 한컴뷰어에서 둘째 쪽 첫 문구 확인 | VERIFIED |
+| 고정폭 본문 15개 및 표 16칸의 표시 줄 수 | 15·16줄 | 23·20줄 | Word 23·20줄과 일치, 테두리 0~4pt 및 여유 폭 0~0.15pt 교차 검증 | VERIFIED |
+| 한글 편집기에서 수정 후 저장·재열기 | 미실시 | 미실시 | 뷰어 표시와 패키지 검사까지 수행 | NOT_VERIFIED |
+
+재현은 tests/fixtures/generalization/wordFlowReport.ts의 makeIndentReport, makeListIndentReport, makeMixedIndentReport와 `npm test -- tests/word-flow-spacing.test.ts`를 사용한다. 해당 파일 35개와 관련 16개 파일 총 131개가 통과했다. 격리한 전체 시험은 통과 856→862개, 건너뜀 2개, 실패 10개다. 실제 Figma 자료 부재 8개와 Word 자동화 격리 2개로 실패 목록은 동일하다. 엔진·웹 빌드, 타입 검사, ZIP 212개와 XML 1,796개 검사 통과. 실측한 신규 5종의 한컴뷰어 입력과 최종 생성 파일의 압축 내부 항목이 일치했다.
+
+기존 Word 합성 문서 18종 중 16종은 HWPX의 모든 내부 파일이 일치했다. 보고서와 글꼴 표본은 헤더와 본문 XML이 변경됐으며 쪽 수, 표 행 수, 그림 수와 공백을 제외한 본문은 그대로다. 글꼴 표본의 문서 표시 영역 픽셀 차이는 0개다. 합성 Figma 13종의 직접·DOCX 경유 HWPX 본문 및 헤더 XML은 기준과 일치했다.
+
+다음은 한영 혼합 문단에서 w:rFonts의 ascii와 eastAsia를 구분할 때 글꼴과 줄바꿈이 어떻게 달라지는지 확인한다. 번호 글자색과 글꼴은 첫 본문 글자에서 상속되어 Word와 다를 수 있다. 별도 탭 위치, 내어쓰기보다 긴 번호, 본문 밖 음수 여백, 글자 단위 여백과 오른쪽에서 왼쪽으로 쓰는 문단은 추가 검증이 필요하다. 본문에 부동 그림이 섞인 경우, 고정 줄보다 큰 그림, 인라인 VML은 기존 별도 배치를 유지한다.

@@ -214,6 +214,8 @@ export interface CanvasStyle {
 
 export interface CanvasTextRun {
   text: string;
+  /** A trailing space in a list label represents a tab to the hanging indent. */
+  listTabWidthPt?: number;
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'
@@ -237,8 +239,16 @@ export interface CanvasBorder {
 
 export type CanvasCellBorders = Record<"left" | "right" | "top" | "bottom", CanvasBorder>;
 
+/** Insets from the text box. A negative first line shifts all following lines to the right. */
+export interface CanvasParagraphIndent {
+  leftPt: number;
+  rightPt: number;
+  firstLinePt: number;
+}
+
 /** Per-paragraph cell layout. Gaps are resolved once when importing the source. */
 export interface CanvasCellParagraph {
+  paragraphIndent?: CanvasParagraphIndent;
   align: "left" | "center" | "right" | "justify";
   spaceBeforePt: number;
   spaceAfterPt: number;
@@ -332,6 +342,7 @@ export interface CanvasElement {
     firstLineLeadingPt?: number;
   };
   textRuns?: CanvasTextRun[];
+  paragraphIndent?: CanvasParagraphIndent;
   paragraphAlign?: "left" | "center" | "right" | "justify";
   verticalAlign?: "top" | "center" | "bottom";
   innerPaddingPt?: CanvasPadding;

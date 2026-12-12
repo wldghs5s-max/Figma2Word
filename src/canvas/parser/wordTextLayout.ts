@@ -4,6 +4,7 @@ interface TextLine {
   start: number;
   end: number;
   height: number;
+  wrapInsetPt?: number;
 }
 
 const eastAsian = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Extended_Pictographic}]/u;
@@ -35,12 +36,17 @@ const serifBold = advances({
   556: "bdhknpquS", 611: "FP", 667: "BELTZ", 722: "wACDNRUVXY", 778: "GHKOQ", 833: "m", 944: "M", 1000: "W",
 });
 
+// Courier New uses 1229 design units per 2048-unit em. Even a fraction of a point
+// changes which word fits at the right edge of a paragraph or cell.
+const courierNew = 1229 / 2048;
+
 function runAdvances(run: CanvasTextRun): number | Map<string, number> | undefined {
   const bold = (run.fontWeight ?? 400) >= 600;
   switch (run.fontFamily?.trim().toLowerCase()) {
     case "arial": case "helvetica": return bold ? sansBold : sans;
     case "times new roman": case "times": return bold ? serifBold : serif;
-    case "courier new": case "courier": return 0.6;
+    case "courier new": return courierNew;
+    case "courier": return 0.6;
   }
 }
 
@@ -55,8 +61,10 @@ export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
   let width = 0, visible = 0;
   for (const run of runs) {
     const widths = runAdvances(run);
+    let remaining = run.text.length;
     for (const ch of run.text) {
-      width += advancePt(ch, run, widths, eastAsian.test(ch));
+      remaining -= ch.length;
+      width += !remaining && ch === " " && run.listTabWidthPt ? run.listTabWidthPt : advancePt(ch, run, widths, eastAsian.test(ch));
       if (trimEnd && !/\s/u.test(ch)) visible = width;
     }
   }
@@ -105,7 +113,7 @@ export function wordFirstLineLeading(runs: CanvasTextRun[], firstLineLength: num
 }
 
 /** Measure flow text only. Absolute Figma text retains the geometry supplied by its frame. */
-export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] {
+export function wordTextLines(runs: CanvasTextRun[], width: number, firstWidth = width): TextLine[] {
   const text = runs.map(r => r.text).join("");
   const lines: TextLine[] = [];
   let runIndex = 0;
@@ -117,6 +125,8 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
   let emptyHeight = 14;
   let wordStart = 0;
   let wordWidth = 0;
+  let rounding = 0;
+  let wordRounding = 0;
   let wordHeight = 0;
   let precedingHeight = 0;
   let inWord = false;
@@ -137,7 +147,7 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
     if (ch === "\n" || ch === "\r" || ch === "\r\n") {
       lines.push({ start, end: index, height: height || lh });
       start = index + ch.length;
-      used = height = 0;
+      used = height = rounding = 0;
       inWord = false;
       emptyHeight = lh;
       continue;
@@ -145,21 +155,39 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
     const wide = eastAsian.test(ch);
     const space = /^\s$/u.test(ch);
     const word = !wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch);
-    const advance = picture?.widthPt ?? advancePt(ch, run, widths, wide);
+    const tab = ch === " " && index + ch.length === runEnd ? run.listTabWidthPt : undefined;
+    const advance = tab ?? picture?.widthPt ?? advancePt(ch, run, widths, wide);
+    const loss = widths === courierNew && !wide && !picture && !tab && advance > 0
+      ? size * (courierNew - 0.6) : 0;
     if (!word || !inWord) {
       wordStart = index;
-      wordWidth = wordHeight = 0;
+      wordWidth = wordHeight = wordRounding = 0;
       precedingHeight = height;
     }
-    if (!space && used + advance > width + 1e-6 && index > start) {
+    const limit = lines.length ? width : firstWidth;
+    if (!space && used + advance > limit + 1e-6 && index > start) {
       const breakAtWord = word && wordStart > start && wordWidth + advance <= width + 1e-6;
       const end = breakAtWord ? wordStart : index;
-      lines.push({ start, end, height: breakAtWord ? precedingHeight : height });
+      const line: TextLine = { start, end, height: breakAtWord ? precedingHeight : height };
+      // Viewer rounds the advance to 0.6 em. Reserve only the smallest HWPUNIT
+      // inset needed when that rounding would put the overflow glyph back on this line.
+      const spare = limit - (used + advance - rounding - loss);
+      if (spare >= -1e-6) {
+        const next = text.slice(index + ch.length, index + ch.length + 2);
+        // A word that still overflows on the next glyph moves as a unit in both applications.
+        if (!breakAtWord || !/^[\p{L}\p{M}\p{N}]/u.test(next)) {
+          line.wrapInsetPt = (Math.floor(spare * 100 + 1e-6) + 1) / 100;
+        }
+      }
+      lines.push(line);
       start = end;
       used = breakAtWord ? wordWidth : 0;
+      rounding = breakAtWord ? wordRounding : 0;
       height = breakAtWord ? wordHeight : 0;
     }
     used += advance;
+    rounding += loss;
+    wordRounding += loss;
     height = Math.max(height, lh);
     wordWidth += advance;
     wordHeight = Math.max(wordHeight, lh);

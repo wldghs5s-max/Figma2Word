@@ -1,4 +1,6 @@
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { wordTextWidth } from "./wordTextLayout.js";
+import { wordIndentProperties } from "./wordIndent.js";
 import type { CanvasTextRun } from "../types.js";
 
 function tagAttributes(xml: string, name: string) {
@@ -14,7 +16,7 @@ export function wordListProperties(pPr: string) {
 
 function readLevel(xml: string) {
   const value = (name: string) => tagAttributes(xml, name)["w:val"];
-  const indent = tagAttributes(xml, "ind");
+  const indent = wordIndentProperties(xml);
   const fonts = tagAttributes(xml, "rFonts");
   return {
     start: Number(value("start") ?? 0),
@@ -23,8 +25,9 @@ function readLevel(xml: string) {
     suffix: value("suff") ?? "tab",
     restart: value("lvlRestart"),
     legal: /<w:isLgl\b/.test(xml) && !/^(0|off|false)$/.test(value("isLgl") ?? ""),
-    left: Number(indent["w:start"] ?? indent["w:left"] ?? 0),
-    hanging: Number(indent["w:hanging"] ?? 0),
+    left: indent.leftTwips ?? 0,
+    right: indent.rightTwips ?? 0,
+    hanging: -(indent.firstLineTwips ?? 0),
     font: fonts["w:ascii"] ?? fonts["w:hAnsi"],
   };
 }
@@ -57,11 +60,19 @@ export interface WordListLabel {
   fontFamily?: string;
   leftTwips: number;
   hangingTwips: number;
+  rightTwips?: number;
+  tab?: boolean;
 }
 
-export function prependListLabel(runs: CanvasTextRun[], label?: WordListLabel) {
+export function prependListLabel(runs: CanvasTextRun[], label?: WordListLabel, firstLinePt = 0) {
   if (!label?.text) return;
-  runs.unshift({ ...runs.find(run => !run.inlinePicture), text: label.text, ...(label.fontFamily && { fontFamily: label.fontFamily }) });
+  const marker: CanvasTextRun = { ...runs.find(run => !run.inlinePicture), text: label.text };
+  if (label.fontFamily) marker.fontFamily = label.fontFamily;
+  if (label.tab && firstLinePt < 0) {
+    const gap = -firstLinePt - wordTextWidth([marker], true);
+    if (gap > 0) marker.listTabWidthPt = gap;
+  }
+  runs.unshift(marker);
 }
 
 /** Numbering is shared across body blocks, including paragraphs nested in table cells. */
@@ -110,7 +121,7 @@ export class WordNumbering {
     return {
       text: (symbolBullet ? "•" : label) + (label && level.suffix !== "nothing" ? " " : ""),
       fontFamily: symbolBullet ? undefined : level.font,
-      leftTwips: level.left, hangingTwips: level.hanging,
+      leftTwips: level.left, rightTwips: level.right, hangingTwips: level.hanging, tab: level.suffix === "tab",
     };
   }
 }

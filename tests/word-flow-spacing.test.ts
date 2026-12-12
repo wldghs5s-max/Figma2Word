@@ -1,6 +1,6 @@
 import {
-  makeInlineBreakReport, makeInlinePageReport, makeInlineReport, makeInlineStoryReport, makeInlineWrapReport,
-  makeWordFlowReport, makeWrappedHeaderReport,
+  makeIndentReport, makeInlineBreakReport, makeInlinePageReport, makeInlineReport, makeInlineStoryReport,
+  makeInlineWrapReport, makeListIndentReport, makeMixedIndentReport, makeWordFlowReport, makeWrappedHeaderReport,
 } from "./fixtures/generalization/wordFlowReport.js";
 import JSZip from "jszip";
 import { expect, it } from "vitest";
@@ -355,9 +355,9 @@ it("measures proportional glyphs, equal-width glyphs and spacing in ordinary Wor
     '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="' +
     font + '"/><w:sz w:val="24"/>' + props + '</w:rPr><w:t>' + label + '</w:t></w:r></w:p>';
   const { pages } = await convert(row("i".repeat(70), "Arial") + row("W".repeat(40), "Arial") +
-    row("i".repeat(51), "Courier New") + row("W".repeat(50), "Courier New") +
+    row("i".repeat(51), "Courier New") + row("W".repeat(49), "Courier New") + row("W".repeat(50), "Courier New") +
     row("i".repeat(70), "Arial", '<w:spacing w:val="60"/>') + row("한".repeat(30), "Arial"));
-  expect(pages[0].elements.map(e => e.bounds.height)).toEqual([20, 40, 40, 20, 40, 20]);
+  expect(pages[0].elements.map(e => e.bounds.height)).toEqual([20, 40, 40, 20, 40, 40, 20]);
 });
 
 it("flows a single wrapped paragraph across pages without duplicating text, picture runs or styles", async () => {
@@ -416,4 +416,98 @@ it("wraps header and footer pictures within margins and sizes table rows from th
   const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
   expect(xml.match(/<hp:pic\b/g)).toHaveLength(3);
   expect(xml.match(/<hp:drawText\b/g)).toHaveLength(5);
+});
+
+it("combines inherited left, right and first-line indents and resets only explicitly overridden sides", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeIndentReport());
+  const elements = result.canvasDocument.pages[0].elements;
+  expect(elements.map(e => [e.bounds.x, e.bounds.width, e.paragraphIndent?.firstLinePt ?? 0])).toEqual([
+    [48, 342, 36], [48, 342, -36], [84, 252, 24], [30, 306, 0],
+    [48, 306, 36], [48, 306, -36], [30, 300, 0], [57, 243, 0], [30, 360, 0],
+  ]);
+  expect(elements.at(-1)!.bounds.y).toBe(414);
+  const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  expect(header).toContain('<hc:intent value="7200"');
+  expect(header).toContain('<hc:intent value="-7200"');
+  expect(header).toContain('<hc:intent value="4800"');
+  expect(header).toContain('<hc:left value="7200"');
+});
+
+it("aligns list labels with a native hanging tab and uses the continuation indent after manual breaks", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeListIndentReport());
+  const elements = result.canvasDocument.pages[0].elements;
+  expect(elements.slice(0, 7).map(e => e.bounds.x)).toEqual([30, 66, 66, 30, 66, 30, 30]);
+  expect(elements.slice(0, 7).every(e => e.paragraphIndent?.firstLinePt === -36)).toBe(true);
+  expect(elements[0].textRuns![0].text).toBe("1. ");
+  expect(elements[0].textRuns![0].listTabWidthPt).toBeCloseTo(36 - 12 * (0.556 + 0.278));
+  const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  const xml = await pkg.file("Contents/section0.xml")!.async("string");
+  expect(xml.match(/<hp:tab\b/g)).toHaveLength(7);
+  expect(header).toContain('<hh:tabPr id="1" autoTabLeft="1"');
+  const box = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+  const ids = [...box.matchAll(/paraPrIDRef="(\d+)"/g)].map(m => m[1]);
+  const props = (id: string) => header.match(new RegExp('<hh:paraPr id="' + id + '"[\\s\\S]*?</hh:paraPr>'))![0];
+  expect(props(ids[0])).toContain('tabPrIDRef="1"');
+  expect(props(ids[0])).toContain('<hc:intent value="-7200"');
+  expect(props(ids[1])).toContain('<hc:left value="7200"');
+  expect(props(ids[1])).toContain('<hc:intent value="0"');
+});
+
+it("keeps the first-line offset on mixed text and picture paragraphs and inside table cells", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeMixedIndentReport());
+  const elements = result.canvasDocument.pages[0].elements;
+  const first = elements.filter(e => /^(First|Hanging)/.test(e.textRuns?.[0].text ?? ""));
+  expect(first.map(e => e.bounds.x)).toEqual([84, 48, 84, 48]);
+  expect(first.map(e => e.paragraphIndent?.firstLinePt)).toEqual([36, -36, 36, -36]);
+  expect(first.every(e => e.inlineRow?.leftPt === 48 && e.inlineRow.widthPt === 306)).toBe(true);
+  expect(elements.filter(e => e.textRuns?.[0].text === "Continuation").map(e => e.bounds.x)).toEqual([48, 84, 48, 84]);
+  const table = elements.find(e => e.tableData)!.tableData!;
+  expect(table.rowHeightsPt).toEqual([88.5, 88.5]);
+  expect(result.canvasDocument.pages[1].elements[0].textRuns![0].text).toBe("End");
+  expect(table.cells.map(row => row[0].paragraphLayouts![0].paragraphIndent)).toEqual([
+    { leftPt: 18, rightPt: 36.01, firstLinePt: 36 }, { leftPt: 18, rightPt: 36, firstLinePt: -36 },
+  ]);
+  const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(xml.match(/<hp:pic\b/g)).toHaveLength(6);
+  expect(xml.match(/<hp:drawText\b/g)).toHaveLength(9);
+});
+
+it("uses the following-line width after both automatic and explicit page boundaries", async () => {
+  const indent = '<w:ind w:start="1080" w:end="720" w:hanging="720"/>';
+  const lines = Array.from({ length: 14 }, (_, i) => "ROW " + (i + 1)).join("</w:t><w:br/><w:t>");
+  const { pages } = await convert(paragraph(lines, 0, 0, indent, 40));
+  expect(pages.map(p => p.elements[0].paragraphIndent)).toEqual([
+    { leftPt: 0, rightPt: 0, firstLinePt: -36 }, { leftPt: 36, rightPt: 0, firstLinePt: 0 },
+  ]);
+  const forced = await convert(paragraph('A</w:t><w:br w:type="page"/><w:t>B', 0, 0, indent));
+  expect(forced.pages.map(p => p.elements[0].bounds.x)).toEqual([48, 84]);
+  expect(forced.pages.map(p => p.elements[0].bounds.width)).toEqual([306, 270]);
+});
+
+it("keeps the fractional Courier New advance at the wrap boundary without narrowing a fitting line", async () => {
+  const row = (count: number, extraTwips: number) => {
+    const right = 7200 - count * 144 - extraTwips;
+    return '<w:p><w:pPr><w:ind w:right="' + right + '"/><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' +
+      '<w:r><w:rPr><w:rFonts w:ascii="Courier New"/><w:sz w:val="24"/></w:rPr><w:t>' +
+      "W".repeat(count - 5) + " cell</w:t></w:r></w:p>";
+  };
+  const { pages } = await convert(row(41, 0) + row(41, 1) + row(49, 1) + row(49, 2));
+  const elements = pages[0].elements;
+  expect(elements.map(e => e.bounds.height)).toEqual([40, 20, 40, 20]);
+  expect(elements.map(e => e.paragraphIndent?.rightPt ?? 0)).toEqual([0.01, 0, 0.06, 0]);
+});
+
+it("respects space and empty list suffixes even when the level has a hanging indent", async () => {
+  const zip = await JSZip.loadAsync(await makeListIndentReport());
+  const numbering = await zip.file("word/numbering.xml")!.async("string");
+  zip.file("word/numbering.xml", numbering
+    .replace('<w:lvlText w:val="%1."/>', '<w:suff w:val="space"/><w:lvlText w:val="%1."/>')
+    .replace('<w:lvlText w:val="%1.%2"/>', '<w:suff w:val="nothing"/><w:lvlText w:val="%1.%2"/>'));
+  const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(xml).not.toContain("<hp:tab ");
+  expect(xml).toContain("<hp:t>1. </hp:t>");
+  expect(xml).toContain("<hp:t>1.1</hp:t>");
 });
