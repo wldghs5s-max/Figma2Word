@@ -36,6 +36,13 @@ import {
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
 
+/** Word can abbreviate #RRGGBB to #RGB when saving VML. HWPX needs all six digits. */
+function vmlColor(color: string): string {
+  return /^#[\da-f]{3}$/i.test(color)
+    ? "#" + color.slice(1).toUpperCase().replace(/./g, "$&$&")
+    : color;
+}
+
 function parseVmlStyle(styleStr: string): Record<string, string> {
   const result: Record<string, string> = {};
   if (!styleStr) return result;
@@ -1130,7 +1137,7 @@ export class DocxCanvasParser {
               for (const [shape] of part.xml.matchAll(shapeRegex)) {
                 if (shape.includes('id="bg_')) {
                   const attrs = parseXmlAttributes(shape);
-                  if (attrs.fillcolor && attrs.filled !== "f") currentBgColor = attrs.fillcolor;
+                  if (attrs.fillcolor && attrs.filled !== "f") currentBgColor = vmlColor(attrs.fillcolor);
                   continue;
                 }
                 const element = this.parseVmlShape(shape, relsMap, pageNumber, partIdx++, styleSheet);
@@ -1158,7 +1165,7 @@ export class DocxCanvasParser {
             if (sStr.includes('id="bg_')) {
               const bgAttrs = parseXmlAttributes(sStr);
               if (bgAttrs["fillcolor"] && bgAttrs["filled"] !== "f") {
-                currentBgColor = bgAttrs["fillcolor"];
+                currentBgColor = vmlColor(bgAttrs["fillcolor"]);
               }
               continue;
             }
@@ -1372,7 +1379,7 @@ export class DocxCanvasParser {
 
       const gridLine = /^s_\d+_\d+_edge\d+$/.test(attrs.id ?? "") &&
         /_edge_[hv]_\d+_\d+_\d+$/.test(altText ?? "");
-      const strokeColor = attrs.strokecolor ?? (gridLine ? "#000000" : undefined);
+      const strokeColor = attrs.strokecolor ? vmlColor(attrs.strokecolor) : gridLine ? "#000000" : undefined;
       const strokeWidth = attrs.strokeweight ? parsePt(attrs.strokeweight) : gridLine ? 0.75 : 1;
 
       return {
@@ -1399,9 +1406,9 @@ export class DocxCanvasParser {
     const filled = attrs["filled"] !== "f" && attrs["filled"] !== "false";
     const stroked = !/^(?:f|false|0|off)$/i.test(attrs.stroked ?? "");
 
-    const fillColor = filled && attrs["fillcolor"] ? attrs["fillcolor"] : undefined;
+    const fillColor = filled && attrs.fillcolor ? vmlColor(attrs.fillcolor) : undefined;
     // Word omits the black stroke color and the default 0.75pt weight independently.
-    const strokeColor = stroked ? attrs.strokecolor ?? (savedRect ? "#000000" : undefined) : undefined;
+    const strokeColor = stroked && (attrs.strokecolor || savedRect) ? vmlColor(attrs.strokecolor || "#000000") : undefined;
     const weight = attrs.strokeweight ?? (savedRect ? "0.75pt" : undefined);
     const strokeWidth = stroked && weight ? parsePt(weight) : undefined;
 
@@ -1439,7 +1446,7 @@ export class DocxCanvasParser {
         }
         const sOpacity = sAttrs["opacity"] ? parseFloat(sAttrs["opacity"]) : undefined;
         shadow = {
-          color: sColor,
+          color: sColor && vmlColor(sColor),
           offsetX: sOffX,
           offsetY: sOffY,
           opacity: sOpacity,
@@ -1455,16 +1462,16 @@ export class DocxCanvasParser {
       if (filled && fAttrs.type === "gradient") {
         const stops = [];
         for (const entry of (fAttrs.colors ?? "").split(";")) {
-          const stop = entry.trim().match(/^([\d.]+)(%|f)?\s+(#[a-f\d]{6})$/i);
+          const stop = entry.trim().match(/^([\d.]+)(%|f)?\s+(#(?:[a-f\d]{3}){1,2})$/i);
           if (!stop) continue;
           const unit = stop[2] === "%" ? 100 : stop[2] === "f" ? 65536 : 1;
           const position = Number(stop[1]) / unit;
-          if (position >= 0 && position <= 1) stops.push({ position, color: stop[3] });
+          if (position >= 0 && position <= 1) stops.push({ position, color: vmlColor(stop[3]) });
         }
         stops.sort((a, b) => a.position - b.position);
         const first = fAttrs.color || fillColor;
-        if (first && stops[0]?.position !== 0) stops.unshift({ position: 0, color: first });
-        if (fAttrs.color2 && stops.at(-1)?.position !== 1) stops.push({ position: 1, color: fAttrs.color2 });
+        if (first && stops[0]?.position !== 0) stops.unshift({ position: 0, color: vmlColor(first) });
+        if (fAttrs.color2 && stops.at(-1)?.position !== 1) stops.push({ position: 1, color: vmlColor(fAttrs.color2) });
         if (stops.length >= 2) gradient = { type: "linear", angle: Number(fAttrs.angle ?? 0), stops };
       }
       if (fAttrs["opacity"]) {

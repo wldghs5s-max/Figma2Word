@@ -375,6 +375,37 @@ it("reads saved grid lines in inches and leaves moved or unrelated lines as draw
   expect(elements.filter(e => e.type === "line").map(e => e.bounds.y)).toEqual([117, 120]);
 });
 
+it("expands Word's short RGB values in saved fills, outlines and individual grid lines", async () => {
+  const filled = savedRect(0, "top", 'stroked="f"').replace('filled="f"', 'filled="t" fillcolor="#Fec"');
+  const line = '<w:r><w:pict><v:line id="s_2_0_edge0" alt="report_edge_h_0_0_1" strokecolor="#249" ' +
+    'from="30pt,30pt" to="390pt,30pt"/></w:pict></w:r>';
+  const { source, target, header } = await tableRoundtrip(await savedBoxes(filled, line));
+  for (const table of [source, target]) {
+    const cell = table.cells[0][0];
+    expect(cell.backgroundColor).toBe("#FFEECC");
+    expect(cell.borders?.top.color).toBe("#224499");
+  }
+  expect(header).toContain('color="#224499"');
+  expect(header).toContain('faceColor="#FFEECC"');
+  const plain = await tableRoundtrip(await savedBoxes(savedRect(0, "top", 'strokecolor="#c36"')));
+  expect(plain.source.cells[0][0].borderColor).toBe("#CC3366");
+  expect(plain.target.cells[0][0].borderColor).toBe("#CC3366");
+});
+
+it("expands short background, shadow and gradient colors while retaining full RGB values", async () => {
+  const doc = await savedBoxes(
+    '<w:r><w:pict><v:rect id="bg_0" style="position:absolute" fillcolor="#abc"/></w:pict></w:r>',
+    '<w:r><w:pict><v:rect id="box" style="position:absolute;width:80pt;height:40pt" fillcolor="#246">' +
+    '<v:fill type="gradient" color2="#FeD" colors="25% #9b0;50% #122334"/>' +
+    '<v:shadow on="t" color="#234"/></v:rect></w:pict></w:r>');
+  const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(doc);
+  const page = canvasDocument.pages[0];
+  expect(page.backgroundColor).toBe("#AABBCC");
+  const style = page.elements[0].style;
+  expect(style.shadow?.color).toBe("#223344");
+  expect(style.gradient?.stops.map(s => s.color)).toEqual(["#224466", "#99BB00", "#122334", "#FFEEDD"]);
+});
+
 it("restores omitted VML inset defaults without adding padding to explicit zeros", async () => {
   const { source, target } = await tableRoundtrip(await savedBoxes(
     savedRect(0, "top"), savedRect(1, "top", "", 'inset="0,0,0,0"'),
