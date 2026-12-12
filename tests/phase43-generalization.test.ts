@@ -1,3 +1,5 @@
+import JSZip from "jszip";
+import type { CanvasDocument } from "../src/canvas/types.js";
 import { describe, it, expect } from "vitest";
 import { FigmaCanvasParser } from "../src/canvas/parser/figmaCanvasParser.js";
 import { HwpxCanvasRenderer } from "../src/canvas/renderer/hwpxCanvasRenderer.js";
@@ -16,6 +18,33 @@ describe("Phase 43: Universal Figma Interpretation & Cross-Design Generalization
   const parser = new FigmaCanvasParser({ scalePolicy: "fit-a4" });
   const hwpxRenderer = new HwpxCanvasRenderer();
   const docxRenderer = new DocxCanvasRenderer();
+
+  async function expectTextColors(doc: CanvasDocument, expected: Record<string, string>) {
+    const runs = doc.pages.flatMap((page) => page.elements.flatMap((e) => e.textRuns ?? []));
+    const docx = await docxRenderer.renderToUint8Array(doc);
+    const hwpx = await hwpxRenderer.renderToUint8Array(doc);
+    expect(docx.length).toBeGreaterThan(2000);
+    expect(hwpx.length).toBeGreaterThan(2000);
+
+    const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+    const zip = await JSZip.loadAsync(hwpx);
+    const section = await zip.file("Contents/section0.xml")!.async("string");
+    const header = await zip.file("Contents/header.xml")!.async("string");
+    const wordRuns = word.match(/<w:r>\s*<w:rPr>[\s\S]*?<\/w:r>/g) ?? [];
+    const hwpxRuns = [...section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t>([^<]*)<\/hp:t>/g)];
+    const colors = new Map([...header.matchAll(/<hh:charPr id="(\d+)"[^>]*textColor="([^"]+)"/g)]
+      .map((m) => [m[1], m[2]]));
+
+    for (const [phrase, color] of Object.entries(expected)) {
+      const matches = runs.filter((r) => r.text.includes(phrase));
+      expect(matches.map((r) => r.color), phrase).toEqual([color]);
+      const text = matches[0].text;
+      const labels = wordRuns.filter((r) => r.includes(">" + text + "</w:t>"));
+      expect(labels, phrase).toHaveLength(1);
+      expect(labels[0]).toContain('<w:color w:val="' + color.slice(1) + '"');
+      expect(hwpxRuns.filter((m) => m[2] === text).map((m) => colors.get(m[1])), phrase).toEqual([color]);
+    }
+  }
 
   it("1. Accurately detects business data tables into CanvasTableData without customer-specific heuristics", async () => {
     const fixture = createBusinessDataTableFixture();
@@ -105,6 +134,10 @@ describe("Phase 43: Universal Figma Interpretation & Cross-Design Generalization
     expect(textContents).toContain("현장 점검 목록");
     expect(textContents).toContain("시설물 명칭 검색...");
     expect(textContents).toContain("서울 마포구 제3교량");
+    await expectTextColors(doc, {
+      "시설물 명칭 검색...": "#808080",
+      "2026.10.28 · 점검 완료 (정상)": "#33994D",
+    });
   });
 
   it("5. Holdout Evaluation 1: Technical Document Layout", async () => {
@@ -119,11 +152,11 @@ describe("Phase 43: Universal Figma Interpretation & Cross-Design Generalization
     expect(textContents).toContain("초고층 건축물의 내진 안전성 평가 및 구조 해석 기법");
     expect(textContents.some((t) => t.includes("구조 감쇠장치(TMD)"))).toBe(true);
 
-    // Verify DOCX & HWPX can serialize the holdout without error
-    const hwpx = await hwpxRenderer.renderToUint8Array(doc);
-    expect(hwpx.length).toBeGreaterThan(2000);
-    const docx = await docxRenderer.renderToUint8Array(doc);
-    expect(docx.length).toBeGreaterThan(2000);
+    await expectTextColors(doc, {
+      "본 기술 백서는": "#333333",
+      "구조 감쇠장치(TMD)": "#1A4DB3",
+      "시간이력해석 결과": "#333333",
+    });
   });
 
   it("6. Holdout Evaluation 2: Complex Design System Component (Embedded Table Instance)", async () => {

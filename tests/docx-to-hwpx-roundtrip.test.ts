@@ -1099,11 +1099,9 @@ describe("DOCX -> Canvas IR -> HWPX Practical Conversion Suite", () => {
     expect(leftEl.bounds.x).toBeLessThan(insideEl.bounds.x);
     expect(insideEl.bounds.x).toBeLessThan(rightEl.bounds.x);
 
-    // Empty-text VML shape should still emit as card/rect without empty text
-    const emptyRects = elements.filter(
-      (e) => (e.type === "card" || e.type === "rect") && (!e.textRuns || e.textRuns.length === 0),
-    );
-    expect(emptyRects.length).toBeGreaterThanOrEqual(1);
+    // The empty VML rectangle should survive once at its original position.
+    const emptyCards = elements.filter((e) => e.type === "card" && !e.textRuns?.length);
+    expect(emptyCards.map((e) => e.bounds)).toEqual([{ x: 72, y: 300, width: 120, height: 20 }]);
 
     const hwpxZip = await JSZip.loadAsync(res.hwpxBuffer!);
     const secXml = (await hwpxZip.file("Contents/section0.xml")?.async("text")) || "";
