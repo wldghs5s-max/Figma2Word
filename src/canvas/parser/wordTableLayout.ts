@@ -1,4 +1,5 @@
 import type { CanvasCellBorders, CanvasCellParagraph, CanvasTableCell, CanvasTableData, CanvasTextRun } from "../types.js";
+import { needsBorderLines } from "../geometry/tableEdges.js";
 import type { wordBorderGrid } from "./wordTableBorders.js";
 
 export interface MeasuredCellParagraph {
@@ -34,6 +35,7 @@ export interface WordTableSource {
   colWidthsPt: number[];
   headerRowCount: number;
   rowHeightsPt: number[];
+  rowMarginsPt: { top: number; bottom: number }[];
   fixedRows: Set<number>;
   borders: ReturnType<typeof wordBorderGrid>;
   mergeBorders: Map<CanvasTableCell, CanvasCellBorders[]>;
@@ -52,11 +54,21 @@ function rowGroups(table: WordTableSource) {
       minimum += table.rowHeightsPt[r];
       for (const cell of table.cells[r]) {
         if (!cell.rowSpan) continue;
-        if (r < table.headerRowCount || (!table.mergeParagraphs.has(cell) && cell.heightPt > table.rowHeightsPt[r])) {
+        if (r < table.headerRowCount) {
           end = Math.max(end, r + cell.rowSpan);
           continue;
         }
-        for (let next = r + 1; next < r + cell.rowSpan; next++) {
+        // A tall label needs only enough leading rows for the paragraph.
+        // Keeping the whole merge together can force many blank rows off the page.
+        let next = r + 1;
+        if (!table.mergeParagraphs.has(cell)) {
+          let available = table.rowHeightsPt[r] - table.rowMarginsPt[r].top;
+          while (next < r + cell.rowSpan && available - table.rowMarginsPt[next - 1].bottom < cell.heightPt) {
+            available += table.rowHeightsPt[next++];
+          }
+          end = Math.max(end, next);
+        }
+        for (; next < r + cell.rowSpan; next++) {
           const row = continuations.get(next) ?? [];
           row.push(cell);
           continuations.set(next, row);
@@ -99,6 +111,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     return copy;
   }));
   const heights = select(table.rowHeightsPt);
+  const margins = select(table.rowMarginsPt);
   const fixed = (r: number) => table.fixedRows.has(r < repeat ? r : start + r - repeat);
   table.borders.finish(cells);
 
@@ -111,18 +124,31 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     const bottom = cell.borders.bottom.widthPt / 2;
     tops[cell.row] = Math.max(tops[cell.row], top);
     bottoms[last] = Math.max(bottoms[last], bottom);
-    if (cell.rowSpan) cell.heightPt += top + bottom;
   }
   for (let r = 0; r < heights.length; r++) heights[r] += tops[r] + bottoms[r];
-  // Rules in adjacent columns add room inside a merged cell. Only the two
-  // visible end rules and the cell's own padding reduce its usable height.
+  // A merged rectangle only touches the margins and strokes of its visible
+  // first and last rows. Interior grid lines in other columns add usable space.
+  const separateBorders = cells.some(row => row.some(needsBorderLines));
+  const clearance = (row: number, last: number) =>
+    margins[row].top + tops[row] + margins[last].bottom + bottoms[last];
+  for (const row of cells) for (const cell of row) {
+    const first = cell.row;
+    const last = first + (cell.rowSpan ?? 1) - 1;
+    cell.heightPt += clearance(first, last);
+    // A VML outline already consumes its inner half. Standalone grid lines
+    // need explicit insets in both the HWPX cell and the Word text box.
+    cell.innerPaddingPt = {
+      ...cell.innerPaddingPt,
+      top: margins[first].top + (separateBorders ? tops[first] : 0),
+      bottom: margins[last].bottom + (separateBorders ? bottoms[last] : 0),
+    };
+  }
   for (const { source, copy, more } of split) {
     const paragraphs = table.mergeParagraphs.get(source)!;
     const first = consumed.get(source) ?? 0;
     const stop = copy.row + (copy.rowSpan ?? 1);
     const available = heights.slice(copy.row, stop).reduce((a, b) => a + b, 0);
-    let needed = (copy.borders!.top.widthPt + copy.borders!.bottom.widthPt) / 2 +
-      (copy.innerPaddingPt?.top ?? 0) + (copy.innerPaddingPt?.bottom ?? 0);
+    let needed = clearance(copy.row, stop - 1);
     let next = first;
     // On the last fragment retain all remaining text and let flexible rows grow.
     while (next < paragraphs.length && (!more || needed + paragraphs[next].heightPt <= available + 0.01)) {

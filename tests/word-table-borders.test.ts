@@ -110,6 +110,27 @@ it("keeps cell-specific top and bottom rules on their own side of a page break",
     expect(last.map(c => c.borders!.bottom.widthPt)).toEqual([6, 0]);
     expect(first.map(c => c.borders!.top.widthPt)).toEqual([0, 6]);
     expect(first.map(c => c.borders!.bottom.widthPt)).toEqual([6, 6]);
+    expect(last.map(c => c.innerPaddingPt?.bottom)).toEqual([3, 3]);
+    expect(first.map(c => c.innerPaddingPt?.top)).toEqual([3, 3]);
+  }
+});
+
+it("combines opposite vertical margins across each row before fitting pages", async () => {
+  const margins = (_r: number, c: number) => c
+    ? '<w:tcMar><w:bottom w:w="80"/><w:right w:w="0"/></w:tcMar>'
+    : '<w:tcMar><w:top w:w="120"/><w:left w:w="0"/></w:tcMar>';
+  for (const rules of ["", frame + red("insideH")]) {
+    const half = rules ? 3 : 0;
+    for (const tables of await pageGrids(rules, margins, { count: 21, columns: 2 })) {
+      expect(tables.map(t => t.rowCount)).toEqual(rules ? [11, 10] : [14, 7]);
+      for (const t of tables) {
+        expect(t.rowHeightsPt).toEqual(Array(t.rowCount).fill(30 + 2 * half));
+        expect(t.cells[0].map(c => c.innerPaddingPt)).toEqual([
+          { top: 6 + half, bottom: 4 + half, left: 0, right: 5.4 },
+          { top: 6 + half, bottom: 4 + half, left: 5.4, right: 0 },
+        ]);
+      }
+    }
   }
 });
 
@@ -182,6 +203,38 @@ it("clips a long vertical merge to each page and never repeats its label with th
     expect(tables.map(t => t.cells[0][1].textRuns[0].text)).toEqual(["Row 0", "Row 0", "Row 0"]);
     expect(tables.flatMap(t => t.cells.flat()).flatMap(c => c.textRuns).filter(r => r.text === "Row 12")).toHaveLength(2);
     expect(tables[2].cells[1][0].borders!.bottom.color).toBe("#A81522");
+  }
+});
+
+it("splits a page-tall merge when shared top padding leaves its label needing a second row", async () => {
+  const paragraph = (text: string, pt: number) =>
+    `<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="${pt * 20}"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`;
+  const labels = Array.from({ length: 30 }, (_, r) => "Row " + r);
+  const rows = labels.map((label, r) => row(
+    '<w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr>',
+    r ? "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>" :
+      '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' + paragraph("Label", 16) + "</w:tc>",
+    "<w:tc><w:tcPr>" + (r ? "" : '<w:tcMar><w:top w:w="120"/></w:tcMar>') + "</w:tcPr>" +
+      paragraph(label, 12) + "</w:tc>"
+  )).join("");
+  const xml = '<w:document><w:body><w:tbl><w:tblGrid><w:gridCol w:w="3600"/><w:gridCol w:w="3600"/></w:tblGrid>' +
+    rows + '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="9800"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>';
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(input);
+  const via = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  for (const result of [direct, via]) {
+    const elements = result.canvasDocument.pages.map(p => p.elements[0]);
+    const tables = elements.map(e => e.tableData!);
+    expect.soft(tables.map(t => t.rowCount)).toEqual([21, 9]);
+    expect.soft(tables.map(t => t.cells[0][0].rowSpan)).toEqual([21, 9]);
+    for (const { bounds } of elements) {
+      expect(bounds.y).toBeGreaterThanOrEqual(30);
+      expect.soft(bounds.y + bounds.height).toBeLessThanOrEqual(460);
+    }
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(section.match(/Label|Row \d+/g)).toEqual(["Label", ...labels]);
   }
 });
 

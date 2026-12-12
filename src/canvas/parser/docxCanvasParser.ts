@@ -2181,6 +2181,7 @@ export class DocxCanvasParser {
     const mergeParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
+    const rowMarginsPt: WordTableSource["rowMarginsPt"] = [];
     const fixedRows = new Set<number>();
 
     for (const [r, row] of rows.entries()) {
@@ -2196,6 +2197,7 @@ export class DocxCanvasParser {
       let colCursor = row.before;
       activeVMerge.fill(null, 0, colCursor);
       let rowHeight = explicitRowHPt;
+      const vertical = { top: 0, bottom: 0 };
 
       for (const {xml: tcXml, tcPr: tcPrXml, span: colSpan} of row.cells) {
         const inherited = cellStyleAt(r, colCursor, colSpan);
@@ -2203,6 +2205,14 @@ export class DocxCanvasParser {
         const vMergeMatch = tcPrXml.match(/<w:vMerge\b([^>]*)\/?>/);
         const vMergeVal = vMergeMatch ? parseXmlAttributes(`<w:vMerge ${vMergeMatch[1]}>`)["w:val"] : undefined;
         const isVMergeContinue = Boolean(vMergeMatch && vMergeVal !== "restart");
+
+        // Word shares the largest top and bottom margins independently across
+        // a row, including the otherwise empty cells of a vertical merge.
+        const insets = { left: 5.4, right: 5.4, top: 0, bottom: 0 };
+        for (const rule of inherited.marginRules ?? []) Object.assign(insets, rtl ? rule.rtl : rule.ltr);
+        Object.assign(insets, tableMargins, rowMargins, wordCellMargins(tcPrXml, "tcMar", rtl));
+        vertical.top = Math.max(vertical.top, insets.top);
+        vertical.bottom = Math.max(vertical.bottom, insets.bottom);
 
         if (isVMergeContinue && activeVMerge[colCursor]?.col === colCursor &&
           (activeVMerge[colCursor]?.colSpan ?? 1) === colSpan) {
@@ -2225,16 +2235,11 @@ export class DocxCanvasParser {
           { ...inherited, ...wordCellFill(tcPrXml, styleSheet.theme) };
 
         const verticalAlign = wordCellAlign(tcPrXml) ?? styledAlign ?? "top";
-        const insets = { left: 5.4, right: 5.4, top: 0, bottom: 0 };
-        for (const rule of marginRules ?? []) Object.assign(insets, rtl ? rule.rtl : rule.ltr);
-        Object.assign(insets, tableMargins, rowMargins, wordCellMargins(tcPrXml, "tcMar", rtl));
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
         const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, numbering, tableTextStyle);
-        const neededCellH = Math.max(1, height + insets.top + insets.bottom);
-        // Word includes the top inset in an exact height. A minimum refers to the content area.
-        if (fixedRows.has(r)) rowHeight = Math.max(rowHeight, explicitRowHPt + insets.bottom);
-        else if (!vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH, explicitRowHPt + insets.top + insets.bottom);
+        const neededCellH = Math.max(1, height);
+        if (!fixedRows.has(r) && !vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH);
 
         const cellObj: CanvasTableCell = {
           row: r,
@@ -2259,7 +2264,10 @@ export class DocxCanvasParser {
       }
 
       activeVMerge.fill(null, colCursor);
-      rowHeightsPt.push(rowHeight || (styleSheet.defaults.fontSizePt ?? 10) * 1.2);
+      // Exact heights include the top margin. Minimum heights refer to the content area.
+      rowMarginsPt.push(vertical);
+      const body = rowHeight || (styleSheet.defaults.fontSizePt ?? 10) * 1.2;
+      rowHeightsPt.push(body + (fixedRows.has(r) ? 0 : vertical.top) + vertical.bottom);
       cells.push(rowCells);
     }
 
@@ -2282,7 +2290,7 @@ export class DocxCanvasParser {
     return {
       x: tableX, width: tableTotalW,
       headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
-      colWidthsPt, rowHeightsPt, cells, fixedRows, borders, mergeBorders, mergeParagraphs,
+      colWidthsPt, rowHeightsPt, rowMarginsPt, cells, fixedRows, borders, mergeBorders, mergeParagraphs,
     };
   }
 

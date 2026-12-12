@@ -9,14 +9,16 @@ const paragraph = (runs = "", props = "", linePt = 20) =>
 
 // Word fits 16 rows of 20pt content plus 6pt horizontal rules in 430pt.
 // Leave one ordinary row after the merge to detect a misplaced continuation.
-async function splitCell(content: string, { start = 15, span = 4, header = false } = {}) {
+async function splitCell(content: string, {
+  start = 15, span = 4, header = false, margins = (_row: number): string => "",
+} = {}) {
   const borders = ["top", "insideH", "bottom"].map(side => `<w:${side} w:val="double" w:sz="16"/>`).join("");
   const rows = Array.from({ length: start + span + 1 }, (_, i) => {
     const rowProps = header && i === 0 ? "<w:trPr><w:tblHeader/></w:trPr>" : "";
     const continued = i > start && i < start + span;
     const merge = i === start ? '<w:vMerge w:val="restart"/>' : continued ? "<w:vMerge/>" : "";
     const left = i === start ? content : continued ? "<w:p/>" : paragraph(run("Label " + i));
-    return `<w:tr>${rowProps}<w:tc><w:tcPr>${merge}<w:vAlign w:val="center"/></w:tcPr>${left}</w:tc>` +
+    return `<w:tr>${rowProps}<w:tc><w:tcPr>${merge}${margins(i)}<w:vAlign w:val="center"/></w:tcPr>${left}</w:tc>` +
       `<w:tc>${paragraph(run("Value " + i))}</w:tc></w:tr>`;
   });
   const pkg = new JSZip().file("word/document.xml",
@@ -97,6 +99,25 @@ it("keeps the original alignment when the first paragraph only fits on the next 
     expect(rest).toMatchObject({ rowSpan: 3, verticalAlign: "center" });
     expect(rest.paragraphs?.map(p => p[0].text)).toEqual(["Line 24", "Line 18", "Line 20"]);
     expect(rest.paragraphLayouts?.map(p => p.lineHeightPt)).toEqual(heights);
+  }
+});
+
+it("uses the first and last visible rows' own padding for each part of a merge", async () => {
+  const margins = (r: number) => {
+    if (r === 14) return '<w:tcMar><w:top w:w="80"/><w:bottom w:w="80"/></w:tcMar>';
+    if (r === 16) return '<w:tcMar><w:top w:w="160"/></w:tcMar>';
+    return "";
+  };
+  const content = ["One", "Two", "Three", "Four"].map(s => paragraph(run(s))).join("");
+  for (const result of await splitCell(content, { start: 14, span: 6, margins })) {
+    const [a, b] = result.canvasDocument.pages.map(p => p.elements[0].tableData!);
+    expect(a.rowHeightsPt?.slice(14)).toEqual([34, 26]);
+    expect(b.rowHeightsPt).toEqual([34, 26, 26, 26, 26]);
+    expect(a.cells[14][0]).toMatchObject({ heightPt: 60, innerPaddingPt: { top: 7, bottom: 3 } });
+    expect(a.cells[14][1].innerPaddingPt).toMatchObject({ top: 7, bottom: 7 });
+    expect(b.cells[0][0]).toMatchObject({ heightPt: 112, innerPaddingPt: { top: 11, bottom: 3 } });
+    expect(a.cells[14][0].paragraphs?.map(p => p[0].text)).toEqual(["One", "Two"]);
+    expect(b.cells[0][0].paragraphs?.map(p => p[0].text)).toEqual(["Three", "Four"]);
   }
 });
 

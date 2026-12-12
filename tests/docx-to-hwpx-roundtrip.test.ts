@@ -528,9 +528,10 @@ describe("DOCX -> Canvas IR -> HWPX Practical Conversion Suite", () => {
     const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
     const [first, second] = result.canvasDocument.pages[0].elements[0].tableData!.cells[0];
     expect(first).toMatchObject({verticalAlign: "top", borderColor: "#000000", innerPaddingPt: {left:12, right:5.4, bottom:4}});
-    expect(second.innerPaddingPt).toMatchObject({left:0, right:7, bottom:4});
+    // The 0.5pt top rule is centered on the grid. Its inner half precedes the text.
+    expect(second.innerPaddingPt).toMatchObject({left:0, right:7, top:0.25, bottom:4});
     const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
-    expect(xml).toContain('<hp:cellMargin left="0" right="700" top="0" bottom="400"/>');
+    expect(xml).toContain('<hp:cellMargin left="0" right="700" top="25" bottom="400"/>');
     expect(xml).toContain('repeatHeader="0"');
   });
 
