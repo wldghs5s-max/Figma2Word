@@ -368,9 +368,11 @@ export interface CanvasElement {
   style: CanvasStyle;
   
   // Text details
-  /** Word text and pictures that can reflow together up to the next hard line or page break. */
+  /** Word text and pictures that can reflow together in a page's editable paragraph. */
   inlineRow?: {
     id: string;
+    /** Insert a Word line break before this fragment only inside the same page. */
+    hardBreakBefore?: boolean;
     leftPt: number;
     widthPt: number;
     align?: "left" | "center" | "right" | "justify";

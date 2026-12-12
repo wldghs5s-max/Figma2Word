@@ -164,12 +164,29 @@ function referenceHeight(boxes: CanvasCellLineBox[]) {
 
 /** Fixed spacing advances the top of each Hancom line. Keep the same Word
  * baseline when the tallest item changes, without adding a hard break. */
-function* lineSpans(runs: CanvasTextRun[], mixed: boolean, boxes?: CanvasCellLineBox[]) {
+function* lineSpans(runs: CanvasTextRun[], mixed: boolean, boxes?: CanvasCellLineBox[]): Generator<{ run: CanvasTextRun; offset: number }> {
   const base = mixed ? 20 : 0;
   // Measured single automatic lines in Viewer lift the glyphs by about
   // 15% of the image height. Compact spacing already lowers them relative
   // to the image. Convert the remaining shift to each font's own units.
   const auto = mixed && runs.find(r => r.lineHeightRule === "auto");
+  // A manual line has its own baseline. A picture on the preceding
+  // line must not lower the glyphs of a text-only line.
+  if (auto && !boxes && runs.some(r => /[\r\n]/.test(r.text))) {
+    let line: CanvasTextRun[] = [];
+    for (const run of runs) {
+      for (const [i, text] of run.text.split(/\r\n?|\n/).entries()) {
+        if (i) {
+          yield* lineSpans(line, line.some(r => r.inlinePicture));
+          line = [];
+          yield { run: { ...run, inlinePicture: undefined, text: "\n" }, offset: 0 };
+        }
+        if (text || (!i && run.inlinePicture)) line.push({ ...run, text, inlinePicture: i ? undefined : run.inlinePicture });
+      }
+    }
+    yield* lineSpans(line, line.some(r => r.inlinePicture));
+    return;
+  }
   const picturePt = auto ? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0) : 0;
   const compact = auto ? Math.max(0, 120 - (auto.lineHeightPct ?? 120)) : 0;
   const reference = boxes && referenceHeight(boxes);

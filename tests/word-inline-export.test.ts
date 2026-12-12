@@ -4,7 +4,7 @@ import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { wordPictureLine, wordTextLines, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
 import {
-  makeInlineAlignmentReport, makeInlinePageReport, makeInlineReport, makeInlineWrapReport, makeMixedIndentReport, makeScriptFontsReport,
+  makeInlineAlignmentReport, makeInlinePageReport, makeInlineReport, makeInlineStoryReport, makeInlineWrapReport, makeMixedIndentReport, makeScriptFontsReport,
 } from "./fixtures/generalization/wordFlowReport.js";
 
 async function roundtrip(input: Buffer) {
@@ -898,4 +898,150 @@ it("retains syllable wrapping when the only Korean text follows an inline drawin
     const header = await (await JSZip.loadAsync(out)).file("Contents/header.xml")!.async("string");
     expect(header).toContain('breakNonLatinWord="KEEP_WORD"');
   }
+});
+
+async function manualPictureReport(before: string, after: string, spacing = 240, pageHeight = 9800) {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 24, spacing));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const line = (text: string) => text.replaceAll("\n", "</w:t><w:br/><w:t>");
+  const para = xml.match(/<w:p>[\s\S]*?<\/w:p>/)![0]
+    .replace("Invoice 1048", line(before)).replace(" End", line(after));
+  const next = '<w:p><w:r><w:t>Next</w:t></w:r></w:p>';
+  zip.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?(?=<w:sectPr>)/, "<w:body>" + para + next)
+    .replace('w:h="9800"', 'w:h="' + pageHeight + '"'));
+  return zip.generateAsync({ type: "nodebuffer" });
+}
+
+it.each([
+  ["입장", "안내\n확인", 240, 50.04],
+  ["안내\n입장", "확인", 240, 50.04],
+  ["일정\n입장", "안내\n확인", 300, 86.36],
+  ["입장", "안내\n\n확인", 240, 70.79],
+  ["\n입장", "안내", 240, 50.04],
+] as const)("measures text-only lines around a picture in %s / %s at %i twips", async (before, after, pct, height) => {
+  const { direct, via } = await roundtrip(await manualPictureReport(before, after, pct));
+  for (const doc of [direct, via]) {
+    const next = doc.pages[0].elements.at(-1)!;
+    expect(next.textRuns![0].text).toBe("Next");
+    expect(next.bounds.y).toBeCloseTo(30 + height + 8, 1);
+  }
+});
+
+it.each([
+  ["입장", "안내\n확인", 0],
+  ["안내\n입장", "확인", 4.37],
+  ["일정\n입장", "안내\n확인", 4.37],
+] as const)("retains the editable manual lines in %s / %s through Word and HWPX", async (before, after, leading) => {
+  const { word, via, hwpx } = await roundtrip(await manualPictureReport(before, after));
+  const expected = before + "#" + after;
+  const lines = expected.split("\n");
+  expect(word.match(/<w:br\b/g)).toHaveLength(lines.length - 1);
+  expect(word.match(/<w:txbxContent>/g)).toHaveLength(2);
+  const box = via.pages[0].elements[0];
+  expect(box.textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")).toBe(expected);
+  expect(box.firstLineLeadingPt).toBeCloseTo(leading, 1);
+  expect(box.autoLineSpacingPct).toHaveLength(lines.length);
+  for (const pkg of hwpx) {
+    const xml = await (await JSZip.loadAsync(pkg)).file("Contents/section0.xml")!.async("string");
+    const shape = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+    expect(shape.match(/<hp:p\b/g)).toHaveLength(lines.length);
+    expect(shape.match(/<hp:pic\b/g)).toHaveLength(1);
+  }
+});
+
+it("retains a Korean wrapping override when the first manual line has only Latin letters", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("First ", " End\n본인 확인"));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("<w:pPr>", '<w:pPr><w:wordWrap w:val="0"/>'));
+  const { word, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word).toContain('<w:wordWrap w:val="0"/>');
+  expect(via.pages[0].elements[0].breakHangulWords).toBe(true);
+});
+
+it("uses the whole soft wrap to space a mixed-size manual line next to a drawing", async () => {
+  const prefix = "가".repeat(29) + " ";
+  const zip = await JSZip.loadAsync(await manualPictureReport("입장", "안내\n" + prefix));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const tail = '<w:r><w:rPr><w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/>' +
+    '<w:sz w:val="36"/></w:rPr><w:t>본인 확인</w:t></w:r>';
+  zip.file("word/document.xml", xml.replace("</w:p>", tail + "</w:p>"));
+  const { hwpx, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const row = via.pages[0].elements.find(e => e.textRuns?.some(r => r.text.includes("본인")));
+  expect(row!.autoLineSpacingPct).toEqual([191]);
+  for (const pkg of hwpx) {
+    const header = await (await JSZip.loadAsync(pkg)).file("Contents/header.xml")!.async("string");
+    expect(header).toMatch(/<hh:lineSpacing\b[^>]*value="191"/);
+  }
+});
+
+it("uses the paragraph mark for the empty line after a final manual break", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("입장", "안내\n"));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const mark = '<w:rPr><w:rFonts w:ascii="맑은 고딕"/><w:sz w:val="32"/></w:rPr>';
+  zip.file("word/document.xml", xml.replace("</w:pPr>", mark + "</w:pPr>"));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    expect(doc.pages[0].elements.at(-1)!.bounds.y).toBeCloseTo(30 + 29.295 + 27.666 + 8, 1);
+  }
+});
+
+it("consumes only the manual break at the page boundary, leaving one editable box on each page", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("첫째", "안내\n둘째\n셋째\n넷째", 240, 2600));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replaceAll("<w:br/>", "<w:cr/>"));
+  const { word, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g)).toHaveLength(2);
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(1);
+  expect(via.pages.slice(0, 2).map(p => p.elements[0].textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")))
+    .toEqual(["첫째#안내\n둘째", "셋째\n넷째"]);
+  for (const pkg of hwpx) {
+    const section = await (await JSZip.loadAsync(pkg)).file("Contents/section0.xml")!.async("string");
+    const boxes = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
+    expect(boxes.slice(0, 2).map(b => b.match(/<hp:p\b/g)?.length)).toEqual([2, 2]);
+  }
+});
+
+it("keeps adjacent text-only lines distinct after an automatic header picture", async () => {
+  const zip = await JSZip.loadAsync(await makeInlineStoryReport());
+  const header = zip.file(/^word\/header\d+\.xml$/)[0];
+  const xml = (await header.async("string"))
+    .replace('w:line="480" w:lineRule="exact"', 'w:line="240" w:lineRule="auto"')
+    .replace("</w:p>", '<w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="24"/></w:rPr>' +
+      "<w:br/><w:t>First note</w:t><w:br/><w:t>Second note</w:t></w:r></w:p>");
+  zip.file(header.name, xml);
+  const { via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const notes = via.pages[0].elements.flatMap(e => e.textRuns?.map(r => r.text).join("").split("\n") ?? []);
+  expect(notes.filter(t => t.endsWith("note"))).toEqual(["First note", "Second note"]);
+});
+
+it("restores implicit single spacing on a Word-saved inline box but leaves unrelated artwork alone", async () => {
+  const pipe = new CanvasPipeline();
+  const input = await pipe.convertDocxToHwpx(await manualPictureReport("입장", "안내\n확인"));
+  const word = await new DocxCanvasRenderer().renderToBuffer(input.canvasDocument);
+  const zip = await JSZip.loadAsync(word);
+  // Word drops the redundant line setting both here and in the paragraph.
+  const styles = await zip.file("word/styles.xml")!.async("string");
+  zip.file("word/styles.xml", styles.replace(/<w:pPrDefault>[\s\S]*?<\/w:pPrDefault>/, "<w:pPrDefault/>"));
+  const xml = (await zip.file("word/document.xml")!.async("string"))
+    .replace('<v:rect id="s_0_0"', '<v:rect id="s_0_0" o:spid="_x0000_s1028"')
+    .replace(/<w:spacing [^>]*w:line="240"[^>]*\/>/, "");
+  for (const saved of [true, false]) {
+    zip.file("word/document.xml", saved ? xml : xml.replace('alt="inline_0_0_0"', 'alt="Artwork"'));
+    const via = await pipe.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+    const box = via.canvasDocument.pages[0].elements[0];
+    expect(box.autoLineSpacingPct).toEqual(saved ? [140, 173] : undefined);
+    expect(box.textRuns![0].lineHeightRule).toBe(saved ? "auto" : undefined);
+  }
+});
+
+it("uses the normal text spacing rule on a page without the paragraph's drawing", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("첫째", "안내\n둘째\n셋째\n넷째", 240, 2480));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replaceAll("맑은 고딕", "나눔고딕"));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  // NanumGothic 12pt has an automatic pitch of 149.5% at single spacing.
+  const next = via.pages[1].elements[0];
+  expect(next.textRuns!.map(r => r.text).join("")).toBe("셋째\n넷째");
+  expect(next.autoLineSpacingPct).toEqual([150, 150]);
+  expect(direct.pages[1].elements[0].autoLineSpacingPct).toEqual(next.autoLineSpacingPct);
 });

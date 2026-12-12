@@ -186,7 +186,7 @@ export function wordLineHeight(run: CanvasTextRun): number {
 
 // A soft wrap stays editable as one paragraph. If the script changes
 // between visual lines, preserve the distance from the first to last em.
-function flowSpacing(lines: TextLine[]) {
+export function flowSpacing(lines: TextLine[]) {
   const percentages: number[] = [];
   for (let i = 0; i < lines.length;) {
     const first = lines[i].auto!;
@@ -443,6 +443,46 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   return { boxes, autoLines, pageMetrics };
 }
 
+/** Manual lines become separate HWPX paragraphs within one editable box.
+ * A change in the leading of the next line changes the distance between em tops. */
+export function manualLineSpacing(lines: { height: number; leading: number; em: number }[]) {
+  return lines.map((line, i) => {
+    const shift = (lines[i + 1]?.leading ?? line.leading) - line.leading;
+    return Math.max(1, Math.round((line.height + shift) * 100 / line.em));
+  });
+}
+
+export function emptyWordLineHeight(run: CanvasTextRun) {
+  const box = autoLineBox([run], true, "flow");
+  return box.measured ? box.natural * (run.lineHeightPct ?? 120) / 120 : wordLineHeight(run);
+}
+
+/** Recover the same line boxes after an editable picture paragraph was saved by Word. */
+function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: number) {
+  const take = wordRunSlicer(runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" } : r));
+  const metrics: { height: number; leading: number; em: number }[] = [];
+  let totalHeightPt = 0;
+  for (const [i, line] of lines.entries()) {
+    if (line.start === line.end || (i && line.start === lines[i - 1].end)) return;
+    const span = take(line.start, line.end);
+    const picture = span.reduce((max, r) => Math.max(max, r.inlinePicture?.heightPt ?? 0), 0);
+    const text = span.filter(r => !r.inlinePicture);
+    const range = [{ start: 0, end: line.end - line.start, height: line.height }];
+    const measured = picture ? wordPictureLine(text, picture, pct)?.autoLines.metrics
+      : measureWordAutoLines(text, range, pct, "flow")?.metrics;
+    if (!measured) return;
+    const { totalHeightPt: height, firstLeadingPt: leading } = measured;
+    const em = text.reduce((max, r) => Math.max(max, r.fontSizePt ?? 10), picture);
+    metrics.push({ height, leading, em });
+    totalHeightPt += height;
+  }
+  const last = metrics.at(-1)!;
+  return { count: lines.length, heightPt: last.height, metrics: {
+    spacingPct: manualLineSpacing(metrics), totalHeightPt, firstLeadingPt: metrics[0].leading,
+    lastTrailingPt: last.height - last.leading - last.em,
+  } };
+}
+
 /** In Word the measured Korean faces use approximately 1.30 times their
  * horizontal font header height for single spacing. Keep Word's own multiple
  * intact and translate to percentages of the em only for HWPX. Apply the
@@ -452,6 +492,9 @@ export function measureWordAutoLines(
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length) return;
   if (runs.some(r => r.inlinePicture)) {
+    if (target === "flow" && lines.length > 1 && runs.some(r => /[\r\n]/.test(r.text))) {
+      return manualPictureLines(runs, lines, pct);
+    }
     const picture = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
     return wordPictureLine(runs, picture, pct, lines)?.autoLines;
   }

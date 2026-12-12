@@ -20,6 +20,9 @@ export function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasEl
     let top = first.bounds.y, bottom = top + first.bounds.height;
     const runs: CanvasTextRun[] = [];
     for (const part of parts) {
+      if (part !== first && part.inlineRow?.hardBreakBefore) {
+        runs.push({ ...text.textRuns?.[0], text: "\n", listTabWidthPt: undefined });
+      }
       top = Math.min(top, part.bounds.y);
       bottom = Math.max(bottom, part.bounds.y + part.bounds.height);
       if (part.type === "text") {
@@ -33,6 +36,7 @@ export function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasEl
     yield {
       ...text, bounds: { x: row.leftPt, y: top, width: row.widthPt, height: bottom - top },
       zIndex: first.zIndex, textRuns: runs, paragraphAlign: row.align,
+      breakHangulWords: parts.some(p => p.breakHangulWords) || undefined,
       firstLineLeadingPt: row.firstLineLeadingPt, paragraphIndent: first.paragraphIndent,
     };
   }
