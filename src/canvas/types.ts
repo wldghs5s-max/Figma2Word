@@ -441,7 +441,26 @@ export interface CanvasVectorSubpath {
   closed: boolean;
 }
 
+/** One measured Word body paragraph. The text itself stays in the page elements. */
+export interface CanvasWordParagraph {
+  id: string;
+  indent: CanvasParagraphIndent;
+  spaceBeforePt: number;
+  spaceAfterPt: number;
+  keepNext?: boolean;
+  keepLines?: boolean;
+  widowControl?: boolean;
+  wordWrap?: boolean;
+}
+
 export interface CanvasPage {
+  /** Native reflow is safe only when these paragraphs account for the whole page. */
+  wordBody?: {
+    marginsPt: CanvasDocument["marginsPt"];
+    paragraphs: CanvasWordParagraph[];
+    /** Word's punctuation wrapping defaults depend on the source layout mode. */
+    compatibilityMode?: number;
+  };
   pageNumber: number; // 1-indexed
   name?: string;
   frameId?: string;

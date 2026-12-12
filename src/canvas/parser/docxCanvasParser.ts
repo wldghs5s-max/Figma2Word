@@ -4,6 +4,7 @@ import { tableEdges } from "../geometry/tableEdges.js";
 import {
   CanvasDocument,
   CanvasPage,
+  CanvasWordParagraph,
   CanvasElement,
   CanvasElementType,
   CanvasTextRun,
@@ -167,6 +168,58 @@ function paragraphGap(previous: PartialParagraphStyle | undefined, current: Part
   const after = same && previous.contextualSpacing ? 0 : previous?.spaceAfterPt ?? 0;
   const before = same && current.contextualSpacing ? 0 : current.spaceBeforePt ?? 0;
   return Math.max(0, before, after);
+}
+
+function wordCompatibilityMode(settings?: string) {
+  for (const [tag] of settings?.matchAll(/<w:compatSetting\b[^>]*>/g) ?? []) {
+    const attrs = parseXmlAttributes(tag);
+    if (attrs["w:name"] !== "compatibilityMode" || attrs["w:uri"] !== "http://schemas.microsoft.com/office/word") continue;
+    const mode = Number(attrs["w:val"]);
+    if (Number.isSafeInteger(mode) && mode > 0) return mode;
+  }
+}
+
+/** A single Word section can reflow only if its page geometry is representable. */
+function supportsBodyFlow(
+  body: string, properties: string, size: { width: number; height: number }, margin: CanvasDocument["marginsPt"]
+) {
+  const attrs = (tag: string) => parseXmlAttributes(properties.match(new RegExp(`<w:${tag}\\b[^>]*>`))?.[0] ?? "");
+  if (size.width > 1584 || size.height > 1584 || Object.values(margin).some(n => n < 0) ||
+      size.width - margin.left - margin.right < 40 || size.height <= margin.top + margin.bottom ||
+      Number(attrs("cols")["w:num"] ?? 1) !== 1 || Number(attrs("pgMar")["w:gutter"] ?? 0) !== 0 ||
+      (attrs("vAlign")["w:val"] ?? "top") !== "top") return false;
+  // The canvas can contain independent objects and partially decoded stories.
+  // Do not mistake those fragments for a complete native body.
+  return !/<wp:anchor\b|<w:(?:pict|object|txbxContent|fldChar|fldSimple|tab|col|altChunk|sym|noBreakHyphen|softHyphen|footnoteReference|endnoteReference|headerReference|footerReference)\b/.test(body)
+    && !/<w:br\b[^>]*w:type=["'](?:column|page)["']|<a:xfrm\b[^>]*\s(?:rot|flipH|flipV)=/.test(body);
+}
+
+/** Every imported fragment must belong to the same editable paragraph. */
+function bodyParagraph(
+  xml: string, parts: CanvasElement[], style: PartialParagraphStyle, width: number
+): CanvasWordParagraph | undefined {
+  const first = parts[0];
+  const text = parts.find(e => e.type === "text");
+  const { lineHeightRule, spaceBeforePt = 0, spaceAfterPt = 0, keepNext, keepLines, widowControl, wordWrap } = style;
+  if (!text || style.contextualSpacing || style.pageBreakBefore || spaceBeforePt < 0 || spaceAfterPt < 0 ||
+      (lineHeightRule !== "exact" && !text.autoLineSpacingPct)) return;
+
+  const row = first.inlineRow;
+  if (row ? parts.some(e => e.inlineRow?.id !== row.id) : parts.length !== 1) return;
+  // In particular, trailing blank lines can be represented by a vertical gap
+  // alone. They cannot be removed when switching to flowing paragraphs.
+  if ((xml.match(/<wp:inline\b/g)?.length ?? 0) !== parts.filter(e => e.type === "image").length) return;
+  if (row && (xml.match(/<w:(?:br|cr)\b/g)?.length ?? 0) !== parts.filter(e => e.inlineRow?.hardBreakBefore).length) return;
+  // Negative or oversized insets were clamped by the page layout. They
+  // no longer describe the original paragraph's available line width.
+  const left = style.leftTwips ?? 0;
+  const firstLine = style.firstLineTwips ?? 0;
+  if (left + Math.min(0, firstLine) < 0 || (style.rightTwips ?? 0) < 0 ||
+      left + Math.max(0, firstLine) + (style.rightTwips ?? 0) > (width - 1) * 20) return;
+  return {
+    id: row?.id ?? first.id, indent: wordIndent(style, undefined, width),
+    spaceBeforePt, spaceAfterPt, keepNext, keepLines, widowControl, wordWrap,
+  };
 }
 
 function paragraphBreakProperties(pPr: string): PartialParagraphStyle {
@@ -1181,6 +1234,9 @@ export class DocxCanvasParser {
     }
     sections.push({ end: bodyBlocks.length, ...parsePageSizeAndMargins(finalProperties, inherited.size, inherited.margin),
       running: sectionRunningContent(finalProperties, running), startType: sectionStartType(finalProperties) });
+    const bodyFlow: CanvasWordParagraph[] = [];
+    const canFlow = sections.length === 1 && !runningParts.size && bodyBlocks.length > 1 &&
+      bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin);
     let sectionIndex = 0;
     let section = sections[sectionIndex];
 
@@ -1294,6 +1350,7 @@ export class DocxCanvasParser {
       const paragraphStyle = this.resolveParagraphStyle(rawTop, styleSheet);
       if (paragraphStyle.pageBreakBefore && currentElements.length > 0) flushPage();
       const listLabel = numbering.next(paragraphStyle);
+      const start = currentElements.length;
       const pSegments = splitParagraphAtPageBreaks(rawParagraph);
       for (let segIdx = 0; segIdx < pSegments.length; segIdx++) {
         if (segIdx > 0) {
@@ -1516,6 +1573,12 @@ export class DocxCanvasParser {
         }
       }
 
+      if (canFlow && !pages.length && bodyFlow.length === bIdx && pSegments.length === 1 && !listLabel) {
+        const width = section.size.width - section.margin.left - section.margin.right;
+        const paragraph = bodyParagraph(rawParagraph, currentElements.slice(start), paragraphStyle, width);
+        if (paragraph) bodyFlow.push(paragraph);
+      }
+
       if (bIdx === section.end && bIdx < bodyBlocks.length - 1) {
         kept = undefined;
         const next = sections[sectionIndex + 1];
@@ -1581,6 +1644,15 @@ export class DocxCanvasParser {
     }
 
     const firstPage = pages[0];
+    // Reflow a measured, variable-height story with following body text.
+    // Standalone labels and pages made solely of picture rows keep their positions.
+    if (canFlow && pages.length === 1 && bodyFlow.length === bodyBlocks.length &&
+        firstPage.elements.some(e => e.autoLineSpacingPct) &&
+        firstPage.elements.some(e => !e.inlineRow && e.id !== bodyFlow[0].id)) {
+      firstPage.wordBody = {
+        marginsPt: section.margin, paragraphs: bodyFlow, compatibilityMode: wordCompatibilityMode(settings),
+      };
+    }
     const docWidthPt = firstPage.bounds.width;
     const docHeightPt = firstPage.bounds.height;
     const docOrientation = docWidthPt > docHeightPt ? "landscape" : "portrait";

@@ -54,6 +54,110 @@ function cellSpacingXml(layout: CanvasCellParagraph) {
   return `<w:spacing w:before="${ptToTwip(layout.spaceBeforePt)}" w:after="${ptToTwip(layout.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>`;
 }
 
+function wordRunXml(
+  run: CanvasTextRun, imageRelMap: Map<string, string>, nextDrawingId: () => number,
+  isTableCell = false, textScalePct = 100
+) {
+  const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
+  const fontAscii = escapeXml(ascii);
+  const fontEastAsia = escapeXml(run.eastAsiaFontFamily || eastAsia);
+  const fontHighAnsi = escapeXml(run.highAnsiFontFamily || ascii);
+  const fontSizeHalfPt = Math.round((run.fontSizePt || 10) * 2);
+  const colorHex = cleanHex(run.color, "000000");
+
+  const boldXml = (run.fontWeight || 400) >= 600 ? "<w:b/>" : "";
+  const italicXml = run.italic ? "<w:i/>" : "";
+  const uXml = run.underline ? '<w:u w:val="single"/>' : "";
+  const strikeXml = run.strike ? "<w:strike/>" : "";
+  const letterSpacingTwips =
+    typeof run.letterSpacingPt === "number" && run.letterSpacingPt !== 0
+      ? ptToTwip(run.letterSpacingPt)
+      : 0;
+  const letterSpacingXml =
+    letterSpacingTwips !== 0 ? `<w:spacing w:val="${letterSpacingTwips}"/>` : "";
+  // Cells default to zero on import. Preserve an explicit reset in body text.
+  const kernXml = run.kerningMinPt !== undefined && (run.kerningMinPt > 0 || !isTableCell)
+    ? `<w:kern w:val="${Math.round(run.kerningMinPt * 2)}"/>`
+    : "";
+  const textScaleXml =
+    textScalePct < 100 && doesRunNeedEastAsiaScale(run)
+      ? `<w:w w:val="${textScalePct}"/>`
+      : "";
+
+  const tab = !!run.listTabWidthPt && run.text.endsWith(" ");
+  const lines = (tab ? run.text.slice(0, -1) : run.text).split(/\r\n|\r|\n/);
+  const textParts = lines.map((l) => `<w:t xml:space="preserve">${escapeXml(l)}</w:t>`);
+  const picture = run.inlinePicture;
+  const relationship = picture && imageRelMap.get(picture.imageRef);
+  const drawing = picture && relationship ? inlinePictureXml(picture, relationship, nextDrawingId()) : "";
+  const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "") + (tab ? "<w:tab/>" : "");
+
+  return `<w:r>
+  <w:rPr>
+    <w:rFonts w:ascii="${fontAscii}" w:hAnsi="${fontHighAnsi}" w:eastAsia="${fontEastAsia}" w:cs="${fontAscii}"/>
+    <w:sz w:val="${fontSizeHalfPt}"/>
+    <w:szCs w:val="${fontSizeHalfPt}"/>
+    <w:color w:val="${colorHex}"/>
+    ${letterSpacingXml}${kernXml}
+    ${textScaleXml}
+    ${boldXml}
+    ${italicXml}
+    ${uXml}
+    ${strikeXml}
+  </w:rPr>
+  ${textXml}
+</w:r>`;
+}
+
+/** Let Word move following paragraphs on edit. Fall back as a unit if
+ * the canvas no longer matches the measured body (e.g. an added shape). */
+function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
+  const body = page.wordBody;
+  if (!body || page.backgroundColor) return;
+  // A failed attempt must not consume ids from the absolute-positioned export.
+  let drawingId = 0;
+  const nextDrawingId = () => ++drawingId;
+  if (page.elements.some(e => e.rotation || e.innerPaddingPt || Object.keys(e.style).length ||
+      (e.verticalAlign && e.verticalAlign !== "top") ||
+      (e.type === "image" && (!e.imageRef || !images.has(e.imageRef))))) return;
+  const elements = [...inlineParagraphs(page.elements)];
+  if (elements.length !== body.paragraphs.length) return;
+  const m = body.marginsPt;
+  const width = page.bounds.width - m.left - m.right;
+  let y = m.top;
+  const content: string[] = [];
+  const toggle = (name: string, value?: boolean) => value === undefined ? "" : `<w:${name} w:val="${value ? 1 : 0}"/>`;
+  for (const [i, p] of body.paragraphs.entries()) {
+    const e = elements[i];
+    const runs = e.textRuns;
+    if (e.type !== "text" || (e.inlineRow?.id ?? e.id) !== p.id || !runs?.length ||
+        (e.paragraphIndent?.firstLinePt ?? 0) !== p.indent.firstLinePt ||
+        runs.some(r => r.inlinePicture && !images.has(r.inlinePicture.imageRef))) return;
+    y += Math.max(p.spaceBeforePt, body.paragraphs[i - 1]?.spaceAfterPt ?? 0);
+    if (Math.abs(e.bounds.y - y) > 0.01 || Math.abs(e.bounds.x - m.left - p.indent.leftPt) > 0.01 ||
+        Math.abs(e.bounds.width - width + p.indent.leftPt + p.indent.rightPt) > 0.01) return;
+    y += e.bounds.height;
+    const run = runs.find(r => r.lineHeightRule);
+    const rule = run?.lineHeightRule;
+    if (!run || (rule !== "auto" && rule !== "exact")) return;
+    const line = rule === "auto" ? Math.round((run.lineHeightPct ?? 120) * 2) : ptToTwip(run.lineHeightPt ?? 0);
+    if (!Number.isFinite(line) || line <= 0) return;
+    const align = e.paragraphAlign ?? "left";
+    content.push(`<w:p><w:pPr>
+      ${toggle("keepNext", p.keepNext)}${toggle("keepLines", p.keepLines)}${toggle("widowControl", p.widowControl)}
+      ${toggle("wordWrap", p.wordWrap)}<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>
+      <w:spacing w:before="${ptToTwip(p.spaceBeforePt)}" w:after="${ptToTwip(p.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>
+      ${paragraphIndentXml(p.indent, false)}<w:jc w:val="${align === "justify" ? "both" : align}"/>
+    </w:pPr>${runs.map(r => wordRunXml(r, images, nextDrawingId)).join("")}</w:p>`);
+  }
+  if (y > page.bounds.height - m.bottom + 0.01) return;
+  return {
+    content: content.join("\n"),
+    compatibilityMode: body.compatibilityMode,
+    margins: `w:top="${ptToTwip(m.top)}" w:right="${ptToTwip(m.right)}" w:bottom="${ptToTwip(m.bottom)}" w:left="${ptToTwip(m.left)}"`,
+  };
+}
+
 function escapeXml(str: string): string {
   if (!str) return "";
   return str
@@ -433,9 +537,8 @@ export class DocxCanvasRenderer {
     zip.file("docProps/core.xml", this.buildCorePropsXml(doc));
     zip.file("docProps/app.xml", this.buildAppPropsXml(doc));
 
-    // 4. word/styles.xml & settings.xml
+    // 4. word/styles.xml
     zip.file("word/styles.xml", this.buildStylesXml(doc.defaultLanguages));
-    zip.file("word/settings.xml", this.buildSettingsXml());
 
     // 5. word/media/
     const imageRelMap = new Map<string, string>(); // resourceId -> rId
@@ -453,8 +556,10 @@ export class DocxCanvasRenderer {
       this.buildDocumentRelsXml(imageRelMap)
     );
 
-    // 7. word/document.xml
-    zip.file("word/document.xml", this.buildDocumentXml(doc, imageRelMap));
+    // 7. Settings must describe the chosen layout, including after a fallback.
+    const body = doc.pages.length === 1 ? wordBodyXml(doc.pages[0], imageRelMap) : undefined;
+    zip.file("word/settings.xml", this.buildSettingsXml(body?.compatibilityMode));
+    zip.file("word/document.xml", this.buildDocumentXml(doc, imageRelMap, body));
 
     return zip;
   }
@@ -569,10 +674,13 @@ export class DocxCanvasRenderer {
 </w:styles>`.trim();
   }
 
-  private buildSettingsXml(): string {
+  private buildSettingsXml(mode?: number): string {
+    const compat = mode && Number.isSafeInteger(mode) && mode > 0
+      ? `<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="${mode}"/></w:compat>`
+      : "";
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:defaultTabStop w:val="720"/>
+  <w:defaultTabStop w:val="720"/>${compat}
 </w:settings>`.trim();
   }
 
@@ -592,17 +700,14 @@ export class DocxCanvasRenderer {
 
   private buildDocumentXml(
     doc: CanvasDocument,
-    imageRelMap: Map<string, string>
+    imageRelMap: Map<string, string>,
+    body: ReturnType<typeof wordBodyXml>
   ): string {
-    const widthTwips = ptToTwip(doc.pageSize?.widthPt || 595.28);
-    const heightTwips = ptToTwip(doc.pageSize?.heightPt || 841.89);
-
-    const pageParagraphs: string[] = [];
+    const pageParagraphs: string[] = body ? [body.content] : [];
     let drawingId = 0;
     const nextDrawingId = () => ++drawingId;
 
-    for (let pIdx = 0; pIdx < doc.pages.length; pIdx++) {
-      const page = doc.pages[pIdx];
+    for (const [pIdx, page] of (body ? [] : doc.pages).entries()) {
       const runsXml: string[] = [];
 
       const pageWidthPt = page.bounds.width || doc.pageSize.widthPt;
@@ -684,7 +789,7 @@ export class DocxCanvasRenderer {
     const orient = isLandscape ? "landscape" : "portrait";
     const sectPrXml = `<w:sectPr>
   <w:pgSz w:w="${finalWidthTwips}" w:h="${finalHeightTwips}" w:orient="${orient}"/>
-  <w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0" w:header="0" w:footer="0" w:gutter="0"/>
+  <w:pgMar ${body?.margins ?? 'w:top="0" w:right="0" w:bottom="0" w:left="0"'} w:header="0" w:footer="0" w:gutter="0"/>
 </w:sectPr>`;
 
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1456,57 +1561,7 @@ export class DocxCanvasRenderer {
         isTableCell
       );
 
-      const renderRun = (run: CanvasTextRun) => {
-        const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
-        const fontAscii = escapeXml(ascii);
-        const fontEastAsia = escapeXml(run.eastAsiaFontFamily || eastAsia);
-        const fontHighAnsi = escapeXml(run.highAnsiFontFamily || ascii);
-        const fontSizeHalfPt = Math.round((run.fontSizePt || 10) * 2);
-        const colorHex = cleanHex(run.color, "000000");
-
-        const boldXml = (run.fontWeight || 400) >= 600 ? "<w:b/>" : "";
-        const italicXml = run.italic ? "<w:i/>" : "";
-        const uXml = run.underline ? '<w:u w:val="single"/>' : "";
-        const strikeXml = run.strike ? "<w:strike/>" : "";
-        const letterSpacingTwips =
-          typeof run.letterSpacingPt === "number" && run.letterSpacingPt !== 0
-            ? ptToTwip(run.letterSpacingPt)
-            : 0;
-        const letterSpacingXml =
-          letterSpacingTwips !== 0 ? `<w:spacing w:val="${letterSpacingTwips}"/>` : "";
-        // Cells default to zero on import. Preserve an explicit reset in body text.
-        const kernXml = run.kerningMinPt !== undefined && (run.kerningMinPt > 0 || !isTableCell)
-          ? `<w:kern w:val="${Math.round(run.kerningMinPt * 2)}"/>`
-          : "";
-        const textScaleXml =
-          textScalePct < 100 && doesRunNeedEastAsiaScale(run)
-            ? `<w:w w:val="${textScalePct}"/>`
-            : "";
-
-        const tab = !!run.listTabWidthPt && run.text.endsWith(" ");
-        const lines = (tab ? run.text.slice(0, -1) : run.text).split(/\r\n|\r|\n/);
-        const textParts = lines.map((l) => `<w:t xml:space="preserve">${escapeXml(l)}</w:t>`);
-        const picture = run.inlinePicture;
-        const relationship = picture && imageRelMap.get(picture.imageRef);
-        const drawing = picture && relationship ? inlinePictureXml(picture, relationship, nextDrawingId()) : "";
-        const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "") + (tab ? "<w:tab/>" : "");
-
-        return `<w:r>
-  <w:rPr>
-    <w:rFonts w:ascii="${fontAscii}" w:hAnsi="${fontHighAnsi}" w:eastAsia="${fontEastAsia}" w:cs="${fontAscii}"/>
-    <w:sz w:val="${fontSizeHalfPt}"/>
-    <w:szCs w:val="${fontSizeHalfPt}"/>
-    <w:color w:val="${colorHex}"/>
-    ${letterSpacingXml}${kernXml}
-    ${textScaleXml}
-    ${boldXml}
-    ${italicXml}
-    ${uXml}
-    ${strikeXml}
-  </w:rPr>
-  ${textXml}
-</w:r>`;
-      };
+      const renderRun = (run: CanvasTextRun) => wordRunXml(run, imageRelMap, nextDrawingId, isTableCell, textScalePct);
 
       // Auto-fit height for pure text elements (or elements with auto-resize), fixed height for cards/buttons
       // For vertically centered elements (v-text-anchor:middle), keep fixed height so Word anchors to middle

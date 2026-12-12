@@ -1221,3 +1221,131 @@ it("keeps the original gaps when a picture paragraph with a blank line spans pag
   const boxes = via.pages.flatMap(p => p.elements.map(e => e.textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")));
   expect(boxes).toEqual(["입장# 안내", "확인", "문의", "Next"]);
 });
+
+async function flowingReport(prefix: string, withPicture = true) {
+  const zip = await JSZip.loadAsync(await manualPictureReport(prefix + "입장", " 안내"));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const follow = (name: string) =>
+    '<w:p><w:pPr><w:spacing w:before="60" w:after="0" w:line="400" w:lineRule="exact"/>' +
+    '<w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/>' +
+    '<w:sz w:val="24"/></w:rPr><w:t>' + name + '</w:t></w:r></w:p>';
+  const result = xml.replace('<w:p><w:r><w:t>Next</w:t></w:r></w:p>', follow("신분증 지참") + follow("서류 확인"));
+  zip.file("word/document.xml", withPicture ? result : result.replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/, ""));
+  return zip;
+}
+
+it.each([true, false])("lets later paragraphs follow a blank line inserted in Word (picture %s)", async withPicture => {
+  const input = await (await flowingReport("\n", withPicture)).generateAsync({ type: "nodebuffer" });
+  const pipe = new CanvasPipeline();
+  const { canvasDocument } = await pipe.convertDocxToHwpx(input);
+  const output = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const zip = await JSZip.loadAsync(output);
+  const xml = await zip.file("word/document.xml")!.async("string");
+  expect(xml).not.toContain("<w:txbxContent>");
+  expect(xml.match(/<w:p>/g)).toHaveLength(3);
+  expect(xml).toContain('w:top="600" w:right="600" w:bottom="600" w:left="600"');
+  expect(xml.match(/<w:jc w:val="center"/g)).toHaveLength(2);
+  expect(xml.match(/<wp:inline\b/g)?.length ?? 0).toBe(Number(withPicture));
+  const original = canvasDocument.pages[0].elements.slice(-2);
+  expect(original[1].bounds.y - original[0].bounds.y).toBeCloseTo(23);
+  for (const count of [0, 1, 2]) {
+    zip.file("word/document.xml", xml.replace("<w:br/>", "<w:br/>".repeat(count)));
+    const actual = await pipe.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+    const ref = await flowingReport("\n".repeat(count), withPicture);
+    const expected = await pipe.convertDocxToHwpx(await ref.generateAsync({ type: "nodebuffer" }));
+    const tail = actual.canvasDocument.pages[0].elements.slice(-2);
+    expect(tail.map(e => e.bounds)).toEqual(expected.canvasDocument.pages[0].elements.slice(-2).map(e => e.bounds));
+    expect(tail[0].bounds.y - original[0].bounds.y).toBeCloseTo((count - 1) * 20.749, 1);
+    expect(tail.map(e => e.paragraphAlign)).toEqual(["center", "center"]);
+  }
+});
+
+it("keeps native body indents, paragraph spacing and individual pagination flags", async () => {
+  const zip = await flowingReport("접수\n");
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("<w:pPr>", '<w:pPr><w:keepNext/><w:keepLines/><w:widowControl w:val="0"/>' +
+    '<w:ind w:left="240" w:right="80" w:hanging="100"/>').replace('w:after="160"', 'w:after="220"'));
+  const { word, direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word).not.toContain("<w:txbxContent>");
+  expect(word).toContain('<w:ind w:left="240" w:right="80" w:hanging="100"/>');
+  expect(word).toContain('<w:keepNext w:val="1"/><w:keepLines w:val="1"/><w:widowControl w:val="0"/>');
+  expect(word).toContain('w:after="220"');
+  expect(via.pages[0].elements.map(e => e.bounds)).toEqual(direct.pages[0].elements.map(e => e.bounds));
+});
+
+it("falls back as a whole without consuming drawing ids if an element moves", async () => {
+  const input = await (await flowingReport("\n")).generateAsync({ type: "nodebuffer" });
+  const { direct } = await roundtrip(input);
+  const page = direct.pages[0];
+  expect(page.wordBody).toBeDefined();
+  page.elements.at(-1)!.bounds.y += 8;
+  const writer = new DocxCanvasRenderer();
+  const output = await writer.buildZip(direct);
+  const xml = await output.file("word/document.xml")!.async("string");
+  expect(xml.match(/<w:txbxContent>/g)).toHaveLength(3);
+  expect(xml).toContain('<wp:docPr id="1"');
+  delete page.wordBody;
+  const fallback = await writer.buildZip(direct);
+  expect(xml).toBe(await fallback.file("word/document.xml")!.async("string"));
+});
+
+it.each(["empty paragraph", "trailing break", "columns", "extra page"])(
+  "keeps page coordinates when a native body would lose layout (%s)", async kind => {
+    const zip = await flowingReport("");
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const changed = kind === "empty paragraph" ? xml.replace("</w:p>", "</w:p><w:p></w:p>") :
+      kind === "trailing break" ? xml.replace("</w:p>", "<w:r><w:br/></w:r></w:p>") :
+      kind === "columns" ? xml.replace("</w:sectPr>", '<w:cols w:num="2"/></w:sectPr>') :
+      xml.replace("</w:p>", '<w:r><w:br w:type="page"/></w:r></w:p>');
+    zip.file("word/document.xml", changed);
+    const { direct, via, word } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+    expect(direct.pages[0].wordBody).toBeUndefined();
+    expect(word).toContain("<w:txbxContent>");
+    expect(word.match(/<wp:inline\b/g)).toHaveLength(1);
+    expect(via.pages).toHaveLength(direct.pages.length);
+  }
+);
+
+it.each([
+  ['w:gutter="0"', 'w:gutter="180"'],
+  ['w:w="8400"', 'w:w="33800"'],
+  ["</w:sectPr>", '<w:vAlign w:val="center"/></w:sectPr>'],
+  ["<w:pPr>", '<w:pPr><w:ind w:left="-100"/>'],
+  ["<w:r>", '<w:r><w:br w:type="column"/>'],
+  ["<w:r>", '<w:r><w:footnoteReference w:id="5"/>'],
+  ["<a:xfrm>", '<a:xfrm flipH="1">'],
+])("leaves unsupported Word layout on the canvas (%s to %s)", async (before, after) => {
+  const zip = await flowingReport("\n");
+  const xml = await zip.file("word/document.xml")!.async("string");
+  expect(xml).toContain(before);
+  zip.file("word/document.xml", xml.replace(before, after));
+  const { word, direct } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(direct.pages[0].wordBody).toBeUndefined();
+  expect(word).toContain("<w:txbxContent>");
+});
+
+it("does not claim a native body if an additional inline drawing is unresolved", async () => {
+  const zip = await flowingReport("\n");
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const picture = xml.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0];
+  const missing = picture.replace(/r:embed="[^"]*"/, 'r:embed="missing"');
+  expect(missing).not.toBe(picture);
+  zip.file("word/document.xml", xml.replace(picture, picture + missing));
+  const { word, direct } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(direct.pages[0].wordBody).toBeUndefined();
+  expect(word).toContain("<w:txbxContent>");
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(1);
+});
+
+it.each([12, 15])("preserves Word compatibility mode %i for body wrapping only", async mode => {
+  const zip = await flowingReport("\n");
+  const settings = await zip.file("word/settings.xml")!.async("string");
+  zip.file("word/settings.xml", settings.replace('w:val="15" w:name="compatibilityMode"',
+    'w:name="compatibilityMode" w:val="' + mode + '"'));
+  const { direct } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const writer = new DocxCanvasRenderer();
+  const read = async () => (await writer.buildZip(direct)).file("word/settings.xml")!.async("string");
+  expect(await read()).toContain('w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="' + mode + '"');
+  direct.pages[0].elements.at(-1)!.bounds.y += 1;
+  expect(await read()).not.toContain("compatibilityMode");
+});
