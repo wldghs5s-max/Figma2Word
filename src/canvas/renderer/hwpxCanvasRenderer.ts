@@ -28,41 +28,42 @@ type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
 
 /** Hancom advances from the previous baseline. Word positions each baseline
- * inside its own line. Use the paragraph gap first and shorten a single
- * fixed advance only if the gap would otherwise have to be negative. */
-function cellSpacing(layouts: CanvasCellParagraph[] | undefined, index: number) {
+ * inside its own line. A single line can absorb a negative gap, but changing
+ * a wrapped paragraph's line height would move all its internal lines. */
+function cellSpacing(layouts: CanvasCellParagraph[] | undefined, offsets: (number | undefined)[], index: number) {
   const layout = layouts?.[index];
-  const offset = layout?.singleLineOffsetPt;
+  const offset = offsets[index];
   const before = layout?.spaceBeforePt ?? 0;
   const height = layout?.lineHeightPt;
   if (offset === undefined || !height) return { before, height };
-  const prev = layouts?.[index - 1]?.singleLineOffsetPt;
-  const next = layouts?.[index + 1];
-  const gap = next?.singleLineOffsetPt === undefined ? 0 : next.spaceBeforePt + next.singleLineOffsetPt - offset;
+  const boundary = before + offset - (offsets[index - 1] ?? offset);
+  const next = offsets[index + 1];
+  const gap = next === undefined ? 0 : (layouts?.[index + 1]?.spaceBeforePt ?? 0) + next - offset;
   return {
-    before: Math.max(0, before + offset - (prev ?? offset)),
-    height: height + Math.min(0, gap),
+    before: layouts?.[index - 1]?.wrappedLines ? boundary : Math.max(0, boundary),
+    height: layout?.wrappedLines ? height : height + Math.min(0, gap),
   };
 }
 
 /** Hancom aligns the bottom of the last glyph or picture. Word aligns the
  * entire line, including the descent below the picture baseline. */
-function cellTrailingSpace(cell: CanvasTableCell, heightPt: number): number {
+function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (number | undefined)[]): number {
   if (cell.verticalAlign !== "center" && cell.verticalAlign !== "bottom") return 0;
   const layouts = cell.paragraphLayouts;
   const last = layouts?.at(-1);
-  if (!layouts || !last?.lineHeightPt || last.singleLineOffsetPt === undefined) return 0;
+  const offset = offsets.at(-1);
+  if (!layouts || !last?.lineHeightPt || offset === undefined) return 0;
   const runs = cell.paragraphs?.at(-1) ?? cell.textRuns;
   const tallest = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0);
   const descent = runs.some(r => r.inlinePicture)
-    ? last.lineHeightPt * 0.2 : last.lineHeightPt - last.singleLineOffsetPt - tallest;
+    ? last.lineHeightPt * 0.2 : last.lineHeightPt - offset - tallest;
   // Don't enlarge a tight row or estimate the height of unmeasured lines.
   let room = heightPt - (cell.innerPaddingPt?.top ?? 0) - (cell.innerPaddingPt?.bottom ?? 0);
-  for (const layout of layouts) {
-    if (!layout.lineHeightPt || layout.singleLineOffsetPt === undefined) return 0;
-    room -= layout.spaceBeforePt + layout.lineHeightPt + layout.spaceAfterPt;
+  for (const [index, layout] of layouts.entries()) {
+    if (!layout.lineHeightPt || offsets[index] === undefined) return 0;
+    room -= layout.spaceBeforePt + layout.lineHeightPt * (layout.wrappedLines?.count ?? 1) + layout.spaceAfterPt;
   }
-  return Math.max(0, Math.min(descent, room + last.lineHeightPt - last.singleLineOffsetPt - tallest));
+  return Math.max(0, Math.min(descent, room + last.lineHeightPt - offset - tallest));
 }
 
 /** The local geometry stays unrotated. Hancom sizes the display box after applying the matrix. */
@@ -573,7 +574,8 @@ export class HwpxCanvasRenderer {
       const horizontal = align === "center" ? "CENTER" : align === "right" ? "RIGHT" : align === "justify" ? "JUSTIFY" : "LEFT";
       // Viewer 13 reads paragraph space and FIXED line height in half-HWPUNITs.
       // Use even values to avoid baseline jumps with fractional point sizes.
-      const before = Math.max(0, ptToHwpu(beforePt) * 2);
+      // A signed paragraph margin adjusts only the boundary after a soft wrap.
+      const before = ptToHwpu(beforePt) * 2;
       const after = Math.max(0, ptToHwpu(afterPt) * 2);
       let spacingType: ParaPrEntry["spacingType"] = "PERCENT";
       let spacingValue = 160;
@@ -1945,20 +1947,24 @@ ${paraPrEntries}
 
         const parasXml: string[] = [];
         const paragraphs = cell.paragraphs?.length ? cell.paragraphs : [cell.textRuns];
-        const firstLayout = cell.paragraphLayouts?.[0];
-        const wrappedLeading = paragraphs.length === 1 && firstLayout?.singleLineOffsetPt === undefined
-          ? wrappedPictureLeading(paragraphs[0], cell.firstLineLeadingPt, firstLayout) : undefined;
+        const offsets = paragraphs.map((para, index) => {
+          const layout = cell.paragraphLayouts?.[index];
+          if (layout?.singleLineOffsetPt !== undefined) return layout.singleLineOffsetPt;
+          const leading = layout?.wrappedLines?.firstLineLeadingPt;
+          if (!para.some(run => run.inlinePicture)) return leading;
+          return wrappedPictureLeading(para, leading ?? (paragraphs.length === 1 ? cell.firstLineLeadingPt : undefined), layout);
+        });
         for (const [index, para] of paragraphs.entries()) {
           const layout = cell.paragraphLayouts?.[index];
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
-          const adjusted = cellSpacing(cell.paragraphLayouts, index);
+          const adjusted = cellSpacing(cell.paragraphLayouts, offsets, index);
           const maxFs = para.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 10);
           const paraId = (line: number, count: number) => p.getParaPrId(
             layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture,
-            layout?.singleLineOffsetPt !== undefined || wrappedLeading !== undefined));
+            offsets[index] !== undefined));
         }
 
         const vertAlignAttr =
@@ -1967,8 +1973,8 @@ ${paraPrEntries}
         const isHeader = r < (td.headerRowCount ?? 1) ? "1" : "0";
         // Leading belongs inside the first line. Do not add it to row height or repeat it on hard breaks.
         const pad = cell.innerPaddingPt ?? {};
-        const top = (pad.top ?? 0) + (wrappedLeading ?? cell.firstLineLeadingPt ?? 0);
-        const bottom = (pad.bottom ?? 0) + cellTrailingSpace(cell, cellHHwpu / 100);
+        const top = (pad.top ?? 0) + (offsets[0] ?? cell.firstLineLeadingPt ?? 0);
+        const bottom = (pad.bottom ?? 0) + cellTrailingSpace(cell, cellHHwpu / 100, offsets);
         const hasPadding = cell.innerPaddingPt !== undefined || top > 0 || bottom > 0;
         const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(top)}" bottom="${ptToHwpu(bottom)}"/>` : "";
 

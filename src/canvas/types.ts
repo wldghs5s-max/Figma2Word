@@ -254,6 +254,8 @@ export interface CanvasCellParagraph {
   paragraphIndent?: CanvasParagraphIndent;
   /** Leading above text or the tallest inline object on a measured single fixed line, including zero. */
   singleLineOffsetPt?: number;
+  /** Measured multi-line paragraph with exact spacing. Soft wraps stay editable. */
+  wrappedLines?: { count: number; firstLineLeadingPt: number };
   align: "left" | "center" | "right" | "justify";
   spaceBeforePt: number;
   spaceAfterPt: number;

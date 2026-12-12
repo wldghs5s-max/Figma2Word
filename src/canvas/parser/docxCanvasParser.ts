@@ -278,12 +278,14 @@ function measurePictureParagraph(
     : [{ ...style, text: " " }];
   const lines = wordTextLines(measured, box.followingWidth, box.firstWidth);
   const inset = indent.leftPt || indent.rightPt || indent.firstLinePt ? indent : undefined;
-  const fixed = style.lineHeightRule === "exact" && lines.length === 1 ? style.lineHeightPt : undefined;
+  const fixed = style.lineHeightRule === "exact" ? style.lineHeightPt : undefined;
   const tallest = fixed ? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0) : 0;
   const firstLineLeadingPt = runs.length ? wordFirstLineLeading(measured, lines[0].end) : undefined;
+  const fits = fixed && tallest && tallest <= fixed;
   return {
     paragraphIndent: measuredIndent(inset, lines),
-    singleLineOffsetPt: fixed && tallest && tallest <= fixed ? firstLineLeadingPt ?? 0 : undefined,
+    singleLineOffsetPt: fits && lines.length === 1 ? firstLineLeadingPt ?? 0 : undefined,
+    wrappedLines: fits && lines.length > 1 ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined,
     firstLineLeadingPt,
     height: wordTextHeight(lines),
   };
@@ -2117,6 +2119,7 @@ export class DocxCanvasParser {
       paragraphLayouts.push({
         paragraphIndent: layout.paragraphIndent,
         singleLineOffsetPt: layout.singleLineOffsetPt,
+        wrappedLines: layout.wrappedLines,
         align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
         lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
         lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,

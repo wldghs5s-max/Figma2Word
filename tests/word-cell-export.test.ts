@@ -12,8 +12,10 @@ async function tableRoundtrip(input: Buffer) {
   const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
   const via = await pipeline.convertDocxToHwpx(docx);
   const table = (result: typeof direct) => result.canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
-  const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
-  return { source: table(direct), target: table(via), word, section };
+  const hwpx = await JSZip.loadAsync(via.hwpxBuffer!);
+  const section = await hwpx.file("Contents/section0.xml")!.async("string");
+  const header = await hwpx.file("Contents/header.xml")!.async("string");
+  return { source: table(direct), target: table(via), word, section, header };
 }
 
 it("uses real paragraphs in DOCX cells, preserving mixed alignment, collapsed gaps and the intervening empty line", async () => {
@@ -105,6 +107,75 @@ it("positions adjacent fixed lines by their baselines without changing the sourc
       Number(style.match(/<hc:prev value="(\d+)"/)![1]) / 200];
   });
   expect(layout).toEqual([[20, 0], [22, 18], [20, 0]]);
+});
+
+async function wrappedCells() {
+  const pkg = await JSZip.loadAsync(await makeCellAlignmentReport());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  const sample = body.match(/<w:p>[\s\S]*?<\/w:p>/)![0];
+  const para = (height: number, gap: number, later: boolean, plain = false) => {
+    const p = sample.replace('w:line="440"', 'w:line="' + height * 20 + '"').replace('w:after="120"', 'w:after="0"')
+      .replace('w:before="0"', 'w:before="' + gap * 20 + '"')
+      .replace("Alpha ", later ? "Please review the schedule for the team meeting and share the notes " : "Review ")
+      .replace(" End", later ? " with all members." : " the schedule for the team meeting and share notes with all members.");
+    return plain ? p.replace(/<w:drawing>[\s\S]*?<\/w:drawing>/, "") : p;
+  };
+  const row = (anchor: string, content: string) =>
+    '<w:tr><w:trPr><w:trHeight w:val="2640" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    '<w:tcMar><w:top w:w="40" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/></w:tcMar>' +
+    '<w:vAlign w:val="' + anchor + '"/></w:tcPr>' + content + '</w:tc></w:tr>';
+  const rows = row("top", para(18, 0, true) + para(28, 5, false)) +
+    row("bottom", para(28, 0, false) + para(18, 2, true)) +
+    row("center", para(18, 0, false, true) + para(28, 6, true, true));
+  let id = 0;
+  pkg.file("word/document.xml", body.replace(/<w:tr>[\s\S]*<\/w:tr>/, rows)
+    .replace(/<wp:docPr id="\d+"/g, () => '<wp:docPr id="' + ++id + '"'));
+  return pkg.generateAsync({ type: "nodebuffer" });
+}
+
+it("retains measured wrap counts and first-line leading without inserting manual breaks", async () => {
+  const { source, target, word, section } = await tableRoundtrip(await wrappedCells());
+  for (const table of [source, target]) {
+    const layouts = table.cells.flat().flatMap(c => c.paragraphLayouts!);
+    expect(layouts.map(p => p.wrappedLines?.count)).toEqual([2, 2, 2, 2, 2, 2]);
+    expect(layouts.map(p => p.wrappedLines?.firstLineLeadingPt)).toEqual(
+      [4.8, 10.4, 10.4, 4.8, 4.8, 12.8].map(n => expect.closeTo(n)));
+    expect(layouts.every(p => p.singleLineOffsetPt === undefined)).toBe(true);
+    expect(layouts.map(p => p.spaceBeforePt)).toEqual([0, 5, 0, 2, 0, 6]);
+  }
+  expect(word).not.toContain("<w:br");
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(4);
+  expect(section.match(/<hp:pic\b/g)).toHaveLength(4);
+});
+
+it("shifts only the paragraph boundary when the next wrapped line height changes", async () => {
+  const { header, section } = await tableRoundtrip(await wrappedCells());
+  const styles = new Map([...header.matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/hh:paraPr>/g)]
+    .map(m => [m[1], m[2]]));
+  const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+  const spacing = cells.map(c => [...c.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(m => {
+    const style = styles.get(m[1])!;
+    return [Number(style.match(/<hh:lineSpacing type="FIXED" value="(\d+)"/)![1]) / 200,
+      Number(style.match(/<hc:prev value="(-?\d+)"/)![1]) / 200];
+  }));
+  expect(spacing).toEqual([[[18, 0], [28, 13]], [[28, 0], [18, -6]], [[18, 0], [28, 14]]]);
+  expect(cells.map(c => c.match(/<hp:cellMargin [^>]*top="(\d+)" bottom="(\d+)"/)!.slice(1)))
+    .toEqual([["440", "300"], ["1240", "660"], ["680", "620"]]);
+});
+
+it("does not estimate missing line boxes or add bottom space to overfull cells", async () => {
+  const pkg = await JSZip.loadAsync(await wrappedCells());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  const rows = body.match(/<w:tr>[\s\S]*?<\/w:tr>/g)!;
+  pkg.file("word/document.xml", body
+    .replace(rows[0], rows[0].replace('w:lineRule="exact"', 'w:lineRule="auto"'))
+    .replace(rows[1], rows[1].replaceAll('cy="152400"', 'cy="406400"'))
+    .replace(rows[2], rows[2].replace('w:val="2640"', 'w:val="1200"')));
+  const { source, section } = await tableRoundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+  expect(source.cells[0][0].paragraphLayouts![0].wrappedLines).toBeUndefined();
+  expect(source.cells[1][0].paragraphLayouts!.every(p => !p.wrappedLines)).toBe(true);
+  expect(source.cells[2][0].paragraphLayouts!.map(p => p.wrappedLines?.count)).toEqual([2, 2]);
+  expect([...section.matchAll(/<hp:cellMargin [^>]*bottom="(\d+)"/g)].map(m => +m[1])).toEqual([300, 300, 300]);
 });
 
 // Word moves v-text-anchor to the shape, removes o:title and omits VML
