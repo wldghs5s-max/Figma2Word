@@ -1713,9 +1713,14 @@ export class DocxCanvasParser {
     const header = cellShape?.[2] === undefined ? {} : { tableHeaderRows: Number(cellShape[2]) };
     const savedCell = savedRect && cellShape && altText.match(cellIdPattern);
     // Word omits single spacing in both the paragraph and document defaults
-    // on save. Restore native flow defaults only for our exported inline boxes.
-    const savedInline = savedRect && /^s_\d+_\d+$/.test(attrs.id ?? "") &&
-      /^inline_\d+_\d+_\d+(?:_span_\d+)?$/.test(altText ?? "");
+    // on save. Restore native flow defaults only for our exported text.
+    const savedExport = savedRect && /^s_\d+_\d+$/.test(attrs.id ?? "");
+    const inlineLabel = /^inline_\d+_\d+_\d+(?:_span_\d+)?$/.test(altText ?? "");
+    const savedInline = savedExport && inlineLabel;
+    // Word assigns o:spid when saving our VML. On subsequent exports
+    // the shape id records that Word has already sized the paragraph.
+    const savedParagraph = (inlineLabel || /^flow_p_\d+_\d+(?:_part_\d+)?$/.test(altText ?? "")) &&
+      (savedExport || /^s_\d+_\d+_flow$/.test(attrs.id ?? ""));
     const elementName = titleText || attrs["name"] ||
       (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
 
@@ -1946,6 +1951,12 @@ export class DocxCanvasParser {
       };
     }
     const parasToProcess = paragraphs.length > 0 ? paragraphs : [shapeXml];
+    const plainBox = tag === "rect" && !filled && !stroked && verticalAlign === "top" &&
+      !innerPaddingPt?.top && !innerPaddingPt?.bottom;
+    const wrap = styleMap["mso-wrap-style"]?.toLowerCase();
+    const wordBoxWrap = savedParagraph && plainBox && autoFit && !rotation && !innerPaddingPt?.left &&
+      !innerPaddingPt?.right && paragraphs.length === 1 && !/<wp:inline\b/.test(shapeXml) &&
+      (wrap === "none" || wrap === "square") ? wrap : undefined;
     const textRuns: CanvasTextRun[] = [];
     let paragraphIndent: CanvasParagraphIndent | undefined;
     let firstLineLeadingPt: number | undefined;
@@ -1959,16 +1970,14 @@ export class DocxCanvasParser {
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
-      const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline);
+      const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap);
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, width, relsMap);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
       if (parasToProcess.length === 1 && pRuns.some(r => r.listTabWidthPt)) {
         paragraphIndent = wordIndent(pStyle, undefined, width);
       }
-      const plainLineBox = tag === "rect" && !filled && !stroked && verticalAlign === "top" &&
-        (pStyle.lineHeightRule === "exact" || pStyle.lineHeightRule === "auto") &&
-        !innerPaddingPt?.top && !innerPaddingPt?.bottom;
+      const plainLineBox = plainBox && (pStyle.lineHeightRule === "exact" || pStyle.lineHeightRule === "auto");
       if (parasToProcess.length === 1 && (hasPicture || plainLineBox)) {
         // Restore leading on plain text boxes only if their height matches
         // the measured paragraph. Keep arbitrary shape geometry intact.
@@ -1986,8 +1995,8 @@ export class DocxCanvasParser {
           breakBeforePicture = layout.autoLines?.metrics?.breakBeforePicture;
           // Word saves fitted labels at their actual text width. A viewer
           // with slightly wider glyphs can wrap the last word out of the box.
-          if (savedRect && plainLineBox && !rotation && !hasPicture && autoFit && layout.singleLineOffsetPt !== undefined &&
-              styleMap["mso-wrap-style"]?.toLowerCase() === "none" && isWordToggleEnabled(pXml, "w:wordWrap") === false) {
+          if ((savedRect || wordBoxWrap) && plainLineBox && !rotation && !hasPicture && autoFit && layout.singleLineOffsetPt !== undefined &&
+              wrap === "none" && isWordToggleEnabled(pXml, "w:wordWrap") === false) {
             singleLine = true;
           }
         }
@@ -2064,6 +2073,7 @@ export class DocxCanvasParser {
       breakBeforePicture,
       breakHangulWords: splitHangul,
       hwpxFitSingleLine,
+      wordBoxWrap,
       singleLine,
       verticalAlign,
       vectorPath,

@@ -223,15 +223,112 @@ const savedLabel = '<v:rect id="label" o:spid="_x0000_s1028" filled="f" stroked=
   '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="24"/></w:rPr>' +
   '<w:t>Nanum Myeongjo 31</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect>';
 
-async function convertedLabel(shape: string) {
+async function labelDocument(shape: string, styles?: string) {
   const xml = "<w:document><w:body><w:p><w:r><w:pict>" + shape + "</w:pict></w:r></w:p></w:body></w:document>";
-  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const zip = new JSZip().file("word/document.xml", xml);
+  if (styles) zip.file("word/styles.xml", styles);
+  return zip.generateAsync({ type: "nodebuffer" });
+}
+
+async function convertedLabel(shape: string) {
+  const input = await labelDocument(shape);
   const { hwpxBuffer } = await new CanvasPipeline().convertDocxToHwpx(input);
   const section = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
   const boxes = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
   expect(boxes).toHaveLength(1);
   return boxes[0];
 }
+
+const savedParagraph = savedLabel.replace('id="label"', 'id="s_0_0" alt="flow_p_1_0"');
+
+it.each([
+  ["left", "flow_p_1_0"], ["center", "flow_p_1_0"], ["right", "flow_p_1_0"],
+  ["center", "inline_0_0_3"], ["right", "inline_1_0_2_span_1"],
+])("retains a fitted Word paragraph's %s anchor across repeated exports of %s", async (align, id) => {
+  const shape = savedParagraph.replace("flow_p_1_0", id).replace("<w:pPr>", '<w:pPr><w:jc w:val="' + align + '"/>');
+  let input = await labelDocument(shape);
+  for (let pass = 0; pass < 3; pass++) {
+    const { via, word, section } = await roundtrip(input);
+    const box = via.pages[0].elements[0];
+    expect(box.bounds).toEqual({ x: 30, y: 60, width: 110.75, height: 22 });
+    expect(box.singleLine).toBe(true);
+    expect(box.paragraphAlign).toBe(align);
+    expect(word).toContain("mso-wrap-style:none");
+    expect(section).toMatch(/<hp:subList\b[^>]*lineWrap="SQUEEZE"/);
+    expect(section).toContain('lastWidth="11075"');
+    input = await new DocxCanvasRenderer().renderToBuffer(via);
+  }
+});
+
+function implicitFlowBox(wrap: string) {
+  return savedParagraph.replace("flow_p_1_0", "flow_p_1_0_part_2")
+    .replace("width:110.75pt;height:22pt", "width:360pt;height:20.75pt")
+    .replace("mso-wrap-style:none", "mso-wrap-style:" + wrap)
+    .replace(/<w:wordWrap[^>]*\/><w:spacing[^>]*\/>/, "")
+    .replaceAll("Arial", "맑은 고딕").replace("Nanum Myeongjo 31", "신청자는 접수처로 와 주세요");
+}
+
+it.each(["none", "square"])("recovers omitted single spacing without changing a Word box wrapped as %s", async wrap => {
+  const { direct, via, word, hwpx } = await roundtrip(await labelDocument(implicitFlowBox(wrap)));
+  for (const doc of [direct, via]) {
+    const box = doc.pages[0].elements[0];
+    expect(box.autoLineSpacingPct).toEqual([173]);
+    expect(box.firstLineLeadingPt).toBeCloseTo(4.374609375, 5);
+    expect(box.bounds.width).toBe(360);
+    expect(box.singleLine).toBeUndefined();
+  }
+  expect(word).toContain("mso-wrap-style:" + wrap);
+  expect(word).toContain('w:line="240" w:lineRule="auto"');
+  for (const bytes of hwpx) {
+    const xml = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+    expect(xml).toMatch(/<hp:textMargin\b[^>]*top="437"/);
+  }
+});
+
+it("retains a closing mark that just fits the saved Word width after restoring implicit spacing", async () => {
+  const text = "방문 날짜를 확인하세요.";
+  const advance = wordTextWidth([{ text, fontFamily: "맑은 고딕", fontSizePt: 12 }]);
+  const width = Math.ceil(advance * 20) / 20;
+  const shape = implicitFlowBox("none").replace("360pt", width + "pt").replace("신청자는 접수처로 와 주세요", text);
+  const { direct, via, hwpx } = await roundtrip(await labelDocument(shape));
+  for (const doc of [direct, via]) {
+    const box = doc.pages[0].elements[0];
+    expect(box.bounds.width).toBe(width);
+    expect(box.hwpxFitSingleLine).toBe(true);
+  }
+  for (const bytes of hwpx) {
+    const section = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+    expect(section).toContain('lineWrap="SQUEEZE"');
+    expect(section).toContain('<hp:t>' + text + '</hp:t>');
+  }
+});
+
+it("keeps an inherited exact pitch even when it is tighter than a typical caption", async () => {
+  const shape = implicitFlowBox("square");
+  const styles = '<w:styles><w:docDefaults><w:pPrDefault><w:pPr><w:spacing w:line="280" w:lineRule="exact"/>' +
+    '</w:pPr></w:pPrDefault></w:docDefaults></w:styles>';
+  const { direct, via, word } = await roundtrip(await labelDocument(shape.replace("20.75pt", "14pt"), styles));
+  expect(word).not.toContain("<w:wordWrap");
+  for (const doc of [direct, via]) {
+    expect(doc.pages[0].elements[0].textRuns?.[0]).toMatchObject({ lineHeightPt: 14, lineHeightRule: "exact" });
+  }
+});
+
+it("limits Word paragraph recovery to exported text boxes", async () => {
+  const shape = implicitFlowBox("square");
+  for (const other of [
+    shape.replace(' o:spid="_x0000_s1028"', ""), shape.replace("s_0_0", "label"),
+    shape.replace("flow_p_1_0_part_2", "Artwork"), shape.replace('filled="f"', 'filled="t"'),
+    shape.replace("mso-fit-shape-to-text:t", "mso-fit-shape-to-text:f"), shape.replace("position:absolute", "rotation:5;position:absolute"),
+    shape.replace("0,0,0,0", "2pt,0,0,0"), shape.replace('mso-wrap-style:square', 'mso-wrap-style:tight'),
+  ]) {
+    const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await labelDocument(other));
+    const box = canvasDocument.pages[0].elements[0];
+    expect(box.textRuns?.[0].lineHeightRule).toBeUndefined();
+    expect(box.autoLineSpacingPct).toBeUndefined();
+    expect(box.wordBoxWrap).toBeUndefined();
+  }
+});
 
 it.each(["0", "false"])("keeps a Word-saved label on one line at its original width with wordWrap=%s", async value => {
   const box = await convertedLabel(savedLabel.replace('w:val="0"', 'w:val="' + value + '"'));

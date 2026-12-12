@@ -916,6 +916,8 @@ export class DocxCanvasRenderer {
       // In Word, VML nowrap shrinks the rectangle to the text even with fit-to-text off.
       // Preserve the grid or paragraph width for alignment and natural line breaks.
       wrapStyle = "mso-wrap-style:square";
+    } else if (hasText && elem.wordBoxWrap) {
+      wrapStyle = "mso-wrap-style:" + elem.wordBoxWrap;
     } else if (hasText) {
       const isAutoWidth = elem.textAutoResize === "WIDTH_AND_HEIGHT";
       if (!isAutoWidth) {
@@ -947,10 +949,10 @@ export class DocxCanvasRenderer {
     let effectiveWidth = width;
     let adjustedX = x;
     let buffer = 0;
-    if (elem.type === "text" && elem.textAutoResize === "WIDTH_AND_HEIGHT") {
+    if (!elem.wordBoxWrap && elem.type === "text" && elem.textAutoResize === "WIDTH_AND_HEIGHT") {
       buffer = Math.max(3, effectiveWidth * 0.03);
       effectiveWidth += buffer;
-    } else if (hasText && wrapStyle === "mso-wrap-style:none") {
+    } else if (hasText && !elem.wordBoxWrap && wrapStyle === "mso-wrap-style:none") {
       buffer = Math.max(2, Math.min(8, effectiveWidth * 0.025));
       effectiveWidth += buffer;
     }
@@ -1543,7 +1545,7 @@ export class DocxCanvasRenderer {
       const isSingleLine = Boolean(
         !hasHardNewline &&
         (elem.singleLine === true ||
-          (elem.singleLine !== false &&
+          (!elem.wordBoxWrap && elem.singleLine !== false &&
             (elem.textAutoResize === "WIDTH_AND_HEIGHT" ||
               (elem.bounds.height > 0 &&
                 firstLineHeight &&
@@ -1578,7 +1580,7 @@ export class DocxCanvasRenderer {
       const isTightLine = !!(firstLineHeight && firstLineHeight < maxFontSize * 1.25);
       const isVerticallyCenteredSingleLine = elem.verticalAlign === "center" && isSingleLine;
       const spacingRun = !isTableCell
-        ? elem.textRuns.find(run => inline ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
+        ? elem.textRuns.find(run => (inline || elem.wordBoxWrap) ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
       const lineRule = spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
 
       const spacingXml = lineRule === "auto"
@@ -1657,7 +1659,9 @@ export class DocxCanvasRenderer {
     // separately from the header count so that margin edits survive reimport.
     const inset = insetCorrection ? `_inset${insetCorrection}` : "";
     const header = headerRowCount !== undefined && headerRowCount >= 0 && Number.isSafeInteger(headerRowCount) ? `_hdr${headerRowCount}` : "";
-    const rectId = shapeId + inset + header;
+    // Preserve Word's measured width on reimport. Reapplying the initial
+    // font tolerance would move both the edge and the aligned text anchor.
+    const rectId = shapeId + inset + header + (elem.wordBoxWrap ? "_flow" : "");
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"
