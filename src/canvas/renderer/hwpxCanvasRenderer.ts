@@ -186,6 +186,7 @@ function wrappedPictureLeading(
 
 interface CharPrKey {
   offsetPct: number;
+  useKerning: boolean;
   fontId: number;
   eastAsiaId: number;
   highAnsiId: number;
@@ -573,6 +574,7 @@ export class HwpxCanvasRenderer {
           : 0;
       const key: CharPrKey = {
         offsetPct,
+        useKerning: run.kerningMinPt === undefined || (run.kerningMinPt > 0 && fontSizePt >= run.kerningMinPt),
         fontId, eastAsiaId, highAnsiId,
         fontSizePt,
         colorHex: cleanHex(run.color, "000000"),
@@ -582,7 +584,7 @@ export class HwpxCanvasRenderer {
         strike: !!run.strike,
         letterSpacingPct,
       };
-      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}_${key.offsetPct}`;
+      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}_${key.offsetPct}_${key.useKerning}`;
       if (charPrRegistry.has(serialized)) {
         return charPrRegistry.get(serialized)!;
       }
@@ -841,7 +843,7 @@ ${items}
       const strikeXml = key.strike
         ? `\n      <hh:strikeout shape="CONTINUOUS" color="#${key.colorHex}"/>`
         : "";
-      charPrEntries += `\n    <hh:charPr id="${id}" height="${heightHwpu}" textColor="#${key.colorHex}" shadeColor="none" useFontSpace="1" useKerning="1" symMark="NONE" borderFillIDRef="1">
+      charPrEntries += `\n    <hh:charPr id="${id}" height="${heightHwpu}" textColor="#${key.colorHex}" shadeColor="none" useFontSpace="1" useKerning="${key.useKerning ? 1 : 0}" symMark="NONE" borderFillIDRef="1">
       <hh:fontRef hangul="${key.eastAsiaId}" latin="${key.fontId}" hanja="${key.eastAsiaId}" japanese="${key.eastAsiaId}" other="${key.highAnsiId}" symbol="${key.highAnsiId}" user="${key.fontId}"/>
       <hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
       <hh:spacing hangul="${ls}" latin="${ls}" hanja="${ls}" japanese="${ls}" other="${ls}" symbol="${ls}" user="${ls}"/>

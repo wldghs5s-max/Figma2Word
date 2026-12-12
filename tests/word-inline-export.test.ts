@@ -17,6 +17,16 @@ async function roundtrip(input: Buffer) {
   return { direct: direct.canvasDocument, via: via.canvasDocument, word, section };
 }
 
+it("preserves an explicit kerning reset beside a size threshold in body text", async () => {
+  const para = '<w:p><w:r><w:rPr><w:kern w:val="0"/></w:rPr><w:t>Friday</w:t></w:r>' +
+    '<w:r><w:rPr><w:kern w:val="19"/></w:rPr><w:t>Volume</w:t></w:r></w:p>';
+  const pkg = new JSZip().file("word/document.xml", "<w:document><w:body>" + para + "</w:body></w:document>");
+  const { direct, via } = await roundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    expect(doc.pages[0].elements[0].textRuns?.map(r => r.kerningMinPt)).toEqual([0, 9.5]);
+  }
+});
+
 it("uses actual text advances for left, centered and right-aligned inline rows", async () => {
   const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await makeInlineAlignmentReport());
   const elements = canvasDocument.pages[0].elements;

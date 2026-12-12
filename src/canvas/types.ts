@@ -223,6 +223,8 @@ export interface CanvasTextRun {
   eastAsiaFontFamily?: string;
   highAnsiFontFamily?: string;
   fontSizePt?: number; // pt
+  /** Minimum font size for pair kerning. Zero disables it, omission keeps the renderer default. */
+  kerningMinPt?: number;
   fontWeight?: number; // 400, 500, 600, 700
   italic?: boolean;
   underline?: boolean;

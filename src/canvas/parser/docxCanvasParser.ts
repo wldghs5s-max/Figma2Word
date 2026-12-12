@@ -85,6 +85,7 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
 }
 
 interface PartialParagraphStyle extends WordIndent, WordFonts {
+  kerningMinPt?: number;
   numId?: string;
   listLevel?: number;
   fontSizePt?: number;
@@ -106,6 +107,13 @@ interface PartialParagraphStyle extends WordIndent, WordFonts {
   lineHeightPct?: number;
 }
 
+
+function kerningThreshold(xml: string) {
+  const tag = xml.match(/<w:kern\b[^>]*>/)?.[0];
+  if (!tag) return;
+  const value = Number(parseXmlAttributes(tag)["w:val"]);
+  if (Number.isInteger(value) && value >= 0) return value / 2;
+}
 
 function isWordToggleEnabled(xml: string, tagName: string): boolean | undefined {
   const re = new RegExp(`<${tagName}(?:\\s[^>]*)?\\/?>`);
@@ -498,6 +506,8 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     const rPr = block.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
     const pPr = block.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
     Object.assign(out, fonts.read(rPr));
+    const kern = kerningThreshold(rPr);
+    if (kern !== undefined) out.kerningMinPt = kern;
     const sz = rPr.match(/<w:sz\b[\s\S]*?>/)?.[0];
     if (sz) {
       const val = parseInt(parseXmlAttributes(sz)["w:val"] || "", 10);
@@ -1800,6 +1810,7 @@ export class DocxCanvasParser {
         highAnsiFontFamily,
         fontSizePt,
         fontWeight: bold ? 700 : 400,
+        kerningMinPt: kerningThreshold(rXml) ?? inherited.kerningMinPt,
         italic: italic || undefined,
         underline: underline || undefined,
         strike: strike || undefined,
@@ -2112,6 +2123,8 @@ export class DocxCanvasParser {
     for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
       const pXml = tcParaXmls[pIdx];
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, tableTextStyle);
+      // Word uses individual character advances in cells without w:kern.
+      pStyle.kerningMinPt ??= 0;
       const mark = pXml.match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1]?.match(/<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/)?.[1];
       const markSize = Number(parseXmlAttributes(mark?.match(/<w:sz\b[^>]*>/)?.[0] ?? "")["w:val"]) / 2;
       if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;

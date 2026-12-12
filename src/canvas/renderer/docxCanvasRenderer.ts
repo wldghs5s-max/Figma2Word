@@ -1438,6 +1438,10 @@ export class DocxCanvasRenderer {
             : 0;
         const letterSpacingXml =
           letterSpacingTwips !== 0 ? `<w:spacing w:val="${letterSpacingTwips}"/>` : "";
+        // Cells default to zero on import. Preserve an explicit reset in body text.
+        const kernXml = run.kerningMinPt !== undefined && (run.kerningMinPt > 0 || !isTableCell)
+          ? `<w:kern w:val="${Math.round(run.kerningMinPt * 2)}"/>`
+          : "";
         const textScaleXml =
           textScalePct < 100 && doesRunNeedEastAsiaScale(run)
             ? `<w:w w:val="${textScalePct}"/>`
@@ -1457,7 +1461,7 @@ export class DocxCanvasRenderer {
     <w:sz w:val="${fontSizeHalfPt}"/>
     <w:szCs w:val="${fontSizeHalfPt}"/>
     <w:color w:val="${colorHex}"/>
-    ${letterSpacingXml}
+    ${letterSpacingXml}${kernXml}
     ${textScaleXml}
     ${boldXml}
     ${italicXml}

@@ -227,6 +227,26 @@ it("anchors a taller picture on the second line and adjusts the first line witho
   expect([...para.matchAll(/<hp:run charPrIDRef="(\d+)">/g)].map(m => offsets.get(m[1]))).toEqual([70, 20, 0, 20]);
 });
 
+it("uses unkerned Word cell text by default and distinguishes the inherited and direct size thresholds", async () => {
+  const run = (text: string, props = "", size = 24) =>
+    '<w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="' + size + '"/>' + props + '</w:rPr><w:t>' + text + '</w:t></w:r>';
+  const rows = '<w:p>' + run("Volume") + run("Wide", '<w:kern w:val="24"/>') +
+    run("Friday", '<w:kern w:val="26"/>') + run("Monday", '<w:rStyle w:val="Kern"/>') +
+    run("Small", '<w:rStyle w:val="Kern"/>', 18) + run("Reset", '<w:rStyle w:val="Kern"/><w:kern w:val="0"/>') + '</w:p>';
+  const pkg = new JSZip()
+    .file("word/document.xml", "<w:document><w:body><w:tbl><w:tr><w:tc>" + rows + "</w:tc></w:tr></w:tbl></w:body></w:document>")
+    .file("word/styles.xml", '<w:styles><w:style w:type="character" w:styleId="Kern"><w:rPr><w:kern w:val="21"/></w:rPr></w:style></w:styles>');
+  const { source, target, word, section, header } = await tableRoundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+  for (const table of [source, target]) {
+    expect(table.cells[0][0].textRuns.map(r => r.kerningMinPt)).toEqual([0, 12, 13, 10.5, 10.5, 0]);
+  }
+  expect(word.match(/<w:kern w:val="21"\/>/g)).toHaveLength(2);
+  const flags = new Map([...header.matchAll(/<hh:charPr id="(\d+)"[^>]*useKerning="(\d)"/g)].map(m => [m[1], m[2]]));
+  const cell = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+  expect([...cell.matchAll(/<hp:run charPrIDRef="(\d+)">/g)].map(m => flags.get(m[1])))
+    .toEqual(["0", "1", "0", "1", "0", "0"]);
+});
+
 // Word moves v-text-anchor to the shape, removes o:title and omits VML
 // defaults on save. Keep the fixture independent of Word and its metadata.
 function savedRect(row: number, anchor: string, stroke = "", textbox = "", shapeId = "s_2_" + row) {
