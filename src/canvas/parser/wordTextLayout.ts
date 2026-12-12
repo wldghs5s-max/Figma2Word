@@ -175,7 +175,9 @@ function runLineMetrics(run: CanvasTextRun, empty: boolean, useLatin: boolean) {
   const face = run.eastAsiaFontFamily ?? run.fontFamily;
   const hangul = !empty && /\p{Script=Hangul}/u.test(run.text);
   const east = hangul ? wordFontMetrics(face) : undefined;
-  const western = empty || /^\s+$/u.test(run.text) || /[\p{Script=Latin}0-9]/u.test(run.text);
+  // Word can save punctuation and its following space separately from
+  // the Hangul it follows. ASCII punctuation uses the same face as spaces.
+  const western = empty || /^[\s.,;:!?'"()\[\]\/-]+$/u.test(run.text) || /[\p{Script=Latin}0-9]/u.test(run.text);
   const west = western ? wordFontMetrics(run.fontFamily) : undefined;
   const font = !east || (west && west.lineEm > east.lineEm) ? west : east;
   if (font) {

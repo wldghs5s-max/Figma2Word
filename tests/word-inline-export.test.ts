@@ -838,3 +838,32 @@ it("limits the Korean picture wrap rule to a single soft break on the same page"
   expect(measured.pageMetrics(0, 1).breakBeforePicture).toBeUndefined();
   expect(measured.pageMetrics(1, 3).breakBeforePicture).toBeUndefined();
 });
+
+it.each([false, true])("preserves picture spacing when Word saves punctuation as its own run (table=%s)", async table => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 24, 320, table));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const output = async (split: boolean) => {
+    const body = xml.replace(/<w:r>[\s\S]*?<\/w:r>/g, r => {
+      if (!r.includes("<w:t ")) return r;
+      const text = (s: string) => r.replace(/(<w:t [^>]*>)[^<]*/, "$1" + s);
+      if (r.includes(" End")) return text("문의".repeat(17));
+      return text("신청").replaceAll('w:val="24"', 'w:val="32"') +
+        text("내역".repeat(18) + (split ? "" : ". ")) + (split ? text(". ") : "") + text("변경");
+    });
+    zip.file("word/document.xml", body);
+    return roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  };
+  const joined = await output(false);
+  const saved = await output(true);
+  for (const route of ["direct", "via"] as const) {
+    const layout = (doc: typeof joined.direct) => {
+      const first = doc.pages[0].elements[0];
+      return table ? first.tableData!.cells[0][0].paragraphLayouts![0].autoLines?.metrics?.gapPt : first.autoLineGapPt;
+    };
+    const expected = layout(joined[route]);
+    expect(expected).toBeGreaterThan(0);
+    expect(layout(saved[route])).toBeCloseTo(expected!, 4);
+  }
+  expect(saved.word.match(/<wp:inline\b/g)).toHaveLength(3);
+  expect(saved.section.match(/<hp:pic\b/g)).toHaveLength(3);
+});
