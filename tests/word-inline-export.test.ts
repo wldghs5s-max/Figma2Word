@@ -2,7 +2,7 @@ import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
-import { wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
+import { wordPictureLine, wordTextLines, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
 import {
   makeInlineAlignmentReport, makeInlinePageReport, makeInlineReport, makeInlineWrapReport, makeMixedIndentReport, makeScriptFontsReport,
 } from "./fixtures/generalization/wordFlowReport.js";
@@ -14,7 +14,7 @@ async function roundtrip(input: Buffer) {
   const word = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
   const via = await pipe.convertDocxToHwpx(output);
   const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
-  return { direct: direct.canvasDocument, via: via.canvasDocument, word, section };
+  return { direct: direct.canvasDocument, via: via.canvasDocument, word, section, hwpx: [direct.hwpxBuffer!, via.hwpxBuffer!] };
 }
 
 it("preserves an explicit kerning reset beside a size threshold in body text", async () => {
@@ -580,4 +580,73 @@ it("keeps an inline image on the first line when Korean spaces fit the remaining
   expect(first.bounds.y).toBe(30);
   expect(first.bounds.x).toBeCloseTo(365.74, 1);
   expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(60.96, 1);
+});
+
+it.each([false, true])("measures a tall picture on any of three soft lines (table=%s)", async table => {
+  for (const [line, words] of [7, 22, 37].entries()) {
+    const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 24, 320, table));
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const prefix = "일정".repeat(words);
+    const suffix = "확인".repeat(40 - words);
+    zip.file("word/document.xml", xml.replace(/(<w:t xml:space="preserve">)([^<]+)<\/w:t>/g,
+      (_, tag, text) => tag + (text === " End" ? suffix : prefix) + "</w:t>"));
+    const { direct, via, word, section, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+    expect(word.match(/<wp:inline\b/g)).toHaveLength(3);
+    expect(word).not.toContain("<w:br");
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(3);
+    expect(word.match(/w:line="320" w:lineRule="auto"/g)).toHaveLength(3);
+    // Viewer reads a gap in half-HWPUNITs. The leading changes when
+    // the picture sits at either end of the paragraph.
+    const gap = [2866, 2788, 3056][line];
+    for (const buffer of hwpx) {
+      const header = await (await JSZip.loadAsync(buffer)).file("Contents/header.xml")!.async("string");
+      expect(header).toContain('<hh:lineSpacing type="BETWEEN_LINES" value="' + gap + '" unit="HWPUNIT"/>');
+    }
+    const total = 2 * 27.67 + 36.21;
+    if (table) {
+      for (const doc of [direct, via]) {
+        const data = doc.pages[0].elements[0].tableData!;
+        expect(data.rowHeightsPt![0]).toBeCloseTo(total + 8, 1);
+        const lines = data.cells[0][0].paragraphLayouts![0].autoLines!;
+        expect(lines.count).toBe(3);
+        expect(lines.heightPt).toBeCloseTo(line === 2 ? 36.21 : 27.67, 1);
+        expect(lines.metrics!.totalHeightPt).toBeCloseTo(total, 1);
+      }
+    } else {
+      const pictures = direct.pages[0].elements.filter(e => e.type === "image");
+      expect(pictures[0].bounds.y).toBeCloseTo(30 + line * 27.67, 1);
+      expect(pictures[1].bounds.y - pictures[0].bounds.y).toBeCloseTo(total + 8, 1);
+      const box = via.pages[0].elements[0];
+      expect(box.bounds.height).toBeCloseTo(total, 1);
+      expect(box.textRuns!.map(r => r.text).join("")).toBe(prefix + suffix);
+      expect(box.autoLineSpacingPct).toEqual(direct.pages[0].elements[0].autoLineSpacingPct);
+    }
+  }
+});
+
+it.each([true, false])("uses only the tallest picture on each soft line (together=%s)", async together => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 20, 320));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const between = "회신".repeat(together ? 1 : 15);
+  const run = '<w:r><w:rPr><w:rFonts w:ascii="맑은 고딕"/><w:sz w:val="24"/></w:rPr><w:t>' + between + '</w:t></w:r>';
+  const input = xml.replace("Invoice 1048", "일정".repeat(5)).replace(" End", "확인".repeat(together ? 32 : 18));
+  zip.file("word/document.xml", input.replace(/<w:r><w:drawing>[\s\S]*?<\/w:drawing><\/w:r>/,
+    icon => icon + run + icon.replace('id="1"', 'id="99"').replaceAll('cy="254000"', 'cy="355600"')));
+  const { direct, via, word, section } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const [first, second] = direct.pages[0].elements.filter(e => e.type === "image");
+  expect(first.bounds.y).toBeCloseTo(together ? 38 : 30, 1);
+  expect(second.bounds.y).toBeCloseTo(together ? 30 : 30 + 32.21, 1);
+  const box = via.pages[0].elements[0];
+  expect(box.bounds.height).toBeCloseTo((together ? 27.67 : 32.21) + 40.21 + 27.67, 1);
+  expect(box.textRuns!.filter(r => r.inlinePicture).map(r => r.inlinePicture!.heightPt)).toEqual([20, 28]);
+  expect(word).not.toContain("<w:br");
+  expect(section.match(/<hp:pic\b/g)).toHaveLength(4);
+});
+
+it("retains a normal pitch when a small icon wraps onto its own line", () => {
+  const text = { fontFamily: "맑은 고딕", fontSizePt: 12, text: "일정".repeat(15) };
+  const runs = [text, { ...text, text: "\uFFFC", inlinePicture: { imageRef: "icon", widthPt: 12, heightPt: 8 } }];
+  const lines = wordTextLines(runs, 360);
+  expect(lines).toHaveLength(2);
+  expect(wordPictureLine(runs, 8, 160, lines)?.autoLines.metrics.totalHeightPt).toBeCloseTo(55.33, 1);
 });

@@ -564,3 +564,18 @@ it("respects space and empty list suffixes even when the level has a hanging ind
   expect(xml).toContain("<hp:t>1. </hp:t>");
   expect(xml).toContain("<hp:t>1.1</hp:t>");
 });
+
+it("keeps automatic spacing on wrapped header and footer pictures without a body page split", async () => {
+  const pkg = await JSZip.loadAsync(await makeWrappedHeaderReport());
+  for (const name of ["word/header1.xml", "word/footer1.xml"]) {
+    const story = await pkg.file(name)!.async("string");
+    pkg.file(name, story.replace('w:line="440"', 'w:line="320"').replace('w:lineRule="exact"', 'w:lineRule="auto"')
+      .replaceAll('cy="152400"', 'cy="304800"'));
+  }
+  const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  for (const kind of ["header", "footer"]) {
+    const story = canvasDocument.pages[0].elements.filter(e => e.id.startsWith(kind));
+    expect(story[0].inlineRow?.firstLineLeadingPt).toBe(0);
+    expect(story[0].autoLineSpacingPct).toEqual([119]);
+  }
+});

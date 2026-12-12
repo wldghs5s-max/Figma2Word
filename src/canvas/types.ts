@@ -274,7 +274,11 @@ export interface CanvasCellParagraph {
     count: number;
     heightPt: number;
     /** Font-based measurements. One percentage per hard line, including empty lines. */
-    metrics?: { spacingPct: number[]; totalHeightPt: number; firstLeadingPt: number; lastTrailingPt: number };
+    metrics?: {
+      spacingPct: number[]; totalHeightPt: number; firstLeadingPt: number; lastTrailingPt: number;
+      /** Constant gap between variable-height lines in an editable picture paragraph. */
+      gapPt?: number;
+    };
   };
   align: "left" | "center" | "right" | "justify";
   spaceBeforePt: number;
@@ -377,6 +381,8 @@ export interface CanvasElement {
   firstLineLeadingPt?: number;
   /** HWPX percentages for hard lines of a Word paragraph. The source runs keep Word's own multiple. */
   autoLineSpacingPct?: number[];
+  /** Use a constant HWPX gap when soft lines contain pictures of varying heights. */
+  autoLineGapPt?: number;
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
   singleLine?: boolean;
   contentHeightPt?: number;

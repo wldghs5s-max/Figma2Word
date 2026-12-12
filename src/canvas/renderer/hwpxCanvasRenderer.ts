@@ -269,7 +269,7 @@ function tableEdge(edge: CanvasCellBorders["top"]) {
 type ParagraphId = (
   align?: CanvasTableCell["align"], lineHeightPt?: number, lineHeightRule?: CanvasTextRun["lineHeightRule"],
   lineHeightPct?: number, fontSizePt?: number, beforePt?: number, afterPt?: number,
-  indent?: CanvasParagraphIndent, continuation?: boolean
+  indent?: CanvasParagraphIndent, continuation?: boolean, gapPt?: number
 ) => number;
 
 interface ParaPrEntry {
@@ -280,7 +280,7 @@ interface ParaPrEntry {
   after?: number;
   id: number;
   horizontal: "LEFT" | "CENTER" | "RIGHT" | "JUSTIFY";
-  spacingType: "PERCENT" | "FIXED";
+  spacingType: "PERCENT" | "FIXED" | "BETWEEN_LINES";
   spacingValue: number;
   spacingUnit: "PERCENT" | "HWPUNIT";
 }
@@ -647,17 +647,20 @@ export class HwpxCanvasRenderer {
     ]);
 
     const getParaPrId: ParagraphId = (
-      align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation
+      align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation, gapPt
     ) => {
       const horizontal = align === "center" ? "CENTER" : align === "right" ? "RIGHT" : align === "justify" ? "JUSTIFY" : "LEFT";
-      // Viewer 13 reads paragraph space and FIXED line height in half-HWPUNITs.
+      // Viewer 13 reads paragraph space, fixed height and line gaps in half-HWPUNITs.
       // Use even values to avoid baseline jumps with fractional point sizes.
       // A signed paragraph margin adjusts only the boundary after a soft wrap.
       const before = ptToHwpu(beforePt) * 2;
       const after = Math.max(0, ptToHwpu(afterPt) * 2);
       let spacingType: ParaPrEntry["spacingType"] = "PERCENT";
       let spacingValue = 160;
-      if (lineHeightRule === "auto") {
+      if (lineHeightRule === "auto" && gapPt && gapPt > 0) {
+        spacingType = "BETWEEN_LINES";
+        spacingValue = ptToHwpu(gapPt) * 2;
+      } else if (lineHeightRule === "auto") {
         if (lineHeightPct && lineHeightPct > 0) spacingValue = Math.max(1, Math.round(lineHeightPct));
       } else if (lineHeightPt && lineHeightPt > 0) {
         if (lineHeightRule === "atLeast") {
@@ -1359,7 +1362,7 @@ ${paraPrEntries}
         spacingRun?.lineHeightPt,
         spacingRun?.lineHeightRule,
         elem.autoLineSpacingPct?.[line] ?? spacingRun?.lineHeightPct,
-        maxFs, 0, 0, elem.paragraphIndent, line > 0
+        maxFs, 0, 0, elem.paragraphIndent, line > 0, elem.autoLineGapPt
       );
 
       const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&
@@ -2087,7 +2090,8 @@ ${paraPrEntries}
             layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule,
             percentages?.[line] ?? spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
-            line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
+            line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0,
+            percentages ? layout?.autoLines?.metrics?.gapPt : undefined);
           p.characters.calibri.observe(para, innerWidth, layout?.paragraphIndent);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.characters, p.renderPicture,
             offsets[index] !== undefined, layout?.wrappedLines?.boxes, para.length ? undefined : layout?.fontSizePt));

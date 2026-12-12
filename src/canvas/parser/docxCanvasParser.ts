@@ -421,6 +421,38 @@ interface InlineLayout {
   emptyHeight: number;
 }
 
+interface InlineRow {
+  elements: CanvasElement[];
+  height: number;
+  extraAfterPt?: number;
+  measured?: ReturnType<typeof wordPictureLine>;
+  index?: number;
+}
+
+/** An editable shape ends at a page boundary. Its first inset, line
+ * spacing and picture height depend only on the lines it contains. */
+function setPageSpacing(rows: InlineRow[], first: number, end: number) {
+  for (let i = first; i < end;) {
+    const { measured, index = 0 } = rows[i];
+    if (!measured) {
+      i++;
+      continue;
+    }
+    const count = Math.min(end - i, measured.boxes.length - index);
+    const metrics = measured.pageMetrics(index, index + count);
+    for (let j = i; j < i + count; j++) {
+      for (const element of rows[j].elements) {
+        if (element.inlineRow) element.inlineRow.firstLineLeadingPt = metrics.firstLeadingPt;
+        if (element.type === "text") {
+          element.autoLineSpacingPct = metrics.spacingPct;
+          element.autoLineGapPt = metrics.gapPt;
+        }
+      }
+    }
+    i += count;
+  }
+}
+
 function* measureInlineRows(
   parts: CanvasElement[], left: number, width: number, style: PartialParagraphStyle, layout: InlineLayout
 ) {
@@ -444,12 +476,11 @@ function* measureInlineRows(
       if (!id || (!element.inlineRow && !wrapped)) continue;
       element.inlineRow = {
         id, leftPt: box.x, widthPt: box.width, align: style.align,
-        firstLineLeadingPt: wrapped?.auto?.autoLines.metrics.firstLeadingPt ??
-          element.inlineRow?.firstLineLeadingPt ?? element.firstLineLeadingPt,
+        firstLineLeadingPt: element.inlineRow?.firstLineLeadingPt ?? element.firstLineLeadingPt,
       };
       element.paragraphIndent = i ? continuedIndent(indent) : indent;
     }
-    yield { elements, ...advance };
+    yield { elements, ...advance, measured: wrapped?.auto, index: i };
   }
 }
 
@@ -484,12 +515,12 @@ function layoutInlineRow(
 /** Fragments on one visual line share its height and the paragraph spacing rule. */
 function applyPictureLine(row: CanvasElement[], measured: NonNullable<ReturnType<typeof wordPictureLine>>, index = 0) {
   const { metrics } = measured.autoLines;
-  const heightPt = index === 0 ? measured.firstHeightPt : measured.autoLines.heightPt;
+  const { heightPt, baseline } = measured.boxes[index];
   for (const e of row) {
-    e.bounds.y = e.type === "image" ? measured.baseline - e.bounds.height : 0;
+    e.bounds.y = e.type === "image" ? baseline - e.bounds.height : 0;
     if (e.type === "text") {
       e.bounds.height = heightPt;
-      e.autoLineSpacingPct = metrics.spacingPct;
+      if (measured.boxes.length === 1) e.autoLineSpacingPct = metrics.spacingPct;
     }
   }
   return { height: heightPt, extraAfterPt: measured.extraAfterPt };
@@ -1063,7 +1094,7 @@ export class DocxCanvasParser {
           const fits = !hasInlineVml && fitsInlineLines(pStr, pStyle);
           const splitLines = fits && hasManualLines(pStr);
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
-          const pending: { elements: CanvasElement[]; height: number; extraAfterPt?: number }[] | undefined =
+          const pending: InlineRow[] | undefined =
             fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
           let indent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
           const appendRow = (elements: CanvasElement[], height: number) => {
@@ -1137,6 +1168,7 @@ export class DocxCanvasParser {
             const available = bottom - flowCursorY - before;
             for (const { first, end } of wordLinePages(pending, available, printable, pStyle.widowControl ?? true)) {
               if (first > 0) flushPage(true);
+              setPageSpacing(pending, first, end);
               for (let i = first; i < end; i++) appendRow(pending[i].elements, pending[i].height);
             }
           }
@@ -1578,6 +1610,7 @@ export class DocxCanvasParser {
     let paragraphIndent: CanvasParagraphIndent | undefined;
     let firstLineLeadingPt: number | undefined;
     let autoLineSpacingPct: number[] | undefined;
+    let autoLineGapPt: number | undefined;
     let singleLine: boolean | undefined;
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
@@ -1601,6 +1634,7 @@ export class DocxCanvasParser {
           paragraphIndent = layout.paragraphIndent;
           firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt ?? layout.autoLines?.metrics?.firstLeadingPt;
           autoLineSpacingPct = layout.autoLines?.metrics?.spacingPct;
+          autoLineGapPt = layout.autoLines?.metrics?.gapPt;
           // Word saves fitted labels at their actual text width. A viewer
           // with slightly wider glyphs can wrap the last word out of the box.
           if (savedRect && plainLineBox && !rotation && !hasPicture && autoFit && layout.singleLineOffsetPt !== undefined &&
@@ -1675,6 +1709,7 @@ export class DocxCanvasParser {
       paragraphIndent,
       firstLineLeadingPt,
       autoLineSpacingPct,
+      autoLineGapPt,
       singleLine,
       verticalAlign,
       vectorPath,
@@ -1946,9 +1981,10 @@ export class DocxCanvasParser {
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
-        const rows = measureInlineRows(row, margin.left, width, style, {
+        const rows = [...measureInlineRows(row, margin.left, width, style, {
           id: `${kind}_${i}_${line++}`, indent, reflow: fits, manual: splitLines, emptyHeight,
-        });
+        })];
+        setPageSpacing(rows, 0, rows.length);
         for (const measured of rows) {
           for (const element of measured.elements) element.bounds.y += y;
           elements.push(...measured.elements);
