@@ -316,6 +316,10 @@ function measurePictureParagraph(
   const measuredFixed = fixed && tallest && (tallest <= fixed || !runs.some(r => r.inlinePicture));
   const wrappedLines: CanvasCellParagraph["wrappedLines"] = measuredFixed && lines.length > 1
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
+  const autoLines = style.lineHeightRule === "auto" && (style.lineHeightPct ?? 0) > 120 &&
+    runs.length && runs.every(r => !r.inlinePicture && r.fontSizePt === runs[0].fontSizePt) &&
+    lines.every(line => line.height === lines[0].height)
+    ? { count: lines.length, heightPt: lines[0].height } : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
     const boxes = lines.map(({ start, end }) => {
@@ -330,6 +334,7 @@ function measurePictureParagraph(
   return {
     paragraphIndent: measuredIndent(inset, lines),
     singleLineOffsetPt: measuredFixed && lines.length === 1 ? firstLineLeadingPt ?? 0 : undefined,
+    autoLines,
     wrappedLines,
     firstLineLeadingPt,
     height: wordTextHeight(lines),
@@ -2116,6 +2121,7 @@ export class DocxCanvasParser {
         layout: {
           paragraphIndent: layout.paragraphIndent,
           singleLineOffsetPt: layout.singleLineOffsetPt,
+          autoLines: layout.autoLines,
           wrappedLines: layout.wrappedLines,
           align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
           lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,

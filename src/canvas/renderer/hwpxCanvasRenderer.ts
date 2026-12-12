@@ -31,6 +31,7 @@ type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undef
  * known without guessing the metrics or wraps of any text. */
 function cellLineHeight(cell: CanvasTableCell, index: number) {
   const layout = cell.paragraphLayouts?.[index];
+  if (layout?.autoLines) return layout.autoLines.heightPt;
   if (!layout || cell.paragraphs?.[index]?.length !== 0) return layout?.lineHeightPt;
   const size = layout.fontSizePt ?? 10;
   if (layout.lineHeightRule === "auto" && layout.lineHeightPct) return size * layout.lineHeightPct / 100;
@@ -66,22 +67,26 @@ function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (nu
   if (cell.verticalAlign !== "center" && cell.verticalAlign !== "bottom") return 0;
   const layouts = cell.paragraphLayouts;
   const last = layouts?.at(-1);
-  const offset = offsets.at(-1);
-  if (!layouts || !last || offset === undefined) return 0;
+  if (!layouts || !last) return 0;
+  const offset = last.autoLines ? 0 : offsets.at(-1);
+  if (offset === undefined) return 0;
   const lastHeight = cellLineHeight(cell, layouts.length - 1);
   if (!lastHeight) return 0;
   const runs = cell.paragraphs?.at(-1) ?? cell.textRuns;
   const finalBox = last.wrappedLines?.boxes?.at(-1);
   const tallest = finalBox?.heightPt ?? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10),
     runs.length ? 0 : last.fontSizePt ?? 10);
-  const descent = !finalBox && runs.some(r => r.inlinePicture)
-    ? lastHeight * 0.2 : lastHeight - offset - tallest;
+  // Word retains the extra percentage spacing below the last line. Hancom
+  // applies it only between lines. Reserve it once, even after hard breaks.
+  const descent = last.autoLines ? lastHeight - 1.2 * tallest
+    : !finalBox && runs.some(r => r.inlinePicture) ? lastHeight * 0.2 : lastHeight - offset - tallest;
   // Don't enlarge a tight row or estimate the height of unmeasured lines.
   let room = heightPt - (cell.innerPaddingPt?.top ?? 0) - (cell.innerPaddingPt?.bottom ?? 0);
   for (const [index, layout] of layouts.entries()) {
     const height = cellLineHeight(cell, index);
-    if (!height || offsets[index] === undefined) return 0;
-    room -= layout.spaceBeforePt + height * (layout.wrappedLines?.count ?? 1) + layout.spaceAfterPt;
+    if (!height || (offsets[index] === undefined && !layout.autoLines)) return 0;
+    const lines = layout.wrappedLines?.count ?? layout.autoLines?.count ?? 1;
+    room -= layout.spaceBeforePt + height * lines + layout.spaceAfterPt;
   }
   return Math.max(0, Math.min(descent, room + lastHeight - offset - tallest));
 }

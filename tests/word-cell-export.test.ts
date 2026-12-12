@@ -219,6 +219,21 @@ it("keeps percentage spacing on blank lines between fixed text and reserves the 
   }
 });
 
+it("reserves the extra space below the last automatic line without repeating it on hard breaks", async () => {
+  const wide = cellLine(16, undefined, "auto");
+  const broken = wide.replace("</w:t>", "</w:t><w:br/><w:br/><w:t>Last</w:t>");
+  const single = cellLine(12, undefined, "auto");
+  for (const { header, section } of await cellRows(wide, broken, cellLine(12, 20) + broken, single)) {
+    const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+    const bottom = cells.map(c => Number(c.match(/<hp:cellMargin\b[^>]*bottom="(\d+)"/)?.[1] ?? 0));
+    // 13pt at 160% reserves 5.2pt beyond the ordinary 120% line.
+    expect(bottom).toEqual([520, 520, 520, 0]);
+    const styles = cellParagraphStyles(header, section);
+    expect(styles[1]).toHaveLength(3);
+    expect(styles[1].every(s => s.includes('<hh:lineSpacing type="PERCENT" value="160"'))).toBe(true);
+  }
+});
+
 async function wrappedCells() {
   const pkg = await JSZip.loadAsync(await makeCellAlignmentReport());
   const body = await pkg.file("word/document.xml")!.async("string");
