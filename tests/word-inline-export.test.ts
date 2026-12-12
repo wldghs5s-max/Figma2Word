@@ -650,3 +650,60 @@ it("retains a normal pitch when a small icon wraps onto its own line", () => {
   expect(lines).toHaveLength(2);
   expect(wordPictureLine(runs, 8, 160, lines)?.autoLines.metrics.totalHeightPt).toBeCloseTo(55.33, 1);
 });
+
+it.each([
+  [180, 15.56, 24.11],
+  [216, 18.67, 27.22],
+] as const)("preserves the compressed Word multiple %i across tall and ordinary lines", async (spacing, plain, tall) => {
+  for (const table of [false, true]) {
+    const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 24, spacing, table));
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const prefix = "일정".repeat(22);
+    const suffix = "접수".repeat(18);
+    zip.file("word/document.xml", xml.replace(/(<w:t xml:space="preserve">)([^<]+)<\/w:t>/g,
+      (_, tag, text) => tag + (text === " End" ? suffix : prefix) + "</w:t>"));
+    const { direct, via, word, section } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+    expect(word).toContain('w:line="' + spacing + '" w:lineRule="auto"');
+    expect(word).not.toContain("<w:br");
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(3);
+    const height = 2 * plain + tall;
+    if (table) {
+      for (const doc of [direct, via]) {
+        const data = doc.pages[0].elements[0].tableData!;
+        expect(data.rowHeightsPt![0]).toBeCloseTo(height + 8, 1);
+        expect(data.cells[0][0].paragraphLayouts![0].autoLines?.metrics?.totalHeightPt).toBeCloseTo(height, 1);
+      }
+    } else {
+      const pictures = direct.pages[0].elements.filter(e => e.type === "image");
+      expect(pictures[1].bounds.y - pictures[0].bounds.y).toBeCloseTo(height + 8, 1);
+      const box = via.pages[0].elements[0];
+      expect(box.bounds.height).toBeCloseTo(height, 1);
+      expect(box.textRuns!.map(r => r.text).join("")).toBe(prefix + suffix);
+      expect(box.textRuns!.find(r => r.inlinePicture)?.inlinePicture?.heightPt).toBe(24);
+    }
+  }
+});
+
+it("raises a compressed last-line picture without changing its physical size", async () => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 24, 180));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("Invoice 1048", "일정".repeat(19)).replace(" End", "회신".repeat(5)));
+  const { direct, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(direct.pages[0].elements[0].inlineRow?.firstLineLeadingPt).toBeCloseTo(0.225, 2);
+  expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(39.67, 2);
+  expect(via.pages[0].elements[0].textRuns!.find(r => r.inlinePicture)?.inlinePicture?.heightPt).toBe(24);
+  for (const buffer of hwpx) {
+    const header = await (await JSZip.loadAsync(buffer)).file("Contents/header.xml")!.async("string");
+    expect(header).toContain('<hh:lineSpacing type="PERCENT" value="111" unit="PERCENT"/>');
+  }
+});
+
+it("avoids estimating compressed wraps when the drawing no longer fits the line", () => {
+  const text = { fontFamily: "맑은 고딕", fontSizePt: 12, text: "일정".repeat(19) };
+  const image = { ...text, text: "\uFFFC", inlinePicture: { imageRef: "photo", widthPt: 12, heightPt: 24 } };
+  const runs = [text, image, { ...text, text: "확인" }];
+  const lines = wordTextLines(runs, 360);
+  expect(lines).toHaveLength(2);
+  expect(wordPictureLine(runs, 24, 90, lines)).toBeDefined();
+  expect(wordPictureLine(runs, 24, 84, lines)).toBeUndefined();
+});

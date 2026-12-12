@@ -267,7 +267,9 @@ interface PictureLine {
   baseline: number;
 }
 
-function pictureSpacing(lines: PictureLine[], size: number, leading: number) {
+function pictureSpacing(lines: PictureLine[], size: number, leading: number, pct: number, extra: number) {
+  const lift = Math.max(0, -extra) * 0.8;
+  const textLeading = Math.max(0, leading - lift);
   const last = lines.at(-1)!;
   let picture = 0, totalHeightPt = 0, ems = 0;
   for (const line of lines) {
@@ -277,7 +279,7 @@ function pictureSpacing(lines: PictureLine[], size: number, leading: number) {
   }
   if (picture <= size || lines.length === 1) {
     // A continuation page without pictures uses the normal text leading.
-    const firstLeadingPt = picture ? Math.max(0, last.baseline - last.em) : leading;
+    const firstLeadingPt = picture ? Math.max(0, last.baseline - last.em) : textLeading;
     return {
       spacingPct: [Math.max(1, Math.round(last.heightPt * 100 / last.em))],
       totalHeightPt, firstLeadingPt, lastTrailingPt: last.heightPt - firstLeadingPt - last.em,
@@ -286,10 +288,15 @@ function pictureSpacing(lines: PictureLine[], size: number, leading: number) {
 
   // The same character offset lowers all text in this picture paragraph.
   // Adjust the first and last insets without splitting words at estimated wraps.
-  const plain = leading - Math.min(size, 0.15 * picture);
+  const compact = Math.max(0, 120 - pct);
+  const shift = Math.min(size, Math.max(0, 0.15 * picture - compact * size / 100));
+  const plain = textLeading - shift;
   const inset = (line: PictureLine) => line.picture ? Math.max(0, line.baseline - line.em) : plain;
   const firstLeadingPt = Math.max(0, inset(lines[0]));
-  const tail = inset(last);
+  // On the last line Word raises the picture with the compressed
+  // baseline. Viewer already raises the glyphs via their character style.
+  // Split the remaining error between the text and picture tops.
+  const tail = inset(last) - (last.picture > size ? lift / 2 : 0);
   const distance = totalHeightPt - last.heightPt + tail - firstLeadingPt;
   const beforeLast = ems - last.em;
   // One percentage is exact for two lines. With more lines it would
@@ -312,9 +319,12 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   const { size, ascent, descent, leading, unmeasured } = autoLineBox(text, false, "flow");
   if (!ascent || unmeasured) return;
   const pitch = ascent + descent;
+  const extra = pitch * (pct / 120 - 1);
   let pictures: number[] | undefined;
   if (lines && count > 1) {
-    if (pct < 120) return;
+    // A compressed picture line can still hold its original drawing if
+    // the descent absorbs the reduction and ordinary lines fit the em.
+    if (pct < 120 && (picturePt <= size || descent + extra < 0 || pitch + extra < size)) return;
     // A drawing inside the em but above the ascent has no distinct
     // taller em in Viewer. Keep its existing wrap behavior.
     if (picturePt <= size && picturePt > ascent) return;
@@ -327,7 +337,6 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
     }
     matchHangulAdvance(runs, true);
   }
-  const extra = pitch * (pct / 120 - 1);
   // Compact spacing can consume the entire descent. Keep the unscaled
   // drawing within the editable box even when Word clips the top.
   const boxes = (pictures ?? [picturePt]).map(picture => ({
@@ -335,9 +344,10 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
     heightPt: Math.max(picture, Math.max(ascent, picture) + descent + extra),
     baseline: Math.max(picture, ascent + Math.min(0, extra) * 0.8),
   }));
-  const autoLines = { count, heightPt: boxes[count - 1].heightPt, metrics: pictureSpacing(boxes, size, leading) };
+  const spacing = (rows: PictureLine[]) => pictureSpacing(rows, size, leading, pct, extra);
+  const autoLines = { count, heightPt: boxes[count - 1].heightPt, metrics: spacing(boxes) };
   const pageMetrics = (start: number, end: number) => start === 0 && end === count
-    ? autoLines.metrics : pictureSpacing(boxes.slice(start, end), size, leading);
+    ? autoLines.metrics : spacing(boxes.slice(start, end));
   return { boxes, extraAfterPt: Math.max(0, extra), autoLines, pageMetrics };
 }
 
