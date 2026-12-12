@@ -3,19 +3,25 @@ import type { CanvasTextRun } from "../types.js";
 /** Precomposed Hangul advance in em, measured from regular and bold fonts.
  * Hancom Viewer recognizes localized family names for these faces. Keep the
  * original spelling in Canvas so a DOCX export can reuse the Word font. */
-const hangulFonts = new Map<string, { face: string; advance: number }>();
+const hangulFonts = new Map<string, { face: string; advance: number; lineEm: number }>();
 
-function register(face: string, advance: number, ...aliases: string[]) {
-  const metrics = { face, advance };
+function register(face: string, advance: number, lineEm: number, ...aliases: string[]) {
+  const metrics = { face, advance, lineEm };
   for (const name of [face, ...aliases]) hangulFonts.set(name.toLowerCase(), metrics);
 }
 
-register("나눔고딕", 940 / 1000, "Nanum Gothic", "NanumGothic");
-register("나눔명조", 973 / 1024, "Nanum Myeongjo", "NanumMyeongjo");
-register("Apple SD 산돌고딕 Neo", 865 / 1000, "Apple SD Gothic Neo", "AppleSDGothicNeo-Regular");
+// Horizontal font header ascent + absolute descent + line gap, in em.
+register("나눔고딕", 940 / 1000, 1150 / 1000, "Nanum Gothic", "NanumGothic");
+register("나눔명조", 973 / 1024, 1178 / 1024, "Nanum Myeongjo", "NanumMyeongjo");
+register("Apple SD 산돌고딕 Neo", 865 / 1000, 1200 / 1000, "Apple SD Gothic Neo", "AppleSDGothicNeo-Regular");
 
 export function hangulFont(name?: string) {
   return name ? hangulFonts.get(name.trim().toLowerCase()) : undefined;
+}
+
+export function wordFontLineEm(name?: string) {
+  // AppleGothic has a measured pitch but still uses the default width model.
+  return name?.trim().toLowerCase() === "applegothic" ? 1216 / 1000 : hangulFont(name)?.lineEm;
 }
 
 // HWPX has one Latin slot. Word can give accented Latin letters, Greek and

@@ -1,5 +1,5 @@
-import type { CanvasTextRun } from "../types.js";
-import { hangulFont, scriptFontRuns } from "../utils/scriptFonts.js";
+import type { CanvasCellParagraph, CanvasTextRun } from "../types.js";
+import { hangulFont, scriptFontRuns, wordFontLineEm } from "../utils/scriptFonts.js";
 
 interface TextLine {
   start: number;
@@ -86,6 +86,57 @@ export function wordLineHeight(run: CanvasTextRun): number {
     return run.lineHeightRule === "atLeast" ? Math.max(size * 1.2, run.lineHeightPt) : run.lineHeightPt;
   }
   return size * Math.max(100, run.lineHeightPct ?? 120) / 100;
+}
+
+/** In Word the measured Korean faces use approximately 1.30 times their
+ * horizontal font header height for single spacing. Keep Word's own multiple
+ * intact and translate to percentages of the em only for HWPX. */
+export function wordAutoCellLines(
+  runs: CanvasTextRun[], lines: TextLine[], pct: number
+): CanvasCellParagraph["autoLines"] {
+  if (!runs.length || !runs.every(r => !r.inlinePicture && r.fontSizePt === runs[0].fontSizePt) ||
+    !lines.every(line => line.height === lines[0].height)) return;
+  const fallback = pct > 120 ? { count: lines.length, heightPt: lines[0].height } : undefined;
+  const known = runs.some(r => wordFontLineEm(r.fontFamily) || wordFontLineEm(r.eastAsiaFontFamily) ||
+    wordFontLineEm(r.highAnsiFontFamily));
+  if (!known) return fallback;
+  const size = runs[0].fontSizePt ?? 10;
+  const spans = scriptFontRuns(runs);
+  const text = spans.map(r => r.text).join("");
+  const take = wordRunSlicer(spans);
+  const spacingPct: number[] = [];
+  let firstLeadingPt = 0, lastTrailingPt = 0, totalHeightPt = 0, heightPt = 0;
+  let measured = false;
+  for (const { start, end } of lines) {
+    let em = 0;
+    // An empty manual line uses the break's Latin face.
+    if (start === end) {
+      const mark = take(start, start + 1)[0] ?? spans.at(-1)!;
+      em = wordFontLineEm(mark.fontFamily) ?? 0;
+    } else {
+      for (const run of take(start, end)) {
+        if (/\p{Script=Hangul}/u.test(run.text)) {
+          em = Math.max(em, wordFontLineEm(run.eastAsiaFontFamily ?? run.fontFamily) ?? 0);
+        }
+        if (/[\p{Script=Latin}0-9]/u.test(run.text)) {
+          em = Math.max(em, wordFontLineEm(run.fontFamily) ?? 0);
+        }
+      }
+    }
+    const single = em ? 1.3 * em : 1.2;
+    const percent = Math.round(pct * single / 1.2);
+    // A soft wrap must still be editable as one paragraph with one line rule.
+    if (!start || /[\r\n]/.test(text[start - 1])) spacingPct.push(percent);
+    else if (percent !== spacingPct.at(-1)) return fallback;
+    const leading = em ? size * (single - 1) / 2 : 0;
+    if (!start) firstLeadingPt = leading;
+    heightPt = size * single * pct / 120;
+    totalHeightPt += heightPt;
+    lastTrailingPt = heightPt - (em ? size + leading : 1.2 * size);
+    measured ||= em > 0;
+  }
+  return measured ? { count: lines.length, heightPt,
+    metrics: { spacingPct, totalHeightPt, firstLeadingPt, lastTrailingPt } } : fallback;
 }
 
 /** An inline picture ends at the baseline and may be taller than the ordinary text ascent. */

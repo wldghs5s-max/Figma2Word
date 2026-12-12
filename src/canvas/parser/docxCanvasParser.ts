@@ -31,7 +31,7 @@ import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, word
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordRunSlicer,
+  wordAutoCellLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordRunSlicer,
   wordTextHeight, wordTextLines, wordTextPages, wordTextWidth,
 } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
@@ -316,10 +316,7 @@ function measurePictureParagraph(
   const measuredFixed = fixed && tallest && (tallest <= fixed || !runs.some(r => r.inlinePicture));
   const wrappedLines: CanvasCellParagraph["wrappedLines"] = measuredFixed && lines.length > 1
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
-  const autoLines = style.lineHeightRule === "auto" && (style.lineHeightPct ?? 0) > 120 &&
-    runs.length && runs.every(r => !r.inlinePicture && r.fontSizePt === runs[0].fontSizePt) &&
-    lines.every(line => line.height === lines[0].height)
-    ? { count: lines.length, heightPt: lines[0].height } : undefined;
+  const autoLines = style.lineHeightRule === "auto" ? wordAutoCellLines(runs, lines, style.lineHeightPct ?? 120) : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
     const boxes = lines.map(({ start, end }) => {
@@ -337,7 +334,7 @@ function measurePictureParagraph(
     autoLines,
     wrappedLines,
     firstLineLeadingPt,
-    height: wordTextHeight(lines),
+    height: autoLines?.metrics?.totalHeightPt ?? wordTextHeight(lines),
   };
 }
 

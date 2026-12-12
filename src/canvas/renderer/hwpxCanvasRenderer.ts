@@ -53,7 +53,7 @@ function cellSpacing(cell: CanvasTableCell, offsets: (number | undefined)[], ind
   const boundary = before + offset - (offsets[index - 1] ?? offset);
   const next = offsets[index + 1];
   const gap = next === undefined ? 0 : (layouts?.[index + 1]?.spaceBeforePt ?? 0) + next - offset;
-  const keepHeight = (i: number) => layouts?.[i]?.wrappedLines ||
+  const keepHeight = (i: number) => layouts?.[i]?.wrappedLines || layouts?.[i]?.autoLines ||
     cell.paragraphs?.[i]?.length === 0 || cell.paragraphs?.[i + 1]?.length === 0;
   return {
     before: keepHeight(index - 1) ? boundary : Math.max(0, boundary),
@@ -68,7 +68,7 @@ function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (nu
   const layouts = cell.paragraphLayouts;
   const last = layouts?.at(-1);
   if (!layouts || !last) return 0;
-  const offset = last.autoLines ? 0 : offsets.at(-1);
+  const offset = last.autoLines && !last.autoLines.metrics ? 0 : offsets.at(-1);
   if (offset === undefined) return 0;
   const lastHeight = cellLineHeight(cell, layouts.length - 1);
   if (!lastHeight) return 0;
@@ -78,7 +78,7 @@ function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (nu
     runs.length ? 0 : last.fontSizePt ?? 10);
   // Word retains the extra percentage spacing below the last line. Hancom
   // applies it only between lines. Reserve it once, even after hard breaks.
-  const descent = last.autoLines ? lastHeight - 1.2 * tallest
+  const descent = last.autoLines ? last.autoLines.metrics?.lastTrailingPt ?? (lastHeight - 1.2 * tallest)
     : !finalBox && runs.some(r => r.inlinePicture) ? lastHeight * 0.2 : lastHeight - offset - tallest;
   // Don't enlarge a tight row or estimate the height of unmeasured lines.
   let room = heightPt - (cell.innerPaddingPt?.top ?? 0) - (cell.innerPaddingPt?.bottom ?? 0);
@@ -86,8 +86,10 @@ function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (nu
     const height = cellLineHeight(cell, index);
     if (!height || (offsets[index] === undefined && !layout.autoLines)) return 0;
     const lines = layout.wrappedLines?.count ?? layout.autoLines?.count ?? 1;
-    room -= layout.spaceBeforePt + height * lines + layout.spaceAfterPt;
+    room -= layout.spaceBeforePt + (layout.autoLines?.metrics?.totalHeightPt ?? height * lines) + layout.spaceAfterPt;
   }
+  // Allow the same one-twip tolerance as the first-line fit test.
+  if (last.autoLines?.metrics && room >= -0.05) return Math.max(0, descent);
   return Math.max(0, Math.min(descent, room + lastHeight - offset - tallest));
 }
 
@@ -2015,8 +2017,16 @@ ${paraPrEntries}
 
         const parasXml: string[] = [];
         const paragraphs = cell.paragraphs?.length ? cell.paragraphs : [cell.textRuns];
+        const pad = cell.innerPaddingPt ?? {};
+        const innerHeight = cellHHwpu / 100 - (pad.top ?? 0) - (pad.bottom ?? 0);
         const offsets = paragraphs.map((para, index) => {
           const layout = cell.paragraphLayouts?.[index];
+          const metrics = layout?.autoLines?.metrics;
+          // Do not expand an exact row that already clips this paragraph.
+          if (metrics && layout) {
+            const required = metrics.totalHeightPt + layout.spaceBeforePt + layout.spaceAfterPt;
+            return required <= innerHeight + 0.05 ? metrics.firstLeadingPt : undefined;
+          }
           if (layout?.singleLineOffsetPt !== undefined) return layout.singleLineOffsetPt;
           const leading = layout?.wrappedLines?.firstLineLeadingPt;
           const hasPicture = para.some(run => run.inlinePicture);
@@ -2042,9 +2052,11 @@ ${paraPrEntries}
           const layout = cell.paragraphLayouts?.[index];
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
           const adjusted = cellSpacing(cell, offsets, index);
+          const percentages = offsets[index] === undefined ? undefined : layout?.autoLines?.metrics?.spacingPct;
           const maxFs = para.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 10);
           const paraId = (line: number, count: number) => p.getParaPrId(
-            layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
+            layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule,
+            percentages?.[line] ?? spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture,
@@ -2056,7 +2068,6 @@ ${paraPrEntries}
         const cellId = p.nextId();
         const isHeader = r < (td.headerRowCount ?? 1) ? "1" : "0";
         // Leading belongs inside the first line. Do not add it to row height or repeat it on hard breaks.
-        const pad = cell.innerPaddingPt ?? {};
         const top = (pad.top ?? 0) + (offsets[0] ?? cell.firstLineLeadingPt ?? 0);
         const bottom = (pad.bottom ?? 0) + cellTrailingSpace(cell, cellHHwpu / 100, offsets);
         const hasPadding = cell.innerPaddingPt !== undefined || top > 0 || bottom > 0;

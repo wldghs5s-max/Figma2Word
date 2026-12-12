@@ -28,6 +28,80 @@ function faces(header: string, section: string, text: string) {
   });
 }
 
+async function automaticTable() {
+  const row = (latin: string, east: string, text: string, spacing = 240, rule = "auto") =>
+    '<w:tr><w:tc><w:p><w:pPr><w:spacing w:lineRule="' + rule + '" w:line="' + spacing + '"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="' + latin + '" w:hAnsi="' + latin + '" w:eastAsia="' + east + '"/>' +
+    '<w:sz w:val="26"/></w:rPr><w:t>' + text.replaceAll("\n", "</w:t><w:br/><w:t>") + '</w:t></w:r></w:p></w:tc></w:tr>';
+  const apple = "Apple SD Gothic Neo";
+  const xml = "<w:document><w:body><w:tbl>" +
+    row(apple, apple, "보고\n보고") + row(apple, apple, "Plan", 320) +
+    row("Arial", apple, "보고\n\n보고") + row("Arial", apple, "Plan") +
+    row("Arial", "Nanum Gothic", "보고", 320) + row("Arial", "나눔명조", "보고", 320) +
+    row("Arial", "AppleGothic", "보고") + row(apple, apple, "보고", 400, "exact") +
+    "</w:tbl></w:body></w:document>";
+  return new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+}
+
+it("measures automatic cell lines with the font actually used on each line", async () => {
+  const { pages } = await convert(await automaticTable());
+  const table = pages[0].elements[0].tableData!;
+  // An empty manual line in the mixed run uses the Latin slot.
+  const expected = [40.56, 27.04, 56.16, 15.6, 25.91, 25.92, 20.55, 20];
+  expect(table.rowHeightsPt).toHaveLength(expected.length);
+  table.rowHeightsPt!.forEach((height, i) => expect(height).toBeCloseTo(expected[i], 1));
+  expect(table.cells[1][0].paragraphLayouts![0].lineHeightPct).toBe(160);
+});
+
+it("exports font-specific spacing to both HWPX routes while retaining Word line multiples", async () => {
+  const direct = await convert(await automaticTable());
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(word.match(/w:line="320" w:lineRule="auto"/g)).toHaveLength(3);
+  for (const { header, section } of [direct, await convert(docx)]) {
+    const styles = new Map([...header.matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/hh:paraPr>/g)]
+      .map(m => [m[1], m[2]]));
+    const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+    const values = cells.map(c => [...c.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)]
+      .map(m => Number(styles.get(m[1])!.match(/<hh:lineSpacing type="\w+" value="(\d+)"/)![1])));
+    expect(values).toEqual([[156, 156], [208], [156, 120, 156], [120], [199], [199], [158], [4000]]);
+    expect(cells[0]).toMatch(/<hp:cellMargin\b[^>]*top="364"/);
+  }
+});
+
+it("uses the break style for trailing empty lines and avoids inferring other scripts from a Latin face", async () => {
+  const pkg = await JSZip.loadAsync(await automaticTable());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g)!;
+  const end = rows[2].replace("<w:br/><w:t>보고</w:t>", "<w:br/>");
+  const other = rows[1].replace('w:eastAsia="Apple SD Gothic Neo"', 'w:eastAsia="Arial"');
+  pkg.file("word/document.xml", xml.replace(rows.join(""), end + other.replace("Plan", "報告") + other.replace("Plan", "かな")));
+  const { pages } = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const table = pages[0].elements[0].tableData!;
+  expect(table.cells[0][0].paragraphLayouts![0].autoLines?.metrics?.spacingPct).toEqual([156, 120, 120]);
+  expect(table.rowHeightsPt![0]).toBeCloseTo(51.48);
+  for (const row of table.cells.slice(1)) expect(row[0].paragraphLayouts![0].autoLines?.metrics).toBeUndefined();
+});
+
+it("keeps automatic soft wraps editable and does not add leading beyond an exact row", async () => {
+  const pkg = await JSZip.loadAsync(await automaticTable());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g)!;
+  const row = rows[0].replace(/<w:t>[\s\S]*?<\/w:r>/, "<w:t>가나다라마바</w:t></w:r>");
+  const tight = row.replace("가나다라마바", "가").replace("<w:tr>",
+    '<w:tr><w:trPr><w:trHeight w:val="260" w:hRule="exact"/></w:trPr>');
+  pkg.file("word/document.xml", xml.replace(rows.join(""),
+    '<w:tblGrid><w:gridCol w:w="800"/></w:tblGrid>' + row + tight));
+  const { pages, section } = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const table = pages[0].elements[0].tableData!;
+  expect(table.rowHeightsPt![0]).toBeCloseTo(60.84);
+  expect(table.rowHeightsPt![1]).toBe(13);
+  const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+  expect(cells[0].match(/<hp:p\b/g)).toHaveLength(1);
+  expect(cells[0]).toContain("<hp:t>가나다라마바</hp:t>");
+  expect(cells[1]).toMatch(/<hp:cellMargin\b[^>]*top="0"/);
+});
+
 it("keeps mixed text editable in one run with separate Latin and East Asian references in body and table", async () => {
   const { doc, pages, header, section } = await convert(await makeScriptFontsReport());
   const label = "일정 확인  WWW MMM WWW MMM";

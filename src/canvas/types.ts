@@ -267,8 +267,13 @@ export interface CanvasCellParagraph {
   singleLineOffsetPt?: number;
   /** Measured multi-line paragraph with exact spacing. Soft wraps stay editable. */
   wrappedLines?: { count: number; firstLineLeadingPt: number; boxes?: CanvasCellLineBox[] };
-  /** Measured text-only lines with uniform, expanded percentage spacing. */
-  autoLines?: { count: number; heightPt: number };
+  /** Uniform-size text with automatic spacing. heightPt is the last line's pitch. */
+  autoLines?: {
+    count: number;
+    heightPt: number;
+    /** Font-based measurements. One percentage per hard line, including empty lines. */
+    metrics?: { spacingPct: number[]; totalHeightPt: number; firstLeadingPt: number; lastTrailingPt: number };
+  };
   align: "left" | "center" | "right" | "justify";
   spaceBeforePt: number;
   spaceAfterPt: number;
