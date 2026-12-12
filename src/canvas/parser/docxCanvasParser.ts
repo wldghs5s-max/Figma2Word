@@ -32,7 +32,7 @@ import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordList
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight,
-  wordPictureLine, wordRunSlicer, wordTextHeight, wordTextLines, wordTextPages, wordTextWidth,
+  wordPictureLine, wordRunSlicer, wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
@@ -121,6 +121,7 @@ interface PartialParagraphStyle extends WordIndent, WordFonts {
   contextualSpacing?: boolean;
   pageBreakBefore?: boolean;
   keepLines?: boolean;
+  keepNext?: boolean;
   widowControl?: boolean;
   wordWrap?: boolean;
   lineHeightPt?: number;
@@ -167,12 +168,15 @@ function paragraphBreakProperties(pPr: string): PartialParagraphStyle {
   const contextualSpacing = isWordToggleEnabled(pPr, "w:contextualSpacing");
   const pageBreakBefore = isWordToggleEnabled(pPr, "w:pageBreakBefore");
   const keepLines = isWordToggleEnabled(pPr, "w:keepLines");
+  // A tracked revision stores the previous paragraph properties at the end.
+  const keepNext = isWordToggleEnabled(pPr.split(/<w:pPrChange\b/, 1)[0], "w:keepNext");
   const widowControl = isWordToggleEnabled(pPr, "w:widowControl");
   const wordWrap = isWordToggleEnabled(pPr, "w:wordWrap");
   return {
     ...(wordWrap !== undefined && { wordWrap }),
     ...(contextualSpacing !== undefined && { contextualSpacing }),
     ...(pageBreakBefore !== undefined && { pageBreakBefore }),
+    ...(keepNext !== undefined && { keepNext }),
     ...(keepLines !== undefined && { keepLines }), ...(widowControl !== undefined && { widowControl }),
   };
 }
@@ -600,6 +604,45 @@ function positionInlineRow(row: CanvasElement[], line: CanvasElement["inlineRow"
   return { height: bottom };
 }
 
+/** The last legal break before a paragraph kept with its successor.
+ * A short heading travels as a whole. For a longer heading, keep only the
+ * final widow group. Defer slicing until its successor actually overflows. */
+interface KeptGroup {
+  index: number;
+  top: number;
+  split?: () => CanvasElement | undefined;
+}
+
+function keptLineStart(style: PartialParagraphStyle, first: number, end: number) {
+  const minimum = style.widowControl === false ? 1 : 2;
+  return style.keepLines || end - first < 2 * minimum ? first : end - minimum;
+}
+
+function keptTextBreak(
+  elements: CanvasElement[], previous: KeptGroup | undefined, style: PartialParagraphStyle,
+  runs: CanvasTextRun[], lines: ReturnType<typeof wordTextLines>, first: number
+): KeptGroup | undefined {
+  if (!style.keepNext) return;
+  const last = elements.at(-1)!;
+  const cut = keptLineStart(style, first, lines.length);
+  if (cut === first) return previous ?? { index: elements.length - 1, top: last.bounds.y };
+  const height = wordTextHeight(lines.slice(cut));
+  const top = last.bounds.y + last.bounds.height - height;
+  return {
+    index: elements.length, top,
+    split() {
+      const take = wordRunSlicer(runs);
+      Object.assign(last, wordTextRange(take, lines, first, cut));
+      last.bounds.height -= height;
+      return {
+        ...last, id: last.id + "_tail", bounds: { ...last.bounds, y: top, height },
+        paragraphIndent: continuedIndent(last.paragraphIndent),
+        ...wordTextRange(take, lines, cut, lines.length),
+      };
+    },
+  };
+}
+
 interface WordStyleSheet {
   defaults: PartialParagraphStyle;
   styles: Map<string, PartialParagraphStyle>;
@@ -1017,6 +1060,7 @@ export class DocxCanvasParser {
     let flowCursorY = section.margin.top;
     // Keep the cursor at the content bottom until we know the next block and its page.
     let previousParagraph: PartialParagraphStyle | undefined;
+    let kept: KeptGroup | undefined;
     let nextFlowZ = 10;
     let firstSectionOnPage = 0;
     const pageSections: { first: number; last: number; blank: boolean }[] = [];
@@ -1024,6 +1068,7 @@ export class DocxCanvasParser {
     const getActivePageSpec = () => ({ ...section.size, margin: section.margin });
 
     const flushPage = (forceEmpty = false, blank = false) => {
+      kept = undefined;
       if (forceEmpty || currentElements.length > 0 || currentBgColor || pages.length === 0) {
         const reconstructed = this.reconstructVmlTables(currentElements);
         pageSections.push({ first: firstSectionOnPage, last: sectionIndex, blank });
@@ -1046,7 +1091,26 @@ export class DocxCanvasParser {
     const ensureVerticalSpace = (blockHeightPt: number) => {
       const spec = getActivePageSpec();
       const maxBottom = Math.max(spec.margin.top + 40, spec.height - spec.margin.bottom);
-      if (currentElements.length > 0 && flowCursorY + blockHeightPt > maxBottom) {
+      if (currentElements.length > 0 && flowCursorY + blockHeightPt > maxBottom + 1e-6) {
+        // Move only the measured suffix. Replaying source paragraphs here
+        // would advance list counters and table numbering a second time.
+        if (kept && kept.index > 0 && flowCursorY - kept.top + blockHeightPt <= maxBottom - spec.margin.top + 1e-6) {
+          const { index, top, split } = kept;
+          const moving = currentElements.splice(index);
+          const tail = split?.();
+          if (tail) moving.unshift(tail);
+          const advance = flowCursorY - top;
+          flushPage();
+          kept = { index: 0, top: flowCursorY };
+          for (const element of moving) {
+            element.bounds.y += flowCursorY - top;
+            element.zIndex = nextFlowZ++;
+            currentElements.push(element);
+          }
+          flowCursorY += advance;
+          // The following block still needs its gap from the moved heading.
+          return false;
+        }
         flushPage();
         return true;
       }
@@ -1072,7 +1136,16 @@ export class DocxCanvasParser {
         previousParagraph = undefined;
         const pageBottom = spec.height - spec.margin.bottom;
         const available = pageBottom - spec.margin.top;
-        for (const part of wordTableFragments(table, pageBottom - flowCursorY, available)) {
+        const remaining = (minimum: number) => {
+          if (!kept) return pageBottom - flowCursorY;
+          ensureVerticalSpace(minimum);
+          kept = undefined;
+          // Subtracting a caption in twips can leave the first row a
+          // fraction of a twip short even when the group fits exactly.
+          const space = pageBottom - flowCursorY;
+          return Math.abs(space - minimum) < 1e-6 ? minimum : space;
+        };
+        for (const part of wordTableFragments(table, remaining, available)) {
           if (part.newPage && currentElements.length) flushPage();
           if (part.extent > available) {
             warnings.push(`Table ${bIdx}, rows ${part.start + 1}–${part.end} exceed the page height as an indivisible row group.`);
@@ -1120,6 +1193,7 @@ export class DocxCanvasParser {
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
           const pending: InlineRow[] | undefined =
             fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
+          if (!pending) kept = undefined;
           let indent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
@@ -1193,11 +1267,26 @@ export class DocxCanvasParser {
             for (const { first, end } of wordLinePages(pending, available, printable, pStyle.widowControl ?? true)) {
               if (first > 0) flushPage(true);
               setPageSpacing(pending, first, end);
-              for (let i = first; i < end; i++) appendRow(pending[i].elements, pending[i].height);
+              const cut = pStyle.keepNext && end === pending.length ? keptLineStart(pStyle, first, end) : end;
+              for (let i = first; i < end; i++) {
+                if (i === cut && (i > first || !kept)) {
+                  kept = { index: currentElements.length, top: flowCursorY + before };
+                  if (i > first) kept.split = () => {
+                    setPageSpacing(pending, first, cut);
+                    setPageSpacing(pending, cut, end);
+                    return undefined;
+                  };
+                }
+                appendRow(pending[i].elements, pending[i].height);
+              }
             }
           }
+          if (!placedInline || !pStyle.keepNext) kept = undefined;
           if (placedInline) previousParagraph = pStyle;
         } else {
+          // Fixed page objects must not be swept into a movable text group.
+          const plainText = !shapes.length && !outerParagraph.includes("<w:drawing");
+          if (!plainText) kept = undefined;
           // 3a. Absolute VML shapes (<w:pict>)
           for (const sStr of shapes) {
             if (sStr.includes('id="bg_')) {
@@ -1245,6 +1334,7 @@ export class DocxCanvasParser {
             const height = element.bounds.height;
             const widowControl = paragraphStyle.widowControl ?? true;
             const lines = parsedFlow.lines;
+            let firstOnPage = 0;
             const minimum = wordMinimumHeight(lines, printable, paragraphStyle);
             if (ensureVerticalSpace(before + minimum)) before = 0;
             if (flowCursorY + before + height <= bottom || lines.length === 1) {
@@ -1257,6 +1347,7 @@ export class DocxCanvasParser {
               let index = 0;
               for (const part of wordTextPages(element.textRuns!, lines, bottom - flowCursorY, printable, widowControl)) {
                 if (index > 0) flushPage();
+                firstOnPage = part.first;
                 currentElements.push({
                   ...element, id: index ? element.id + "_part_" + index : element.id,
                   paragraphIndent: index ? continuedIndent(element.paragraphIndent) : element.paragraphIndent,
@@ -1268,6 +1359,7 @@ export class DocxCanvasParser {
                 index++;
               }
             }
+            kept = plainText ? keptTextBreak(currentElements, kept, paragraphStyle, element.textRuns!, lines, firstOnPage) : undefined;
             previousParagraph = paragraphStyle;
           } else if (
             shapes.length === 0 &&
@@ -1279,12 +1371,14 @@ export class DocxCanvasParser {
           ) {
             if (ensureVerticalSpace(before + parsedFlow.emptyAdvancePt)) before = 0;
             flowCursorY += before + parsedFlow.emptyAdvancePt;
+            kept = undefined;
             previousParagraph = paragraphStyle;
           }
         }
       }
 
       if (bIdx === section.end && bIdx < bodyBlocks.length - 1) {
+        kept = undefined;
         const next = sections[sectionIndex + 1];
         const continuous = next.startType === "continuous" &&
           next.size.width === section.size.width && next.size.height === section.size.height;

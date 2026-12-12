@@ -688,7 +688,7 @@ export function* wordLinePages(lines: PageLine[], firstHeight: number, fullHeigh
     let height = 0;
     do {
       height += lines[end++].height;
-    } while (end < lines.length && height + lines[end].height - (lines[end].extraAfterPt ?? 0) <= available);
+    } while (end < lines.length && height + lines[end].height - (lines[end].extraAfterPt ?? 0) <= available + 1e-6);
     if (widowControl && end - first > 2 && end === lines.length - 1 &&
         fitHeight(lines.slice(end - 1, end + 1)) <= fullHeight) {
       height -= lines[--end].height;
@@ -716,18 +716,22 @@ export function wordRunSlicer(runs: CanvasTextRun[]) {
   };
 }
 
-/** Slices retain the source run formatting. A page boundary consumes any hard break at that boundary. */
+/** A page boundary consumes any hard break at that boundary. */
+export function wordTextRange(takeRuns: ReturnType<typeof wordRunSlicer>, lines: TextLine[], first: number, end: number) {
+  const from = lines[first].start;
+  const textRuns = takeRuns(from, lines[end - 1].end);
+  const auto = lines[first].auto;
+  return {
+    textRuns,
+    firstLineLeadingPt: auto?.leadingPt ?? wordFirstLineLeading(textRuns, lines[first].end - from),
+    autoLineSpacingPct: auto ? flowSpacing(lines.slice(first, end)) : undefined,
+  };
+}
+
 export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
   const takeRuns = wordRunSlicer(runs);
   for (const { first, end, height } of wordLinePages(lines, firstHeight, fullHeight, widowControl)) {
-    const from = lines[first].start;
-    const to = lines[end - 1].end;
-    const slice = takeRuns(from, to);
-    const auto = lines[first].auto;
-    yield {
-      runs: slice, height,
-      firstLineLeadingPt: auto?.leadingPt ?? wordFirstLineLeading(slice, lines[first].end - from),
-      autoLineSpacingPct: auto ? flowSpacing(lines.slice(first, end)) : undefined,
-    };
+    const { textRuns: runs, ...spacing } = wordTextRange(takeRuns, lines, first, end);
+    yield { first, runs, height, ...spacing };
   }
 }

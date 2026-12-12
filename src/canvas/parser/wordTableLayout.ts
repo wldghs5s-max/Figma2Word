@@ -198,7 +198,9 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
 export type WordTableFragment = ReturnType<typeof measure>;
 
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
-export function* wordTableFragments(table: WordTableSource, remaining = Infinity, page = Infinity) {
+export function* wordTableFragments(
+  table: WordTableSource, remaining: number | ((firstGroupHeight: number) => number) = Infinity, page = Infinity
+) {
   const groups = rowGroups(table);
   const header = table.headerRowCount;
   const headerMinimum = table.rowHeightsPt.slice(0, header).reduce((a, b) => a + b, 0);
@@ -208,7 +210,6 @@ export function* wordTableFragments(table: WordTableSource, remaining = Infinity
   while (first < groups.length) {
     const start = groups[first].start;
     let newPage = first > 0;
-    let space = newPage ? page : remaining;
     let repeat = body > 0 && first >= body ? header : 0;
     const candidate = (last: number) => measure(table, start, groups[last].end, repeat, consumed, groups[first].continued);
     // Keep headers with the first body group if they fit together on an empty page.
@@ -219,7 +220,10 @@ export function* wordTableFragments(table: WordTableSource, remaining = Infinity
       low = first;
       best = candidate(low);
     }
-    if (!newPage && best.extent > space && remaining < page) {
+    // A preceding caption may need to move with the first printable group.
+    // Resolve its page after measuring headers, merged cells and outer borders.
+    let space = newPage ? page : typeof remaining === "number" ? remaining : remaining(best.extent);
+    if (!newPage && best.extent > space && space < page) {
       newPage = true;
       space = page;
     }

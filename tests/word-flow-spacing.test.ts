@@ -7,10 +7,11 @@ import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 
-async function convert(body: string, styles = "") {
+async function convert(body: string, styles = "", numbering = "") {
   const section = '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr>';
   const zip = new JSZip().file("word/document.xml", "<w:document><w:body>" + body + section + "</w:body></w:document>")
     .file("word/styles.xml", "<w:styles>" + styles + "</w:styles>");
+  if (numbering) zip.file("word/numbering.xml", numbering);
   const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
   const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
   return { canvasDocument: result.canvasDocument, pages: result.canvasDocument.pages, xml: await pkg.file("Contents/section0.xml")!.async("string") };
@@ -676,4 +677,156 @@ it("allows Viewer to fit a one-line Korean ending without squeezing a real soft 
     expect([...result.matchAll(/<hp:subList\b[^>]*\blineWrap="(\w+)"/g)].map(m => m[1])).toEqual(["SQUEEZE", "BREAK"]);
     expect(result).not.toContain("<hp:lineBreak");
   }
+});
+
+const keepNext = "<w:keepNext/>";
+const topicStyles = '<w:style w:type="paragraph" w:styleId="Base"><w:pPr><w:keepNext/></w:pPr></w:style>' +
+  '<w:style w:type="paragraph" w:styleId="Topic"><w:basedOn w:val="Base"/></w:style>';
+const topic = '<w:pStyle w:val="Topic"/>';
+const manual = (parts: string[]) => parts.join("</w:t><w:br/><w:t>");
+
+it("moves chained headings with their body while dropping only the gap across the page", async () => {
+  const lead = paragraph("intro", 0, 4, "", 378);
+  const title = paragraph("접수", 7, 6, topic);
+  const sub = paragraph("준비물", 4, 5, keepNext);
+  const body = paragraph("신청서", 8);
+  const direct = await convert(lead + title + sub + body, topicStyles);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  for (const pages of [direct.pages, via.canvasDocument.pages]) {
+    expect(pages.map(p => p.elements.map(e => e.textRuns![0].text))).toEqual([["intro"], ["접수", "준비물", "신청서"]]);
+    expect(pages[1].elements.map(e => e.bounds.y)).toEqual([30, 54, 80]);
+    expect(new Set(pages[1].elements.map(e => e.zIndex)).size).toBe(3);
+  }
+  expect(direct.xml.match(/pageBreak="1"/g)).toHaveLength(1);
+  const off = paragraph("준비물", 4, 5, topic + '<w:keepNext w:val="0"/>');
+  const control = await convert(lead + title + off + body, topicStyles);
+  expect(control.pages.map(p => p.elements.length)).toEqual([3, 1]);
+});
+
+it.each([
+  ["", 385, [1, 2]],
+  ['<w:widowControl w:val="0"/>', 385, [3, 1]],
+  ["", 376, [3, 1]],
+  ["<w:keepLines/>", 376, [1, 2]],
+  ["<w:pageBreakBefore/>", 385, [2, 1]],
+] as const)("uses the following paragraph's actual first-page minimum (%s, %i)", async (props, height, counts) => {
+  const body = paragraph("lead", 0, 0, "", height) + paragraph("title", 0, 0, keepNext) +
+    paragraph(manual(["one", "two", "three", "four"]), 0, 0, props);
+  const result = await convert(body);
+  expect(result.pages.map(p => p.elements.length)).toEqual(counts);
+  const text = result.pages.flatMap(p => p.elements.flatMap(e => e.textRuns!.map(r => r.text))).join("").replace(/\n/g, "");
+  expect(text).toBe("leadtitleonetwothreefour");
+});
+
+it.each([
+  [keepNext, ["A\nB", "C\nD"]],
+  [keepNext + '<w:widowControl w:val="off"/>', ["A\nB\nC", "D"]],
+  [keepNext + "<w:keepLines/>", ["A\nB\nC\nD"]],
+] as const)("carries only the required trailing lines of a heading (%s)", async (props, expected) => {
+  const result = await convert(paragraph("lead", 0, 0, "", 350) +
+    paragraph(manual(["A", "B", "C", "D"]), 0, 0, props) + paragraph("next"));
+  const text = result.pages.flatMap(p => p.elements.map(e => e.textRuns!.map(r => r.text).join("")));
+  expect(text).toEqual(["lead", ...expected, "next"]);
+  const last = result.pages[1].elements;
+  expect(last.map(e => e.bounds.y)).toEqual([30, 30 + 18 * expected.at(-1)!.split("\n").length]);
+});
+
+it("keeps a caption with the first printable table group, including a repeating header", async () => {
+  const row = (text: string, header = "") => "<w:tr><w:trPr>" + header + "</w:trPr><w:tc>" + paragraph(text) + "</w:tc></w:tr>";
+  const table = "<w:tbl>" + row("col", "<w:tblHeader/>") + row("one") + row("two") + "</w:tbl>";
+  const { pages } = await convert(paragraph("lead", 0, 0, "", 380) + paragraph("title", 0, 5, topic) + table, topicStyles);
+  expect(pages.map(p => p.elements.map(e => e.type))).toEqual([["text"], ["text", "table"]]);
+  expect(pages[1].elements.map(e => e.bounds.y)).toEqual([30, 53]);
+  expect(pages[1].elements[1].tableData?.rowCount).toBe(3);
+  const fits = await convert(paragraph("lead", 0, 0, "", 365) + paragraph("title", 0, 5, topic) + table, topicStyles);
+  expect(fits.pages.map(p => p.elements.at(-1)?.tableData?.rowCount)).toEqual([2, 2]);
+});
+
+it("starts an oversized chain on a fresh page and lets it continue without empty pages", async () => {
+  const heads = Array.from({ length: 7 }, (_, i) => paragraph("H" + i, 0, 0, keepNext, 60)).join("");
+  const { pages } = await convert(paragraph("intro", 0, 0, "", 120) + heads + paragraph("tail", 0, 0, keepNext));
+  expect(pages.map(p => p.elements.length)).toEqual([1, 7, 1]);
+  expect(pages.map(p => p.elements[0].bounds.y)).toEqual([30, 30, 30]);
+});
+
+it("keeps exact twip boundaries when a caption and table or two body lines fill a page", async () => {
+  // 206.10 + 223.90 and 206.10 + 2 * 111.95 both use all 430 printable points.
+  const lead = paragraph("lead", 0, 0, "", 20);
+  const table = '<w:tbl><w:tr><w:trPr><w:trHeight w:hRule="exact" w:val="4478"/></w:trPr><w:tc>' +
+    paragraph("cell") + "</w:tc></w:tr></w:tbl>";
+  const grid = await convert(lead + paragraph("title", 0, 0, keepNext, 206.1) + table);
+  expect(grid.pages.map(p => p.elements.length)).toEqual([1, 2]);
+  const rows = await convert(lead + paragraph("title", 0, 0, keepNext, 206.1) +
+    paragraph(manual(["A", "B", "C", "D"]), 0, 0, "", 111.95));
+  expect(rows.pages.map(p => p.elements.at(-1)!.textRuns![0].text)).toEqual(["lead", "A\nB", "C\nD"]);
+});
+
+it("ignores a removed keepNext setting in the paragraph's change history", async () => {
+  const old = '<w:pPrChange w:id="1" w:author="editor"><w:pPr><w:keepNext/></w:pPr></w:pPrChange>';
+  const title = paragraph("title").replace("</w:pPr>", old + "</w:pPr>");
+  const result = await convert(paragraph("lead", 0, 0, "", 400) + title + paragraph("next"));
+  expect(result.pages.map(p => p.elements.length)).toEqual([2, 1]);
+});
+
+it("counts a numbered caption, cell and following paragraph once each across a move", async () => {
+  const list = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>';
+  const body = paragraph("lead", 0, 0, "", 400) + paragraph("title", 0, 0, keepNext + list) +
+    "<w:tbl><w:tr><w:tc>" + paragraph("cell", 0, 0, list) + "</w:tc></w:tr></w:tbl>" + paragraph("next", 0, 0, list);
+  const numbering = '<w:numbering><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">' +
+    '<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:suff w:val="space"/>' +
+    '</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>';
+  const { pages } = await convert(body, "", numbering);
+  const [title, table, after] = pages[1].elements;
+  expect([title.textRuns, table.tableData!.cells[0][0].textRuns, after.textRuns]
+    .map(runs => runs!.map(r => r.text).join(""))).toEqual(["1. title", "2. cell", "3. next"]);
+});
+
+it.each([true, false])("moves a heading and an inline picture paragraph together only when linked (%s)", async link => {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const row = xml.match(/<w:p>.*?<\/w:p>/s)![0].replace("<w:pPr>", "<w:pPr>" + (link ? keepNext : ""));
+  const content = paragraph("lead", 0, 0, "", 380) + paragraph("title", 0, 0, keepNext) + row + paragraph("body");
+  zip.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?(?=<w:sectPr>)/, "<w:body>" + content));
+  const direct = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const word = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(word);
+  for (const doc of [direct.canvasDocument, via.canvasDocument]) {
+    expect(doc.pages).toHaveLength(2);
+    const text = doc.pages.map(p => p.elements.flatMap(e => e.textRuns?.map(r => r.text) ?? []).join(""));
+    expect(text[0].includes("title")).toBe(!link);
+    expect(text[1].includes("Invoice 1048")).toBe(link);
+    expect(text[1]).toContain("body");
+  }
+  const pics = direct.canvasDocument.pages.map(p => p.elements.filter(e => e.type === "image"));
+  expect(pics.map(p => p.length)).toEqual(link ? [0, 1] : [1, 0]);
+  expect(pics[link ? 1 : 0][0].bounds.y).toBeGreaterThanOrEqual(link ? 48 : 428);
+});
+
+it("splits only the last page of a long linked paragraph and retains every formatted line once", async () => {
+  const labels = Array.from({ length: 25 }, (_, i) => "줄" + (i + 1));
+  const runs = labels.map((text, i) => '<w:r><w:rPr><w:color w:val="' + (i % 2 ? "334455" : "556677") +
+    '"/></w:rPr>' + (i ? "<w:br/>" : "") + "<w:t>" + text + "</w:t></w:r>").join("");
+  const linked = paragraph("", 0, 0, keepNext, 20).replace("</w:p>", runs + "</w:p>");
+  const { pages } = await convert(paragraph("lead", 0, 0, "", 340) + linked + paragraph("next"));
+  expect(pages.map(p => p.elements.map(e => e.bounds.height))).toEqual([[340, 80], [380], [40, 18]]);
+  const parts = [pages[0].elements[1], pages[1].elements[0], pages[2].elements[0]];
+  const spans = parts.flatMap(e => e.textRuns!.filter(r => r.text.trim()));
+  expect(spans.map(r => r.text.trim())).toEqual(labels);
+  expect(spans.map(r => r.color)).toEqual(labels.map((_, i) => i % 2 ? "#334455" : "#556677"));
+});
+
+it("keeps the last two measured inline lines with the following paragraph", async () => {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const linked = xml.match(/<w:p>.*?<\/w:p>/s)![0].replace("<w:pPr>", "<w:pPr>" + keepNext)
+    .replace("Invoice 1048", manual(["A", "B", "C", "D"]));
+  const body = paragraph("lead", 0, 0, "", 330) + linked + paragraph("next");
+  zip.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?(?=<w:sectPr>)/, "<w:body>" + body));
+  const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const pages = result.canvasDocument.pages;
+  expect(pages.map(p => p.elements.flatMap(e => e.textRuns?.map(r => r.text) ?? []).join("")))
+    .toEqual(["leadAB", "CD Endnext"]);
+  expect(pages.map(p => p.elements.filter(e => e.type === "image").length)).toEqual([0, 1]);
+  expect(pages[1].elements.at(-1)!.bounds.y).toBe(30 + 2 * 24 + 8);
 });
