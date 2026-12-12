@@ -1153,7 +1153,7 @@ ${paraPrEntries}
       // Otherwise render as native KS X 6101 / OWPML <hp:line> with valid startPt/endPt and isReverseHV="0"
       const lineId = nextId();
       const strokeColor = cleanHex(elem.style.strokeColor, "000000");
-      const strokeW = Math.max(10, Math.round((elem.style.strokeWidth || 1) * 10)).toString();
+      const strokeW = String(Math.max(1, ptToHwpu(elem.style.strokeWidth || 1)));
       const strokeStyle = elem.style.strokeDashed ? "DASH" : "SOLID";
       const lineShapeW = Math.max(1, wHwpu);
       const lineShapeH = Math.max(0, hHwpu);
@@ -1184,11 +1184,12 @@ ${paraPrEntries}
           ? elem.style.gradient.stops[0].color
           : undefined;
     const hasFill = !!effectiveFillColor;
-    const hasStroke = !!elem.style.strokeColor && (elem.style.strokeWidth || 0) > 0;
+    const strokeWidth = elem.style.strokeWidth ?? 0;
+    const hasStroke = !!elem.style.strokeColor && strokeWidth > 0;
 
     const lineStyle = hasStroke ? (elem.style.strokeDashed ? "DASH" : "SOLID") : "NONE";
     const lineColor = hasStroke ? cleanHex(elem.style.strokeColor, "000000") : "000000";
-    const lineWidth = hasStroke ? Math.round((elem.style.strokeWidth || 1) * 10).toString() : "0";
+    const lineWidth = hasStroke ? String(Math.max(1, ptToHwpu(strokeWidth))) : "0";
 
     const elemOpacity = typeof elem.opacity === "number" ? elem.opacity : 1.0;
     const fillAlpha = (elem.style.fillOpacity ?? 1.0) * elemOpacity;
