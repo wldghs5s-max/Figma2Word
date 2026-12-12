@@ -11,9 +11,10 @@ interface TextLine extends PageLine {
   end: number;
   wrapInsetPt?: number;
   punctuationWrap?: boolean;
+  hangulFit?: { width: number; syllables: number; fixedEm: number; next?: { syllables: number; gapEm: number } };
   fitSingleLine?: boolean;
   breakBeforePicture?: boolean;
-  auto?: { size: number; spacingPct: number; leadingPt: number; hardStart: boolean };
+  auto?: { size: number; spacingPct: number; leadingPt: number; hardStart: boolean; refitHangul?: boolean };
 }
 
 const eastAsian = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Extended_Pictographic}]/u;
@@ -278,6 +279,14 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
   return { size, natural, leading, measured: pitch > 0, ascent, descent, unmeasured };
 }
 
+function hangulRatio(text: string, includeSpaces: boolean) {
+  const count = text.match(/[가-힣]/gu)?.length;
+  if (!count) return;
+  // Viewer loses about 0.05em per space between Korean words.
+  const spaces = includeSpaces ? text.match(/[가-힣] (?=[가-힣])/gu)?.length ?? 0 : 0;
+  return 103 + Math.min(2, Math.round(5 * spaces / count));
+}
+
 // Viewer advances these syllables by about 0.97em. An extra glyph
 // can change which line holds an image or the largest text.
 export function matchHangulAdvance(runs: CanvasTextRun[], includeSpaces = false) {
@@ -294,14 +303,41 @@ export function matchHangulAdvance(runs: CanvasTextRun[], includeSpaces = false)
     while (includeSpaces && i < runs.length && eligible(runs[i]) && runs[i].fontSizePt === runs[start].fontSizePt) i++;
     const span = runs.slice(start, i);
     const text = span.map(r => r.text).join("");
-    const count = text.match(/[가-힣]/gu)?.length;
-    if (!count) continue;
-    // With pictures or syllable breaks, Viewer loses about 0.05em per space
-    // between Korean words. Share that width across the syllables.
-    const spaces = includeSpaces ? text.match(/[가-힣] (?=[가-힣])/gu)?.length ?? 0 : 0;
-    const ratio = 103 + Math.min(2, Math.round(5 * spaces / count));
+    const ratio = hangulRatio(text, includeSpaces);
+    if (!ratio) continue;
     for (const run of span) if (/[가-힣]/u.test(run.text)) run.hwpxHangulRatioPct = ratio;
   }
+}
+
+const viewerSyllableEm = 0.97;
+const viewerSpaceEm = 0.30;
+
+/** Find a single editable HWPX scale for the lines that can still reflow
+ * together. A page cut removes the constraint imposed by the next word. */
+export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[]) {
+  if (lines.length < 2 || !lines.some((l, i) => i + 1 < lines.length && l.hangulFit?.next)) return;
+  const size = runs[0]?.fontSizePt ?? 10;
+  if (runs.some(r => r.inlinePicture || r.listTabWidthPt || r.letterSpacingPt || (r.fontSizePt ?? 10) !== size ||
+      hangulFont(r.fontFamily)?.face !== "맑은 고딕" ||
+      hangulFont(r.eastAsiaFontFamily ?? r.fontFamily)?.face !== "맑은 고딕")) return;
+  let min = 100, max = 105;
+  for (const [i, line] of lines.entries()) {
+    if (!line.hangulFit) return;
+    const { width, syllables, fixedEm, next } = line.hangulFit;
+    // A whole word must still overflow, but every existing line must fit.
+    // Viewer scales Hangul syllables independently of ordinary spaces.
+    const room = (width + 1e-6) / size - fixedEm;
+    if (syllables) max = Math.min(max, Math.floor(100 * room / (viewerSyllableEm * syllables)));
+    if (next && i + 1 < lines.length) {
+      const extended = viewerSyllableEm * (syllables + next.syllables);
+      min = Math.max(min, Math.floor(100 * (room - next.gapEm) / extended) + 1);
+    }
+  }
+  if (min <= 100 || min > max) return;
+  const preferred = hangulRatio(runs.map(r => r.text).join(""), true);
+  if (!preferred) return;
+  const ratio = Math.min(max, Math.max(min, preferred));
+  for (const run of runs) if (/[가-힣]/u.test(run.text)) run.hwpxHangulRatioPct = ratio;
 }
 
 /** Body runs already contain the object marker. Use the same one-character
@@ -593,8 +629,16 @@ export function measureWordAutoLines(
   const includeSpaces = breakHangulWords || lines.some(line => line.punctuationWrap);
   if ((includeSpaces || !uniform) && measurements.some(line => !line.auto!.hardStart)) {
     matchHangulAdvance(runs, includeSpaces);
+  } else if (uniform) {
+    fitHangulWords(runs, lines);
   }
-  if (target === "flow") lines.forEach((line, i) => Object.assign(line, measurements[i]));
+  if (target === "flow") {
+    const refit = uniform && !breakHangulWords && lines.some(l => l.punctuationWrap || l.hangulFit?.next);
+    lines.forEach((line, i) => {
+      Object.assign(line, measurements[i]);
+      if (refit) line.auto!.refitHangul = true;
+    });
+  }
   const percentages = flowSpacing(measurements);
   return { count: lines.length, heightPt,
     metrics: { spacingPct: percentages, totalHeightPt, firstLeadingPt, lastTrailingPt } };
@@ -660,6 +704,24 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
   let hangulEnd = 0;
   let lastSyllable: { index: number; advance: number; height: number; before: number } | undefined;
   const take = wordRunSlicer(runs);
+  function textLine(end: number, height: number, nextEnd = end): TextLine {
+    const line: TextLine = { start, end, height };
+    if (breakHangulWords) return line;
+    let stop = end;
+    while (stop > start && text[stop - 1] === " ") stop--;
+    const visible = text.slice(start, stop);
+    // A final period is narrower than a space. Reserve a space for it
+    // when checking the upper bound. Other punctuation has its own rules.
+    if (/^[가-힣 ]*\.?$/u.test(visible)) {
+      const syllables = visible.match(/[가-힣]/gu)?.length ?? 0;
+      const fixedEm = (visible.length - syllables) * viewerSpaceEm;
+      line.hangulFit = { width: lines.length ? width : firstWidth, syllables, fixedEm };
+      if (nextEnd > end && stop < end && /^[가-힣]+$/u.test(text.slice(end, nextEnd))) {
+        line.hangulFit.next = { syllables: nextEnd - end, gapEm: (end - stop) * viewerSpaceEm };
+      }
+    }
+    return line;
+  }
   for (const match of text.matchAll(/\r\n|[\s\S]/gu)) {
     const ch = match[0];
     const index = match.index!;
@@ -675,7 +737,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       lh = Math.max(lh, picture.heightPt + Math.max(0, lh - size));
     }
     if (ch === "\n" || ch === "\r" || ch === "\r\n") {
-      lines.push({ start, end: index, height: height || lh });
+      lines.push(textLine(index, height || lh));
       start = index + ch.length;
       used = height = rounding = 0;
       inWord = false;
@@ -711,7 +773,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       const pair = !breakAtWord && lastSyllable && lastSyllable.index === index - 1 &&
         lastSyllable.index > start && lastSyllable.advance + advance <= width + 1e-6 ? lastSyllable : undefined;
       const end = breakAtWord ? wordStart : pair?.index ?? index;
-      const line: TextLine = { start, end, height: breakAtWord ? precedingHeight : pair?.before ?? height };
+      const line = textLine(end, breakAtWord ? precedingHeight : pair?.before ?? height, breakAtWord && hangul ? hangulEnd : end);
       if ((breakAtWord && hangul && closing.test(ch)) || pair) line.punctuationWrap = true;
       if (picture && /[가-힣]/u.test(text[index - 1])) line.breakBeforePicture = true;
       // Viewer rounds the advance to 0.6 em. Reserve only the smallest HWPUNIT
@@ -742,7 +804,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     inWord = word;
     inHangul = hangul;
   }
-  const final: TextLine = { start, end: text.length, height: height || emptyHeight };
+  const final = textLine(text.length, height || emptyHeight);
   // A sub-point difference at a closing mark can add a line in Viewer
   // even when the entire Word paragraph fits inside the first measure.
   if (!lines.length && lastSyllable?.index === text.length - 2 && used <= firstWidth + 1e-6 &&
@@ -813,14 +875,24 @@ export function wordRunSlicer(runs: CanvasTextRun[]) {
 }
 
 /** A page boundary consumes any hard break at that boundary. */
-export function wordTextRange(takeRuns: ReturnType<typeof wordRunSlicer>, lines: TextLine[], first: number, end: number) {
+export function wordTextRange(
+  takeRuns: ReturnType<typeof wordRunSlicer>, lines: TextLine[], first: number, end: number, kind: "page" | "row" = "page"
+) {
   const from = lines[first].start;
   const textRuns = takeRuns(from, lines[end - 1].end);
   const auto = lines[first].auto;
+  const visible = lines.slice(first, end);
+  // Inline rows are joined later. Only a real page boundary changes
+  // which words can reflow together in the exported text box.
+  if (auto?.refitHangul && kind === "page" && (first || end < lines.length)) {
+    for (const run of textRuns) delete run.hwpxHangulRatioPct;
+    if (visible.some((l, i) => i + 1 < visible.length && l.punctuationWrap)) matchHangulAdvance(textRuns, true);
+    else fitHangulWords(textRuns, visible);
+  }
   return {
     textRuns,
     firstLineLeadingPt: auto?.leadingPt ?? wordFirstLineLeading(textRuns, lines[first].end - from),
-    autoLineSpacingPct: auto ? flowSpacing(lines.slice(first, end)) : undefined,
+    autoLineSpacingPct: auto ? flowSpacing(visible) : undefined,
   };
 }
 

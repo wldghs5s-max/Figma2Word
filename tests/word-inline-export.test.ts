@@ -1047,6 +1047,32 @@ it("uses the normal text spacing rule on a page without the paragraph's drawing"
 });
 
 const wrappedNote = "참가자 이름과 소속을 확인한 뒤 접수처에서 명찰과 자료를 받으시기 바랍니다.";
+it("preserves word boundaries on both sides of an editable picture without widening its caption", async () => {
+  const { direct, via, hwpx } = await roundtrip(await manualPictureReport(wrappedNote + "\n입장", " 안내\n" + wrappedNote));
+  for (const doc of [direct, via]) {
+    const runs = doc.pages[0].elements.flatMap(e => e.textRuns ?? []);
+    for (const word of ["참가자", "받으시기"]) {
+      expect(runs.filter(r => r.text.includes(word)).map(r => r.hwpxHangulRatioPct)).toEqual([104, 104]);
+    }
+    expect(runs.find(r => r.text.includes("입장"))!.hwpxHangulRatioPct).toBeUndefined();
+  }
+  for (const pkg of hwpx) {
+    const header = await (await JSZip.loadAsync(pkg)).file("Contents/header.xml")!.async("string");
+    expect(header).toContain('<hh:ratio hangul="104"');
+  }
+});
+
+it.each([["", 2480], ["가 \n", 2680]] as const)("retains the soft wrap on a text-only page after %j", async (prefix, height) => {
+  const { direct, via } = await roundtrip(await manualPictureReport(prefix + wrappedNote + "\n입장", " 안내\n문의", 240, height));
+  for (const doc of [direct, via]) {
+    const [text, picture] = doc.pages;
+    const runs = text.elements.flatMap(e => e.textRuns ?? []);
+    expect(runs.map(r => r.text).join("").replace("\n", "")).toBe(prefix.replace("\n", "") + wrappedNote);
+    expect(runs.filter(r => r.text.trim()).every(r => r.hwpxHangulRatioPct === 104)).toBe(true);
+    expect(picture.elements.flatMap(e => e.textRuns ?? []).every(r => !r.hwpxHangulRatioPct)).toBe(true);
+  }
+});
+
 it.each([
   [wrappedNote + "\n입장", " 안내", [173, 122]],
   ["입장", " 안내\n" + wrappedNote, [140, 173]],
@@ -1086,6 +1112,7 @@ it("starts a new box inside a soft wrap without introducing or losing a manual b
   expect(first + next).toBe("첫째\n" + wrappedNote + "\n입장# 안내");
   expect(word.match(/<w:br\b/g)).toHaveLength(2);
   for (const doc of [direct, via]) {
+    expect(doc.pages.flatMap(p => p.elements.flatMap(e => e.textRuns ?? [])).some(r => r.hwpxHangulRatioPct)).toBe(false);
     expect(doc.pages[0].elements[0].autoLineSpacingPct).toEqual([173, 173]);
     expect(doc.pages[1].elements[0].autoLineSpacingPct).toEqual([136, 122]);
     expect(doc.pages[1].elements[0].autoLineBeforePt).toBeUndefined();

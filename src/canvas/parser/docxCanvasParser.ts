@@ -32,7 +32,7 @@ import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, word
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  emptyWordLineHeight, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
+  emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
   wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordPictureLine, wordRunSlicer,
   wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";
@@ -557,12 +557,18 @@ function linkManualRows(rows: InlineRow[], nextId: () => string) {
 /** When a page cuts through a wrap, the original paragraph's width
  * correction may no longer apply. Measure only the text that can reflow. */
 function fitManualText(rows: InlineRow[]) {
-  const runs = rows.flatMap(row => row.manual!.text.textRuns!);
+  const runs = rows.flatMap((row, i) => {
+    const span = row.manual!.text.textRuns!;
+    // Rows store hard breaks separately. A trailing space before a hard
+    // break must not be counted as a space between two Korean words.
+    return i && !row.index ? [{ ...span[0], text: "\n" }, ...span] : span;
+  });
   for (const run of runs) delete run.hwpxHangulRatioPct;
   if (!rows.some((row, i) => i > 0 && row.index)) return;
   const spaces = rows.some((row, i) => row.manual!.text.breakHangulWords ||
     (rows[i + 1]?.index && row.plainLines?.[row.index ?? 0].punctuationWrap));
   if (spaces || runs.some(r => r.fontSizePt !== runs[0].fontSizePt)) matchHangulAdvance(runs, spaces);
+  else fitHangulWords(runs, rows.map(row => row.plainLines![row.index ?? 0]));
 }
 
 function setManualPageSpacing(page: InlineRow[]) {
@@ -654,7 +660,7 @@ function* measureInlineRows(
       const indent = measuredIndent(box.paragraphIndent, lines);
       const id = layout.id ?? parts[0].id;
       for (const [i, line] of lines.entries()) {
-        const slice = wordTextRange(take, lines, i, i + 1);
+        const slice = wordTextRange(take, lines, i, i + 1, "row");
         const text: CanvasElement = {
           ...parts[0], ...slice, id: i ? parts[0].id + "_span_" + i : parts[0].id,
           bounds: { x: box.x, y: 0, width: box.width, height: line.height },

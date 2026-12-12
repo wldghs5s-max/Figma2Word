@@ -618,7 +618,12 @@ export class HwpxCanvasRenderer {
       fontRegistry.set(face, id);
       return id;
     };
-    const getCharPrId = (run: CanvasTextRun, offsetPct = 0) => {
+    const getCharPrId = (run: CanvasTextRun, offsetPct = 0): number => {
+      // Normal and empty anchors refer to character style zero. Keep the
+      // first run's formatting there without its line-specific width.
+      if (!charPrList.length && (run.hwpxHangulRatioPct ?? 100) !== 100) {
+        getCharPrId({ ...run, hwpxHangulRatioPct: undefined }, offsetPct);
+      }
       const font = run.fontFamily?.trim() || "맑은 고딕";
       const fontId = registerFont(font);
       const eastAsiaId = registerFont(run.eastAsiaFontFamily?.trim() || font);

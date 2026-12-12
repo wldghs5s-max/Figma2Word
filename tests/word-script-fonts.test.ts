@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
-import { wordTextLines, wordTextPages, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
+import type { CanvasTextRun } from "../src/canvas/types.js";
+import { measureWordAutoLines, wordTextLines, wordTextPages, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer, doesRunNeedEastAsiaScale } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { makeHangulWidthReport, makeScriptFontsReport, makeScriptWrapReport, makeThemeFontsReport } from "./fixtures/generalization/wordFlowReport.js";
@@ -737,6 +738,53 @@ it("moves the Korean word with its final punctuation across runs and a page boun
   const pages = [...wordTextPages(runs, lines, 16, 16, false)];
   expect(pages.map(p => p.runs.map(r => r.text).join(""))).toEqual(["신청 ", "확인합니다."]);
   expect(wordTextLines(runs, letters + 4)).toHaveLength(1);
+});
+
+it.each([
+  [14, 276, 252, 103],
+  [16, 316, 292, undefined],
+] as const)("protects an earlier line when widening a later Korean word at %spt", (fontSizePt, first, width, expected) => {
+  const text = "국제학술대회 참가자는 기념품수령신청서를 작성한 후 안내소에서 교환권을 받습니다";
+  // The first line permits at most 103%. The second needs at least
+  // 102% at 14pt, but 104% at 16pt. Never trade one bad wrap for another.
+  for (const parts of [[text], text.split(/( )/), text.match(/.{1,3}/gu)!]) {
+    const runs: CanvasTextRun[] = parts.map(text => ({ text, fontSizePt, fontFamily: "Malgun Gothic" }));
+    const lines = wordTextLines(runs, width, first);
+    expect(lines.map(l => text.slice(l.start, l.end).trim())).toEqual([
+      "국제학술대회 참가자는 기념품수령신청서를", "작성한 후 안내소에서 교환권을", "받습니다",
+    ]);
+    measureWordAutoLines(runs, lines, 120, "flow");
+    expect(runs.filter(r => r.text.trim()).every(r => r.hwpxHangulRatioPct === expected)).toBe(true);
+  }
+});
+
+it("counts all the spaces before a word when checking Viewer capacity", () => {
+  const runs: CanvasTextRun[] = [{
+    text: "회의 자료와 참석자 명단은 오늘   오후까지 보내 주세요", fontSizePt: 12, fontFamily: "맑은 고딕",
+  }];
+  const lines = wordTextLines(runs, 220);
+  measureWordAutoLines(runs, lines, 120, "flow");
+  expect(runs[0].hwpxHangulRatioPct).toBeUndefined();
+});
+
+it("keeps syllable wrapping on later pages after a line ends before a punctuation pair", () => {
+  const runs = [{ text: "가".repeat(30) + "." + "가".repeat(70), fontFamily: "맑은 고딕", fontSizePt: 12 }];
+  const lines = wordTextLines(runs, 360, 360, true);
+  measureWordAutoLines(runs, lines, 120, "flow", true);
+  const pages = [...wordTextPages(runs, lines, 50, 50, false)];
+  expect(pages.map(p => p.runs[0].hwpxHangulRatioPct)).toEqual([103, 103]);
+});
+
+it("does not infer Korean word widths from unknown spaces, tracked text or mixed scripts", () => {
+  for (const style of [{ fontFamily: "Arial" }, { letterSpacingPt: 0.1 }, { listTabWidthPt: 4 }, { eastAsiaFontFamily: "나눔고딕" }]) {
+    const runs: CanvasTextRun[] = [{
+      text: "회의 자료와 참석자 명단은 오늘 오후까지 보내 주세요", fontSizePt: 12,
+      fontFamily: "맑은 고딕", eastAsiaFontFamily: "맑은 고딕", ...style,
+    }];
+    const lines = wordTextLines(runs, 220);
+    measureWordAutoLines(runs, lines, 120, "flow");
+    expect(runs[0].hwpxHangulRatioPct).toBeUndefined();
+  }
 });
 
 it("keeps the opening and closing brackets with a Korean word when the group fits a fresh line", () => {
