@@ -185,15 +185,51 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
   return { size, natural, leading, measured: pitch > 0, ascent, descent, unmeasured };
 }
 
+// Viewer advances these syllables by about 0.97em. An extra glyph
+// can change which line holds an image or the largest text.
+function matchHangulAdvance(runs: CanvasTextRun[], inline = false) {
+  const eligible = (run: CanvasTextRun) => !run.inlinePicture &&
+    hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.face === "맑은 고딕";
+  for (let i = 0; i < runs.length;) {
+    if (!eligible(runs[i])) {
+      i++;
+      continue;
+    }
+    const start = i++;
+    // Word may split a phrase into several runs when saving the box.
+    // Estimate the width once per continuous span on each side of a picture.
+    while (inline && i < runs.length && eligible(runs[i]) && runs[i].fontSizePt === runs[start].fontSizePt) i++;
+    const span = runs.slice(start, i);
+    const text = span.map(r => r.text).join("");
+    const count = text.match(/[가-힣]/gu)?.length;
+    if (!count) continue;
+    // On picture lines Viewer also loses about 0.05em per space
+    // between Korean words. Share that width across the syllables.
+    const spaces = inline ? text.match(/[가-힣] (?=[가-힣])/gu)?.length ?? 0 : 0;
+    const ratio = 103 + Math.min(2, Math.round(5 * spaces / count));
+    for (const run of span) if (/[가-힣]/u.test(run.text)) run.hwpxHangulRatioPct = ratio;
+  }
+}
+
 /** An inline drawing sits on the text baseline. A Word line multiple
  * scales the text pitch, but not the part of the drawing above the font.
- * Keep this measurement local to a single visual line. */
-export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: number) {
+ * The pitch also holds over soft wraps when all lines have the same
+ * font metrics and the image fits inside the normal ascent. */
+export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: number, count = 1) {
   const text = scriptFontRuns(runs.filter(r => !r.inlinePicture && r.text));
   if (!text.length || !picturePt) return;
   const { size, ascent, descent, unmeasured } = autoLineBox(text, false, "flow");
   if (!ascent || unmeasured) return;
   const pitch = ascent + descent;
+  if (count > 1) {
+    if (picturePt > Math.min(ascent, size) || pct < 120) return;
+    for (const run of text) {
+      if ((run.fontSizePt ?? 10) !== size || /[\r\n]/.test(run.text)) return;
+      const font = runLineMetrics(run, false, true);
+      if (!font || Math.abs(size * font.pitch - pitch) > 1e-6 || Math.abs(size * font.descent - descent) > 1e-6) return;
+    }
+    matchHangulAdvance(runs, true);
+  }
   const extra = pitch * (pct / 120 - 1);
   // Compact spacing can consume the entire descent. Keep the unscaled
   // drawing within the editable box even when Word clips the top.
@@ -204,9 +240,9 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   const firstLeadingPt = Math.max(0, baseline - tallest);
   const metrics = {
     spacingPct: [Math.max(1, Math.round(heightPt * 100 / tallest))],
-    totalHeightPt: heightPt, firstLeadingPt, lastTrailingPt: heightPt - firstLeadingPt - tallest,
+    totalHeightPt: heightPt * count, firstLeadingPt, lastTrailingPt: heightPt - firstLeadingPt - tallest,
   };
-  return { baseline, extraAfterPt: Math.max(0, extra), autoLines: { count: 1, heightPt, metrics } };
+  return { baseline, extraAfterPt: Math.max(0, extra), autoLines: { count, heightPt, metrics } };
 }
 
 /** In Word the measured Korean faces use approximately 1.30 times their
@@ -218,9 +254,8 @@ export function measureWordAutoLines(
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length) return;
   if (runs.some(r => r.inlinePicture)) {
-    if (lines.length !== 1) return;
     const picture = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
-    return wordPictureLine(runs, picture, pct)?.autoLines;
+    return wordPictureLine(runs, picture, pct, lines.length)?.autoLines;
   }
   const uniform = runs.every(r => r.fontSizePt === runs[0].fontSizePt) &&
     lines.every(line => line.height === lines[0].height);
@@ -259,15 +294,7 @@ export function measureWordAutoLines(
     measured ||= box.measured;
   }
   if (!measured) return fallback;
-  // Viewer advances these Hangul syllables by about 0.97em. At a soft
-  // wrap one extra glyph can change which size determines the entire line.
-  if (!uniform && measurements.some(line => !line.auto!.hardStart)) {
-    for (const run of runs) {
-      if (hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.face === "맑은 고딕" && /[가-힣]/u.test(run.text)) {
-        run.hwpxHangulRatioPct = 103;
-      }
-    }
-  }
+  if (!uniform && measurements.some(line => !line.auto!.hardStart)) matchHangulAdvance(runs);
   if (target === "flow") lines.forEach((line, i) => Object.assign(line, measurements[i]));
   const percentages = flowSpacing(measurements);
   return { count: lines.length, heightPt,

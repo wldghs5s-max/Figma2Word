@@ -365,6 +365,9 @@ function wrapInlineRow(parts: CanvasElement[], width: number, firstWidth: number
 
   const lines = wordTextLines(runs, width, firstWidth);
   if (!pictures.length && lines.length === 1) return;
+  const auto = format.lineHeightRule === "auto" && lines.length > 1
+    ? wordPictureLine(runs, pictures.reduce((h, p) => Math.max(h, p.bounds.height), 0),
+      format.lineHeightPct ?? 120, lines.length) : undefined;
   const takeRuns = wordRunSlicer(runs);
   let picture = 0;
   let fragment = 0;
@@ -391,7 +394,7 @@ function wrapInlineRow(parts: CanvasElement[], width: number, firstWidth: number
     flushText(true);
     return row;
   });
-  return { rows, lines };
+  return { rows, lines, auto };
 }
 
 /** Keep unsupported drawings separate and wrap only at existing object boundaries. */
@@ -434,13 +437,15 @@ function* measureInlineRows(
     const id = !wrapped && i > 0 && layout.id ? layout.id + "_line_" + i : layout.id;
     const lineWidth = i ? box.followingWidth : box.firstWidth;
     const x = box.x + (box.width - lineWidth);
-    const advance = layoutInlineRow(elements, x, lineWidth, style, id, layout.manual || !!wrapped, rows.length === 1);
+    let advance = layoutInlineRow(elements, x, lineWidth, style, id, layout.manual || !!wrapped, rows.length === 1);
+    if (wrapped?.auto) advance = applyPictureLine(elements, wrapped.auto);
     // Objects use physical coordinates. The editable paragraph needs one common box across soft wraps.
     for (const element of elements) {
       if (!id || (!element.inlineRow && !wrapped)) continue;
       element.inlineRow = {
         id, leftPt: box.x, widthPt: box.width, align: style.align,
-        firstLineLeadingPt: element.inlineRow?.firstLineLeadingPt ?? element.firstLineLeadingPt,
+        firstLineLeadingPt: wrapped?.auto?.autoLines.metrics.firstLeadingPt ??
+          element.inlineRow?.firstLineLeadingPt ?? element.firstLineLeadingPt,
       };
       element.paragraphIndent = i ? continuedIndent(indent) : indent;
     }
@@ -476,6 +481,19 @@ function layoutInlineRow(
   return positionInlineRow(row, line, singleRow);
 }
 
+/** All fragments share the line box, including text-only lines in a soft wrap. */
+function applyPictureLine(row: CanvasElement[], measured: NonNullable<ReturnType<typeof wordPictureLine>>) {
+  const { heightPt, metrics } = measured.autoLines;
+  for (const e of row) {
+    e.bounds.y = e.type === "image" ? measured.baseline - e.bounds.height : 0;
+    if (e.type === "text") {
+      e.bounds.height = heightPt;
+      e.autoLineSpacingPct = metrics.spacingPct;
+    }
+  }
+  return { height: heightPt, extraAfterPt: measured.extraAfterPt };
+}
+
 /** A Word inline picture rests on the text baseline. Text also needs room for descenders. */
 function positionInlineRow(row: CanvasElement[], line: CanvasElement["inlineRow"], singleRow: boolean) {
   const text = row.find(e => e.type === "text")?.textRuns?.[0];
@@ -492,17 +510,9 @@ function positionInlineRow(row: CanvasElement[], line: CanvasElement["inlineRow"
     const runs = row.flatMap(e => e.textRuns ?? []);
     const measured = auto && wordPictureLine(runs, picture, text.lineHeightPct ?? 120);
     if (measured) {
-      const { heightPt, metrics } = measured.autoLines;
-      line.firstLineLeadingPt = metrics.firstLeadingPt;
-      for (const e of row) {
-        e.inlineRow = line;
-        if (e.type === "image") e.bounds.y = measured.baseline - e.bounds.height;
-        else {
-          e.bounds.height = heightPt;
-          e.autoLineSpacingPct = metrics.spacingPct;
-        }
-      }
-      return { height: heightPt, extraAfterPt: measured.extraAfterPt };
+      line.firstLineLeadingPt = measured.autoLines.metrics.firstLeadingPt;
+      for (const e of row) e.inlineRow = line;
+      return applyPictureLine(row, measured);
     }
     // Without reliable font metrics keep the original single-height limit.
     const tallest = runs.reduce((h, r) => Math.max(h, r.fontSizePt ?? 10), picture);

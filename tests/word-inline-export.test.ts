@@ -416,3 +416,55 @@ it("aligns both pictures on a shared baseline and keeps the intervening space", 
   expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(24 + 14 * (495 + 0.15 * 2724) / 2048, 1);
   expect(section.match(/<hp:pic\b/g)).toHaveLength(4);
 });
+
+it.each([
+  ["맑은 고딕", 240, 20.75, false],
+  ["맑은 고딕", 320, 27.67, true],
+  ["나눔고딕", 320, 23.92, false],
+  ["Apple SD Gothic Neo", 320, 24.96, true],
+] as const)("measures both soft lines in %s at %i Word units, including the line without a picture", async (face, spacing, step, later) => {
+  for (const table of [false, true]) {
+    const zip = await JSZip.loadAsync(await pictureRows(face, 12, 8, spacing, table));
+    const xml = await zip.file("word/document.xml")!.async("string");
+    const label = "일정".repeat(later ? 19 : 9);
+    const details = " 확인".repeat(later ? 4 : 10);
+    zip.file("word/document.xml", xml.replace(/(<w:t xml:space="preserve">)([^<]+)<\/w:t>/g,
+      (_, prefix, text) => prefix + (text === " End" ? details : label) + "</w:t>"));
+    const { direct, via, word, section } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+    expect(word.match(/<wp:inline\b/g)).toHaveLength(3);
+    expect(word).not.toContain("<w:br");
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(3);
+    if (table) {
+      for (const doc of [direct, via]) {
+        const data = doc.pages[0].elements[0].tableData!;
+        expect(data.cells[0][0].paragraphLayouts![0].autoLines?.count).toBe(2);
+        expect(data.rowHeightsPt?.[0]).toBeCloseTo(step * 2 + 8, 1);
+      }
+    } else {
+      const pictures = direct.pages[0].elements.filter(e => e.type === "image");
+      expect(pictures[1].bounds.y - pictures[0].bounds.y).toBeCloseTo(step * 2 + 8, 1);
+      const elements = via.pages[0].elements;
+      expect(elements).toHaveLength(3);
+      expect(elements[0].bounds.height).toBeCloseTo(step * 2, 1);
+      expect(elements[0].textRuns!.map(r => r.text).join("")).toBe(label + details);
+      for (const doc of [direct, via]) {
+        const run = doc.pages[0].elements.flatMap(e => e.textRuns ?? []).find(r => r.text.includes("일정"));
+        expect(run?.hwpxHangulRatioPct).toBe(face === "맑은 고딕" ? 103 : undefined);
+      }
+    }
+  }
+});
+
+it("accounts for spaces when a Korean phrase and its picture flow onto the next line", async () => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 8, 320));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const phrase = "신청 내역과 담당 부서 확인 후 사업장 담당자 연락처와 접수 번호를 안내";
+  zip.file("word/document.xml", xml.replace("Invoice 1048", phrase));
+  const { direct, via, word } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    const text = doc.pages[0].elements.flatMap(e => e.textRuns ?? []).filter(r => /[가-힣]/u.test(r.text));
+    expect(text.map(r => r.text).join("")).toBe(phrase);
+    expect(text.every(r => r.hwpxHangulRatioPct === 105)).toBe(true);
+  }
+  expect(word).not.toContain("<w:br");
+});
