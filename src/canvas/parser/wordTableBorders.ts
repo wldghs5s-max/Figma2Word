@@ -39,6 +39,7 @@ function physical(rules: Rules, rtl: boolean) {
 /** Table rules address the grid. Cell rules address the individual edges of a cell. */
 export function wordBorderGrid(table: Rules, rows: number, cols: number, rtl: boolean) {
   const rank = new WeakMap<CanvasBorder, number>();
+  const outerEdges = new WeakMap<CanvasBorder, CanvasBorder>();
   const localTable = physical(table, rtl);
   function forCell(row: number, col: number, span: number, style: WordBorderProperties, direct: Rules) {
     const grid = physical(style.tableBorders ?? {}, rtl);
@@ -50,6 +51,10 @@ export function wordBorderGrid(table: Rules, rows: number, cols: number, rtl: bo
       const key = outer ? side : inside;
       const border = { ...(cell ?? styled ?? localTable[key] ?? grid[key] ?? none) };
       if (cell || styled) rank.set(border, cell ? 2 : 1);
+      if (!outer && inside === "insideH") {
+        // At a page break only a side of this cell or the table frame can apply.
+        outerEdges.set(border, local[side] ?? computed[side] ?? localTable[side] ?? grid[side] ?? none);
+      }
       return border;
     };
     return {
@@ -58,28 +63,48 @@ export function wordBorderGrid(table: Rules, rows: number, cols: number, rtl: bo
     };
   }
 
-  // HWPX stores a shared boundary twice. Keep both copies consistent for matched spans.
-  function finish(cells: CanvasTableCell[][]) {
+  function match(previous: CanvasBorder, next: CanvasBorder) {
+    const diff = (rank.get(next) ?? 0) - (rank.get(previous) ?? 0);
+    return diff > 0 || (!diff && next.widthPt > previous.widthPt) ? next : previous;
+  }
+
+  function visitRows(cells: CanvasTableCell[][],
+    visit: (cell: CanvasTableCell, top?: CanvasTableCell, left?: CanvasTableCell) => void) {
     const above = new Map<number, CanvasTableCell>();
-    function match(previous: CanvasBorder, next: CanvasBorder) {
-      const diff = (rank.get(next) ?? 0) - (rank.get(previous) ?? 0);
-      if (diff > 0 || (!diff && next.widthPt > previous.widthPt)) Object.assign(previous, next);
-      else Object.assign(next, previous);
-    }
     for (const row of cells) {
       let left: CanvasTableCell | undefined;
       for (const c of row) {
         const top = above.get(c.col);
-        if (top && top.row + (top.rowSpan ?? 1) === c.row && top.colSpan === c.colSpan) {
-          match(top.borders!.bottom, c.borders!.top);
-        }
-        if (left && left.col + (left.colSpan ?? 1) === c.col && left.rowSpan === c.rowSpan) {
-          match(left.borders!.right, c.borders!.left);
-        }
+        visit(c,
+          top && top.row + (top.rowSpan ?? 1) === c.row && top.colSpan === c.colSpan ? top : undefined,
+          left && left.col + (left.colSpan ?? 1) === c.col && left.rowSpan === c.rowSpan ? left : undefined);
         above.set(c.col, c);
         left = c;
       }
     }
+  }
+
+  function topWidths(cells: CanvasTableCell[][]) {
+    const widths = cells.map(() => 0);
+    visitRows(cells, (c, top) => {
+      const edge = top ? match(top.borders!.bottom, c.borders!.top) : c.borders!.top;
+      widths[c.row] = Math.max(widths[c.row], edge.widthPt);
+    });
+    return widths;
+  }
+
+  // Resolve fresh sides for each candidate page. Never change a source rule, since a
+  // repeated header can have a different neighbour on every page.
+  function finish(cells: CanvasTableCell[][]) {
+    visitRows(cells, (c, top, left) => {
+      const sides = c.borders!;
+      if (c.row === 0) sides.top = { ...(outerEdges.get(sides.top) ?? sides.top) };
+      if (c.row + (c.rowSpan ?? 1) === cells.length) {
+        sides.bottom = { ...(outerEdges.get(sides.bottom) ?? sides.bottom) };
+      }
+      if (top) top.borders!.bottom = sides.top = match(top.borders!.bottom, sides.top);
+      if (left) left.borders!.right = sides.left = match(left.borders!.right, sides.left);
+    });
     for (const row of cells) for (const c of row) {
       const b = c.borders!;
       const sample = [b.top, b.left, b.bottom, b.right].find(edge => edge.widthPt > 0);
@@ -87,5 +112,5 @@ export function wordBorderGrid(table: Rules, rows: number, cols: number, rtl: bo
       c.borderWidth = sample?.widthPt ?? 0;
     }
   }
-  return { forCell, finish };
+  return { forCell, finish, topWidths };
 }

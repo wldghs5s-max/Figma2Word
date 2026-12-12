@@ -7,7 +7,6 @@ import {
   CanvasElement,
   CanvasElementType,
   CanvasTextRun,
-  CanvasTableData,
   CanvasTableCell,
   CanvasBorder,
   CanvasCellParagraph,
@@ -22,6 +21,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
+import { wordTableFragments, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThemeFonts.js";
 import { WordThemeColors } from "./wordThemeColors.js";
@@ -715,20 +715,18 @@ function anchorPosition(
   return origin;
 }
 
-/** Boundaries crossed by a vertical merge cannot start a new table fragment. */
-function* tableRowGroups(table: CanvasTableData) {
-  for (let start = 0; start < table.rowCount;) {
-    let end = start + 1;
-    let height = 0;
-    for (let r = start; r < end; r++) {
-      height += table.rowHeightsPt![r];
-      for (const cell of table.cells[r]) {
-        end = Math.max(end, Math.min(table.rowCount, r + (cell.rowSpan ?? 1)));
-      }
-    }
-    yield { start, end, height };
-    start = end;
-  }
+function wordTableElement(table: WordTableSource, part: WordTableFragment,
+  block: number, y: number, zIndex: number): CanvasElement {
+  const first = part.data.cells[0][0];
+  return {
+    id: `flow_tbl_${block}` + (part.start ? `_row_${part.start}` : ""),
+    name: `Table ${block}`,
+    type: "table",
+    bounds: { x: table.x, y: y + part.above, width: table.width, height: part.height },
+    zIndex,
+    style: { strokeColor: first?.borderColor, strokeWidth: first?.borderWidth },
+    tableData: part.data,
+  };
 }
 
 export class DocxCanvasParser {
@@ -972,77 +970,20 @@ export class DocxCanvasParser {
       if (block.kind === "tbl") {
         const spec = getActivePageSpec();
         const contentW = Math.max(100, spec.width - spec.margin.left - spec.margin.right);
-        const tblElem = this.parseNativeWordTable(
-          block.xml,
-          spec.margin.left,
-          contentW,
-          flowCursorY,
-          nextFlowZ,
-          styleSheet,
-          numbering,
-          relsMap,
-          bIdx
-        );
-        if (!tblElem?.tableData) continue;
+        const table = this.parseNativeWordTable(block.xml, spec.margin.left, contentW, styleSheet, numbering, relsMap);
+        if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
-        const table = tblElem.tableData;
         const pageBottom = spec.height - spec.margin.bottom;
-        if (flowCursorY + tblElem.bounds.height <= pageBottom) {
-          ensureVerticalSpace(tblElem.bounds.height);
-          tblElem.bounds.y = flowCursorY;
-          tblElem.zIndex = nextFlowZ++;
-          currentElements.push(tblElem);
-          flowCursorY += tblElem.bounds.height;
-          continue;
-        }
-
-        let firstRow = 0;
-        let height = 0;
-        let copiedHeaders = 0;
-        const headerCount = table.headerRowCount ?? 0;
-        const heights = table.rowHeightsPt!;
-        const headerHeight = heights.slice(0, headerCount).reduce((a, b) => a + b, 0);
-        const groups = Array.from(tableRowGroups(table));
-        const firstBodyGroup = groups.find(group => group.start === headerCount);
-        if (firstBodyGroup && headerHeight + firstBodyGroup.height <= pageBottom - spec.margin.top) {
-          ensureVerticalSpace(headerHeight + firstBodyGroup.height);
-        }
-        const appendRows = (end: number) => {
-          const rows = [...table.cells.slice(0, copiedHeaders), ...table.cells.slice(firstRow, end)];
-          currentElements.push({
-            ...tblElem,
-            id: firstRow === 0 ? tblElem.id : `${tblElem.id}_row_${firstRow}`,
-            zIndex: nextFlowZ++,
-            bounds: { ...tblElem.bounds, y: flowCursorY, height },
-            tableData: {
-              ...table, rowCount: rows.length,
-              headerRowCount: firstRow < headerCount ? Math.min(end, headerCount) - firstRow : copiedHeaders,
-              rowHeightsPt: [...heights.slice(0, copiedHeaders), ...heights.slice(firstRow, end)],
-              cells: rows.map((row, i) => row.map(cell => ({ ...cell, row: i }))),
-            },
-          });
-          flowCursorY += height;
-          firstRow = end;
-          height = 0;
-          copiedHeaders = 0;
-        };
-        for (const group of groups) {
-          if (flowCursorY + height + group.height > pageBottom) {
-            if (height > 0) appendRows(group.start);
-            if (currentElements.length > 0) flushPage();
-            // A header merged vertically into a data row cannot be copied independently.
-            if (firstBodyGroup && firstRow >= headerCount && headerHeight + group.height <= pageBottom - flowCursorY) {
-              copiedHeaders = headerCount;
-              height = headerHeight;
-            }
+        const available = pageBottom - spec.margin.top;
+        for (const part of wordTableFragments(table, pageBottom - flowCursorY, available)) {
+          if (part.newPage && currentElements.length) flushPage();
+          if (part.extent > available) {
+            warnings.push(`Table ${bIdx}, rows ${part.start + 1}–${part.end} exceed the page height as an indivisible row group.`);
           }
-          if (group.height > pageBottom - spec.margin.top) {
-            warnings.push(`Table ${bIdx}, rows ${group.start + 1}–${group.end} exceed the page height as an indivisible row group.`);
-          }
-          height += group.height;
+          currentElements.push(wordTableElement(table, part, bIdx, flowCursorY, nextFlowZ++));
+          flowCursorY += part.extent;
         }
-        appendRows(table.rowCount);
         continue;
       }
 
@@ -1914,10 +1855,11 @@ export class DocxCanvasParser {
       if (block.kind === "tbl") {
         cursor += previous?.spaceAfterPt ?? 0;
         previous = undefined;
-        const table = this.parseNativeWordTable(block.xml, margin.left, width, cursor, 0, styles, numbering, images, i);
-        if (table) {
-          elements.push(table);
-          cursor += table.bounds.height;
+        const table = this.parseNativeWordTable(block.xml, margin.left, width, styles, numbering, images);
+        if (!table) continue;
+        for (const part of wordTableFragments(table)) {
+          elements.push(wordTableElement(table, part, i, cursor, 0));
+          cursor += part.extent;
           bottom = cursor;
         }
         continue;
@@ -2199,13 +2141,10 @@ export class DocxCanvasParser {
     tblXml: string,
     marginLeftPt: number,
     maxWidthPt: number,
-    cursorY: number,
-    zIndex: number,
     styleSheet: WordStyleSheet,
     numbering: WordNumbering,
-    images: Map<string, string>,
-    blockIdx: number
-  ): CanvasElement | null {
+    images: Map<string, string>
+  ): WordTableSource | null {
     const firstRow = tblXml.search(/<w:tr\b/);
     if (firstRow < 0) return null;
     const properties = tblXml.slice(0, firstRow);
@@ -2332,42 +2271,13 @@ export class DocxCanvasParser {
       cells.push(rowCells);
     }
 
-    borders.finish(cells);
-    // Measure shared grid lines only after resolving the neighbouring sides.
-    for (const [r, row] of cells.entries()) {
-      let ruleHeight = 0;
-      for (const cell of row) {
-        const { top, bottom } = cell.borders!;
-        const allowance = (top.widthPt + bottom.widthPt) / 2;
-        if (cell.rowSpan) cell.heightPt += allowance;
-        else ruleHeight = Math.max(ruleHeight, allowance);
-      }
-      if (!fixedRows.has(r)) rowHeightsPt[r] += ruleHeight;
+    // An exact Word row already includes its top rule. Recover the content height
+    // before replacing that rule with the one at a page boundary.
+    if (fixedRows.size) {
+      const top = borders.topWidths(cells);
+      for (const r of fixedRows) rowHeightsPt[r] = Math.max(1, rowHeightsPt[r] - top[r]);
     }
-    // A vertically merged cell may be the only content that sets a minimum for these rows.
-    for (const row of cells) {
-      for (const cell of row) {
-        let end = cell.row + (cell.rowSpan ?? 1);
-        const available = rowHeightsPt.slice(cell.row, end).reduce((a, b) => a + b, 0);
-        if (available >= cell.heightPt) continue;
-        while (end > cell.row && fixedRows.has(end - 1)) end--;
-        if (end > cell.row) rowHeightsPt[end - 1] += cell.heightPt - available;
-      }
-    }
-    // Backfill heightPt for each cell (summing rowHeights across its rowSpan)
-    for (let r = 0; r < cells.length; r++) {
-      for (const cell of cells[r]) {
-        const rs = cell.rowSpan || 1;
-        let hSum = 0;
-        for (let dr = 0; dr < rs && r + dr < rowHeightsPt.length; dr++) {
-          hSum += rowHeightsPt[r + dr];
-        }
-        cell.heightPt = Math.round(hSum * 100) / 100;
-      }
-    }
-
     const tableTotalW = Math.round(colWidthsPt.reduce((a, b) => a + b, 0) * 100) / 100;
-    const tableTotalH = Math.round(rowHeightsPt.reduce((a, b) => a + b, 0) * 100) / 100;
     const tblAlign = resolveWordAlign(tblPrXml) || "left";
     let tableX = marginLeftPt;
     if (tblAlign === "center" && tableTotalW < maxWidthPt) {
@@ -2377,23 +2287,10 @@ export class DocxCanvasParser {
     }
 
     const firstBodyRow = rows.findIndex(row => !isWordToggleEnabled(row.trPr, "w:tblHeader"));
-    const tableData: CanvasTableData = {
-      rowCount: cells.length,
-      headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
-      colCount,
-      colWidthsPt,
-      rowHeightsPt,
-      cells,
-    };
-
     return {
-      id: `flow_tbl_${blockIdx}`,
-      name: `Table ${blockIdx}`,
-      type: "table",
-      bounds: { x: tableX, y: cursorY, width: tableTotalW, height: tableTotalH },
-      zIndex,
-      style: { strokeColor: cells[0]?.[0]?.borderColor, strokeWidth: cells[0]?.[0]?.borderWidth },
-      tableData,
+      x: tableX, width: tableTotalW,
+      headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
+      colWidthsPt, rowHeightsPt, cells, fixedRows, borders,
     };
   }
 

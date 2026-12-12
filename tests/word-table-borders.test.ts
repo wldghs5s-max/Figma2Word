@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 
 const edge = (side: string, color: string, val = "single", size = 8) =>
   `<w:${side} w:val="${val}" w:sz="${size}" w:color="${color}"/>`;
@@ -72,4 +73,106 @@ it("uses the bottom of the last continuation row on a merged two-by-two cell", a
   expect(formats[0]).toContain('color="#103254"');
   expect(formats[0]).toContain('color="#AABBCC"');
   expect(formats[0]).not.toContain("#FF0000");
+});
+
+const red = (side: string) => edge(side, "A81522", "double", 16);
+const frame = edge("top", "1847B1", "double", 16) + edge("bottom", "247930", "double", 16);
+
+async function pageGrids(props: string, cellRules: (row: number, col: number) => string, {
+  height = 430, count = 18, columns = 1, repeat = false, fixed = false,
+} = {}) {
+  const rows = Array.from({ length: count }, (_, r) => row(
+    "<w:trPr>" + (repeat && !r ? "<w:tblHeader/>" : "") +
+    (fixed ? '<w:trHeight w:hRule="exact" w:val="520"/>' : "") + "</w:trPr>",
+    ...Array.from({ length: columns }, (_, c) => cell(cellRules(r, c)).replace("<w:p>",
+      '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="400"/></w:pPr>').replace(">A<", ">Row " + r + "<"))
+  )).join("");
+  const body = "<w:document><w:body><w:tbl><w:tblPr>" + grid(props) + "</w:tblPr>" + rows +
+    '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="' + (height + 60) * 20 + '"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>';
+  const pipe = new CanvasPipeline();
+  const input = await new JSZip().file("word/document.xml", body).generateAsync({ type: "nodebuffer" });
+  const direct = await pipe.convertDocxToHwpx(input);
+  const via = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  return [direct, via].map(result => result.canvasDocument.pages.map(p => p.elements[0].tableData!));
+}
+
+it("keeps cell-specific top and bottom rules on their own side of a page break", async () => {
+  for (const tables of await pageGrids("", (_, c) => overrides(red(c ? "top" : "bottom")), { columns: 2 })) {
+    expect(tables.map(t => t.rowCount)).toEqual([16, 2]);
+    const last = tables[0].cells.at(-1)!;
+    const first = tables[1].cells[0];
+    expect(last.map(c => c.borders!.bottom.widthPt)).toEqual([6, 0]);
+    expect(first.map(c => c.borders!.top.widthPt)).toEqual([0, 6]);
+    expect(first.map(c => c.borders!.bottom.widthPt)).toEqual([6, 6]);
+  }
+});
+
+it("replaces insideH with the outer frame at both ends of each printed table", async () => {
+  for (const tables of await pageGrids(frame + red("insideH"), () => "", { count: 34 })) {
+    expect(tables.map(t => t.rowCount)).toEqual([16, 16, 2]);
+    for (const t of tables) {
+      expect(t.cells[0][0].borders!.top.color).toBe("#1847B1");
+      expect(t.cells[1][0].borders!.top.color).toBe("#A81522");
+      expect(t.cells.at(-1)![0].borders!.bottom.color).toBe("#247930");
+    }
+  }
+});
+
+it("reconciles the repeated header with its new neighbour instead of the previous page", async () => {
+  const routes = await pageGrids("", r => overrides(r ? red("bottom") : edge("bottom", "247930", "double", 16)),
+    { repeat: true });
+  for (const tables of routes) {
+    expect(tables.map(t => t.rowCount)).toEqual([16, 3]);
+    expect(tables[1].cells.map(row => row[0].textRuns[0].text)).toEqual(["Row 0", "Row 16", "Row 17"]);
+    expect(tables[1].cells[1][0].borders!.top.color).toBe("#247930");
+    expect(tables[0].cells.at(-1)![0].borders!.bottom.color).toBe("#A81522");
+  }
+});
+
+it("fits whole outer strokes and drops insideH at the page limit before choosing the last row", async () => {
+  for (const tables of await pageGrids(frame, () => "", { count: 24 })) {
+    expect(tables.map(t => t.rowCount)).toEqual([20, 4]);
+  }
+  for (const tables of await pageGrids(red("insideH"), () => "", { height: 410 })) {
+    expect(tables.map(t => t.rowCount)).toEqual([16, 2]);
+    expect(tables[1].rowHeightsPt).toEqual([23, 23]);
+    expect(tables[1].cells[0][0].heightPt).toBe(23);
+  }
+});
+
+it("includes the original top stroke in exact heights even when a page break removes that stroke", async () => {
+  for (const tables of await pageGrids("", () => overrides(red("bottom")), { fixed: true, height: 419 })) {
+    expect(tables.map(t => t.rowCount)).toEqual([15, 3]);
+    expect(tables[0].rowHeightsPt!.slice(0, 2)).toEqual([29, 26]);
+    expect(tables[1].rowHeightsPt).toEqual([23, 26, 26]);
+    expect(tables[1].cells[0][0].borders!.top.style).toBe("NONE");
+  }
+});
+
+it("keeps frame and inner rules distinct when a vertical merge moves as a group", async () => {
+  const routes = await pageGrids(frame + red("insideH"), (r, c) =>
+    c || r < 15 || r > 16 ? "" : r === 15 ? '<w:vMerge w:val="restart"/>' : '<w:vMerge/>',
+    { columns: 2 });
+  for (const tables of routes) {
+    expect(tables.map(t => t.rowCount)).toEqual([15, 3]);
+    const merged = tables[1].cells[0][0];
+    expect(merged.rowSpan).toBe(2);
+    expect(merged.heightPt).toBe(52);
+    expect(merged.borders!.top.color).toBe("#1847B1");
+    expect(merged.borders!.bottom.color).toBe("#A81522");
+    expect(tables[0].cells.at(-1)![0].borders!.bottom.color).toBe("#247930");
+  }
+});
+
+it("reserves a merged cell's top and bottom strokes on the rows they actually touch", async () => {
+  const pair = (r: number, c: number) => c ? "" : r % 2
+    ? '<w:vMerge/>' + overrides(red("bottom"))
+    : '<w:vMerge w:val="restart"/>' + overrides(red("top"));
+  for (const fixed of [true, false]) {
+    for (const [table] of await pageGrids("", pair, { columns: 2, fixed, count: 4 })) {
+      expect(table.rowHeightsPt).toEqual(fixed ? [23, 29, 23, 29] : [23, 23, 23, 23]);
+      expect(table.cells[2][0].heightPt).toBe(fixed ? 52 : 46);
+    }
+  }
 });

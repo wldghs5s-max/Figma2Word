@@ -177,7 +177,9 @@ it("includes bottom padding on exact rows and both insets plus half of each bord
     row("atLeast", 10, 0) + row("auto", 2, 3, 50) + '</w:tbl>' + paragraph("End"));
   const [table, end] = pages[0].elements;
   expect(table.tableData!.rowHeightsPt).toEqual([36, 41, 41, 47, 47, 18]);
-  expect(end.bounds.y).toBe(260);
+  // Rows run from grid centre to grid centre. The outer halves also occupy page space.
+  expect(table.bounds.y).toBe(30.5);
+  expect(end.bounds.y).toBe(261);
 });
 
 it("recomputes leading at page boundaries and leaves automatic line spacing alone", async () => {
@@ -407,7 +409,9 @@ it("wraps header and footer pictures within margins and sizes table rows from th
   const elements = result.canvasDocument.pages[0].elements;
   expect(elements[0].tableData!.rowHeightsPt).toEqual([44.5, 22.5, 44.5]);
   expect(elements[0].tableData!.cells[0][0].firstLineLeadingPt).toBeCloseTo(5.6);
-  expect(elements[1].bounds.y).toBe(221.5);
+  // Three rows have four 0.5pt strokes, including the top and bottom frame.
+  expect(elements[0].bounds.y).toBe(110.25);
+  expect(elements[1].bounds.y).toBe(222);
   for (const [kind, top] of [["header", 20], ["footer", 404]] as const) {
     const story = elements.filter(e => e.id.startsWith(kind));
     expect(story[0].bounds.y).toBe(top);
