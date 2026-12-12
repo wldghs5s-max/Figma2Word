@@ -278,6 +278,8 @@ export interface CanvasCellParagraph {
     /** Font-based measurements. One percentage per hard line, including empty lines. */
     metrics?: {
       spacingPct: number[]; totalHeightPt: number; firstLeadingPt: number; lastTrailingPt: number;
+      /** Signed paragraph offsets after soft-wrapped text, one per hard line. */
+      beforePt?: number[];
       /** Constant gap between variable-height lines in an editable picture paragraph. */
       gapPt?: number;
       /** A Korean word ends the line immediately before an inline picture. */
@@ -389,6 +391,8 @@ export interface CanvasElement {
   firstLineLeadingPt?: number;
   /** HWPX percentages for hard lines of a Word paragraph. The source runs keep Word's own multiple. */
   autoLineSpacingPct?: number[];
+  /** HWPX space before each hard line when a soft wrap fixes the preceding pitch. */
+  autoLineBeforePt?: number[];
   /** Keep a measured Word line within its HWPX box at a tight closing mark. */
   hwpxFitSingleLine?: boolean;
   /** Use a constant HWPX gap when soft lines contain pictures of varying heights. */

@@ -967,7 +967,7 @@ it("uses the whole soft wrap to space a mixed-size manual line next to a drawing
   zip.file("word/document.xml", xml.replace("</w:p>", tail + "</w:p>"));
   const { hwpx, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
   const row = via.pages[0].elements.find(e => e.textRuns?.some(r => r.text.includes("본인")));
-  expect(row!.autoLineSpacingPct).toEqual([191]);
+  expect(row!.autoLineSpacingPct).toEqual([140, 191]);
   for (const pkg of hwpx) {
     const header = await (await JSZip.loadAsync(pkg)).file("Contents/header.xml")!.async("string");
     expect(header).toMatch(/<hh:lineSpacing\b[^>]*value="191"/);
@@ -1044,4 +1044,132 @@ it("uses the normal text spacing rule on a page without the paragraph's drawing"
   expect(next.textRuns!.map(r => r.text).join("")).toBe("셋째\n넷째");
   expect(next.autoLineSpacingPct).toEqual([150, 150]);
   expect(direct.pages[1].elements[0].autoLineSpacingPct).toEqual(next.autoLineSpacingPct);
+});
+
+const wrappedNote = "참가자 이름과 소속을 확인한 뒤 접수처에서 명찰과 자료를 받으시기 바랍니다.";
+it.each([
+  [wrappedNote + "\n입장", " 안내", [173, 122]],
+  ["입장", " 안내\n" + wrappedNote, [140, 173]],
+  [wrappedNote + "\n입장", " 안내\n" + wrappedNote, [173, 140, 173]],
+] as const)("keeps automatic wraps editable on either side of a picture in %s / %s", async (before, after, spacing) => {
+  const { direct, via, word, hwpx } = await roundtrip(await manualPictureReport(before, after));
+  const text = before + "#" + after;
+  const box = via.pages[0].elements[0];
+  expect(word.match(/<w:txbxContent>/g)).toHaveLength(2);
+  expect(word.match(/<w:br\b/g)).toHaveLength(spacing.length - 1);
+  expect(box.textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")).toBe(text);
+  expect(box.autoLineSpacingPct).toEqual(spacing);
+  expect(direct.pages[0].elements[0].autoLineSpacingPct).toEqual(spacing);
+  const beforePt = box.autoLineBeforePt;
+  if (before.startsWith(wrappedNote)) {
+    expect(beforePt?.[0]).toBe(0);
+    expect(beforePt?.[1]).toBeCloseTo(-4.396, 2);
+  } else expect(beforePt).toBeUndefined();
+  expect(direct.pages[0].elements[0].autoLineBeforePt).toEqual(beforePt);
+  for (const pkg of hwpx) {
+    const zip = await JSZip.loadAsync(pkg);
+    const xml = await zip.file("Contents/section0.xml")!.async("string");
+    const header = await zip.file("Contents/header.xml")!.async("string");
+    expect(header.includes('<hc:prev value="-880"')).toBe(!!beforePt);
+    const shape = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+    expect(shape.match(/<hp:p\b/g)).toHaveLength(spacing.length);
+    expect(shape.match(/<hp:pic\b/g)).toHaveLength(1);
+  }
+});
+
+it("starts a new box inside a soft wrap without introducing or losing a manual break", async () => {
+  const { word, via, direct } = await roundtrip(await manualPictureReport("첫째\n" + wrappedNote + "\n입장", " 안내", 240, 2480));
+  const parts = via.pages.slice(0, 2).map(p => p.elements[0]);
+  const [first, next] = parts.map(e => e.textRuns!.map(r => r.inlinePicture ? "#" : r.text).join(""));
+  expect(first.startsWith("첫째\n")).toBe(true);
+  expect(next.endsWith("\n입장# 안내")).toBe(true);
+  expect(first + next).toBe("첫째\n" + wrappedNote + "\n입장# 안내");
+  expect(word.match(/<w:br\b/g)).toHaveLength(2);
+  for (const doc of [direct, via]) {
+    expect(doc.pages[0].elements[0].autoLineSpacingPct).toEqual([173, 173]);
+    expect(doc.pages[1].elements[0].autoLineSpacingPct).toEqual([136, 122]);
+    expect(doc.pages[1].elements[0].autoLineBeforePt).toBeUndefined();
+  }
+});
+
+it("reserves the Courier rounding inset even when the wrapped text follows the picture", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("Open", " Close\n" + "A".repeat(50)));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replaceAll("맑은 고딕", "Courier New"));
+  const { direct, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    expect(doc.pages[0].elements[0].paragraphIndent?.rightPt).toBe(0.01);
+  }
+  for (const pkg of hwpx) {
+    const header = await (await JSZip.loadAsync(pkg)).file("Contents/header.xml")!.async("string");
+    expect(header).toContain('<hc:right value="2"');
+  }
+});
+
+it("keeps the Korean width correction within each page of a wrapped picture paragraph", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport(wrappedNote + "\n입장", " 안내\n" + wrappedNote, 240, 2480));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("<w:pPr>", '<w:pPr><w:wordWrap w:val="0"/>'));
+  const { direct, via, word } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g)).toHaveLength(1);
+  const ratios = (doc: typeof direct) => doc.pages.map(page => page.elements.flatMap(e =>
+    (e.textRuns ?? []).flatMap(run => [...run.text].filter(c => /[가-힣]/.test(c)).map(() => run.hwpxHangulRatioPct ?? 100))));
+  const widths = ratios(direct);
+  expect(widths[0].some(r => r > 100)).toBe(true);
+  expect(widths).toEqual(ratios(via));
+});
+
+it("applies the same Korean width rule when the picture moves onto the next page", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("확인\n" + wrappedNote + "\n입장", " 안내\n문의", 240, 2680));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("<w:pPr>", '<w:pPr><w:wordWrap w:val="0"/>'));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    const first = doc.pages[0].elements[0];
+    expect(first.autoLineSpacingPct).toEqual([173, 173]);
+    expect(first.textRuns![0].text).toBe("확인");
+    expect(first.textRuns![0].hwpxHangulRatioPct).toBe(104);
+    expect(doc.pages[1].elements[0].autoLineSpacingPct).toEqual([140, 173]);
+  }
+});
+
+it("keeps both drawings and the one soft wrap between them in the same box", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("입장", " 안내\n" + wrappedNote + "\n접수"));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const image = xml.match(/<w:drawing>[\s\S]*?<\/w:drawing>/)![0].replace(/<wp:docPr id="\d+"/, '<wp:docPr id="92"');
+  zip.file("word/document.xml", xml.replace("</w:p>", "<w:r>" + image + "</w:r></w:p>"));
+  const { word, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const box = via.pages[0].elements[0];
+  expect(box.textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")).toBe("입장# 안내\n" + wrappedNote + "\n접수#");
+  expect(word.match(/<w:br\b/g)).toHaveLength(2);
+  expect(box.autoLineSpacingPct).toEqual([140, 173, 122]);
+  expect(box.autoLineBeforePt?.[2]).toBeCloseTo(-4.396, 2);
+  for (const pkg of hwpx) {
+    const xml = await (await JSZip.loadAsync(pkg)).file("Contents/section0.xml")!.async("string");
+    const shape = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+    expect(shape.match(/<hp:pic\b/g)).toHaveLength(2);
+    expect(shape.match(/<hp:p\b/g)).toHaveLength(3);
+  }
+});
+
+it("keeps syllable wrapping on each HWPX paragraph after Word splits the text into runs", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport(wrappedNote + "\n입장", " 안내\n" + wrappedNote));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("<w:pPr>", '<w:pPr><w:wordWrap w:val="0"/>'));
+  const { via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const runs = via.pages[0].elements[0].textRuns!;
+  expect(runs.filter(r => r.text.includes("참가자")).map(r => r.hwpxHangulRatioPct)).toEqual([104, 104]);
+  expect(runs.find(r => r.text.includes("입장"))?.hwpxHangulRatioPct).toBeUndefined();
+  for (const pkg of hwpx) {
+    const zip = await JSZip.loadAsync(pkg);
+    const header = await zip.file("Contents/header.xml")!.async("string");
+    const section = await zip.file("Contents/section0.xml")!.async("string");
+    const shape = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+    const refs = [...shape.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)];
+    expect(refs).toHaveLength(3);
+    for (const [, id] of refs) {
+      const style = header.match(new RegExp(`<hh:paraPr id="${id}"[\\s\\S]*?</hh:paraPr>`))![0];
+      expect(style).toContain('breakNonLatinWord="KEEP_WORD"');
+    }
+  }
 });

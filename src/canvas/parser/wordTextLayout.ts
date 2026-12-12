@@ -443,13 +443,41 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   return { boxes, autoLines, pageMetrics };
 }
 
-/** Manual lines become separate HWPX paragraphs within one editable box.
- * A change in the leading of the next line changes the distance between em tops. */
-export function manualLineSpacing(lines: { height: number; leading: number; em: number }[]) {
-  return lines.map((line, i) => {
-    const shift = (lines[i + 1]?.leading ?? line.leading) - line.leading;
-    return Math.max(1, Math.round((line.height + shift) * 100 / line.em));
-  });
+interface ManualLine {
+  height: number;
+  leading: number;
+  em: number;
+  plain?: TextLine;
+}
+
+/** Each hard line becomes one HWPX paragraph. A wrapped paragraph has
+ * only one pitch, so move the next paragraph without stretching the wrap. */
+export function manualLineSpacing(lines: ManualLine[]) {
+  const spacingPct: number[] = [];
+  const beforePt: number[] = [];
+  let offset = 0;
+  for (let i = 0; i < lines.length;) {
+    beforePt.push(offset);
+    offset = 0;
+    const first = lines[i];
+    let end = i + 1;
+    while (lines[end]?.plain?.auto?.hardStart === false) end++;
+    const next = lines[end];
+    const shift = (next?.leading ?? first.leading) - first.leading;
+    if (end === i + 1) {
+      spacingPct.push(Math.max(1, Math.round((first.height + shift) * 100 / first.em)));
+    } else {
+      const group = lines.slice(i, end).map(line => line.plain!);
+      const [pct] = flowSpacing(group);
+      spacingPct.push(pct);
+      if (next) {
+        const delta = group.reduce((d, line) => d + line.height - line.auto!.size * pct / 100, shift);
+        if (Math.abs(delta) >= 0.005) offset = delta;
+      }
+    }
+    i = end;
+  }
+  return { spacingPct, beforePt: beforePt.some(Boolean) ? beforePt : undefined };
 }
 
 export function emptyWordLineHeight(run: CanvasTextRun) {
@@ -458,27 +486,49 @@ export function emptyWordLineHeight(run: CanvasTextRun) {
 }
 
 /** Recover the same line boxes after an editable picture paragraph was saved by Word. */
-function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: number) {
+function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: number, splitHangul: boolean) {
   const take = wordRunSlicer(runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" } : r));
-  const metrics: { height: number; leading: number; em: number }[] = [];
-  let totalHeightPt = 0;
-  for (const [i, line] of lines.entries()) {
-    if (line.start === line.end || (i && line.start === lines[i - 1].end)) return;
-    const span = take(line.start, line.end);
-    const picture = span.reduce((max, r) => Math.max(max, r.inlinePicture?.heightPt ?? 0), 0);
-    const text = span.filter(r => !r.inlinePicture);
-    const range = [{ start: 0, end: line.end - line.start, height: line.height }];
-    const measured = picture ? wordPictureLine(text, picture, pct)?.autoLines.metrics
-      : measureWordAutoLines(text, range, pct, "flow")?.metrics;
-    if (!measured) return;
-    const { totalHeightPt: height, firstLeadingPt: leading } = measured;
-    const em = text.reduce((max, r) => Math.max(max, r.fontSizePt ?? 10), picture);
-    metrics.push({ height, leading, em });
-    totalHeightPt += height;
+  const metrics: ManualLine[] = [];
+  const measuredRuns: CanvasTextRun[] = [];
+  let totalHeightPt = 0, adjusted = false;
+  for (let i = 0; i < lines.length;) {
+    const start = lines[i].start;
+    let end = i + 1;
+    while (end < lines.length && lines[end].start === lines[end - 1].end) end++;
+    if (start === lines[end - 1].end) return;
+    if (i) measuredRuns.push(...take(lines[i - 1].end, start));
+    const span = take(start, lines[end - 1].end);
+    const picture = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
+    if (picture) {
+      if (end > i + 1) return;
+      const text = span.filter(r => !r.inlinePicture);
+      const measured = wordPictureLine(text, picture, pct)?.autoLines.metrics;
+      if (!measured) return;
+      const em = text.reduce((max, r) => Math.max(max, r.fontSizePt ?? 10), picture);
+      metrics.push({ height: measured.totalHeightPt, leading: measured.firstLeadingPt, em });
+      totalHeightPt += measured.totalHeightPt;
+    } else {
+      const group = lines.slice(i, end).map(line => ({ ...line, start: line.start - start, end: line.end - start }));
+      const measured = measureWordAutoLines(span, group, pct, "flow", splitHangul)?.metrics;
+      if (!measured) return;
+      for (const plain of group) {
+        metrics.push({ height: plain.height, leading: plain.auto!.leadingPt, em: plain.auto!.size, plain });
+      }
+      totalHeightPt += measured.totalHeightPt;
+      adjusted ||= span.some(r => r.hwpxHangulRatioPct);
+    }
+    for (const run of span) measuredRuns.push(run.inlinePicture ? { ...run, text: "" } : run);
+    i = end;
+  }
+  // Keep syllable-width changes on the measured hard line, even if Word
+  // combined its text and the adjacent break into one run on save.
+  if (adjusted) {
+    runs.length = 0;
+    for (const run of measuredRuns) runs.push(run);
   }
   const last = metrics.at(-1)!;
   return { count: lines.length, heightPt: last.height, metrics: {
-    spacingPct: manualLineSpacing(metrics), totalHeightPt, firstLeadingPt: metrics[0].leading,
+    ...manualLineSpacing(metrics), totalHeightPt, firstLeadingPt: metrics[0].leading,
     lastTrailingPt: last.height - last.leading - last.em,
   } };
 }
@@ -493,7 +543,7 @@ export function measureWordAutoLines(
   if (!runs.length) return;
   if (runs.some(r => r.inlinePicture)) {
     if (target === "flow" && lines.length > 1 && runs.some(r => /[\r\n]/.test(r.text))) {
-      return manualPictureLines(runs, lines, pct);
+      return manualPictureLines(runs, lines, pct, breakHangulWords);
     }
     const picture = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
     return wordPictureLine(runs, picture, pct, lines)?.autoLines;

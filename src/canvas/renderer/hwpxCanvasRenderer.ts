@@ -1386,7 +1386,7 @@ ${paraPrEntries}
         spacingRun?.lineHeightPt,
         spacingRun?.lineHeightRule,
         elem.autoLineSpacingPct?.[line] ?? spacingRun?.lineHeightPct,
-        maxFs, 0, 0, elem.paragraphIndent, line > 0,
+        maxFs, elem.autoLineBeforePt?.[line], 0, elem.paragraphIndent, line > 0,
         { gapPt: elem.autoLineGapPt, breakBeforePicture: elem.breakBeforePicture, breakHangulWords: elem.breakHangulWords }
       );
 

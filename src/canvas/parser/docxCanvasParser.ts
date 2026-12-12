@@ -455,17 +455,19 @@ interface InlineRow {
   measured?: ReturnType<typeof wordPictureLine>;
   index?: number;
   plainLines?: ReturnType<typeof wordTextLines>;
+  baseIndent?: CanvasParagraphIndent;
   manual?: { leading: number; em: number; text: CanvasElement };
 }
 
-/** Join only measured hard lines. A missing or soft-wrapped line must not be
- * silently turned into a different number of manual breaks. */
+/** A wrapped text row continues its hard line. Keep separate boxes if a
+ * line is missing or a drawing itself wraps and needs its own spacing. */
 function linkManualRows(rows: InlineRow[]) {
   if (rows.length < 2 || !rows.some(r => r.plainLines)) return;
   const lines = [];
   for (const row of rows) {
     const text = row.elements.find(e => e.type === "text");
-    if (!text?.autoLineSpacingPct || row.index || row.measured || row.elements.some(part => !part.inlineRow)) return;
+    if (!text?.autoLineSpacingPct || row.measured || (row.index && !row.plainLines)) return;
+    if (row.elements.some(part => !part.inlineRow)) return;
     const leading = text.inlineRow?.firstLineLeadingPt;
     if (leading === undefined) return;
     const em = row.elements.reduce((max, part) => part.type === "image" ? Math.max(max, part.bounds.height)
@@ -476,23 +478,52 @@ function linkManualRows(rows: InlineRow[]) {
   for (const [i, row] of rows.entries()) {
     row.manual = lines[i];
     for (const element of row.elements) element.inlineRow!.id = id;
-    if (i) row.elements[0].inlineRow!.hardBreakBefore = true;
+    if (i && !row.index) row.elements[0].inlineRow!.hardBreakBefore = true;
   }
+}
+
+/** When a page cuts through a wrap, the original paragraph's width
+ * correction may no longer apply. Measure only the text that can reflow. */
+function fitManualText(rows: InlineRow[]) {
+  const runs = rows.flatMap(row => row.manual!.text.textRuns!);
+  for (const run of runs) delete run.hwpxHangulRatioPct;
+  if (!rows.some((row, i) => i > 0 && row.index)) return;
+  const spaces = rows.some((row, i) => row.manual!.text.breakHangulWords ||
+    (rows[i + 1]?.index && row.plainLines?.[row.index ?? 0].punctuationWrap));
+  if (spaces || runs.some(r => r.fontSizePt !== runs[0].fontSizePt)) matchHangulAdvance(runs, spaces);
+}
+
+function setManualPageSpacing(page: InlineRow[]) {
+  const text = page[0].manual!.text;
+  const lines = page.map(row => row.plainLines?.[row.index ?? 0]);
+  // A rounded glyph on a later hard line can set the inset for the
+  // entire box. A page cut is not a wrap within this box.
+  const visible = lines.slice(0, -1).filter(line => line !== undefined);
+  page[0].elements[0].paragraphIndent = measuredIndent(page[0].baseIndent, visible);
+  if (lines.every(line => line !== undefined)) {
+    // Text-only pages reopen as ordinary paragraphs with one width rule.
+    fitManualText(page);
+    text.autoLineSpacingPct = flowSpacing(lines);
+    text.autoLineBeforePt = undefined;
+    return;
+  }
+  for (let i = 0; i < page.length;) {
+    const { plainLines, index = 0 } = page[i];
+    const count = plainLines ? Math.min(page.length - i, plainLines.length - index) : 1;
+    if (plainLines && count < plainLines.length) fitManualText(page.slice(i, i + count));
+    i += count;
+  }
+  const spacing = manualLineSpacing(page.map((row, i) => ({
+    height: row.height, leading: row.manual!.leading, em: row.manual!.em, plain: lines[i],
+  })));
+  text.autoLineSpacingPct = spacing.spacingPct;
+  text.autoLineBeforePt = spacing.beforePt;
 }
 
 /** An editable shape ends at a page boundary. Its first inset, line
  * spacing and picture height depend only on the lines it contains. */
 function setPageSpacing(rows: InlineRow[], first: number, end: number) {
-  const manual = rows[first]?.manual;
-  if (manual) {
-    const page = rows.slice(first, end);
-    // A text-only page reopens as an ordinary paragraph. Use its spacing
-    // calculation, including the same rounding at half-percent boundaries.
-    manual.text.autoLineSpacingPct = page.every(r => r.plainLines)
-      ? flowSpacing(page.map(r => r.plainLines![0]))
-      : manualLineSpacing(page.map(r => ({ height: r.height, leading: r.manual!.leading, em: r.manual!.em })));
-    return;
-  }
+  if (rows[first]?.manual) return setManualPageSpacing(rows.slice(first, end));
   for (let i = first; i < end;) {
     const { measured, plainLines, index = 0 } = rows[i];
     if (plainLines) {
@@ -560,7 +591,10 @@ function* measureInlineRows(
           inlineRow: { id, leftPt: box.x, widthPt: box.width, align: style.align,
             firstLineLeadingPt: slice.firstLineLeadingPt },
         };
-        yield { elements: [text], height: line.height, extraAfterPt: line.extraAfterPt, index: i, plainLines: lines };
+        yield {
+          elements: [text], height: line.height, extraAfterPt: line.extraAfterPt, index: i, plainLines: lines,
+          baseIndent: i ? continuedIndent(box.paragraphIndent) : box.paragraphIndent,
+        };
       }
       return;
     }
@@ -585,7 +619,7 @@ function* measureInlineRows(
       };
       element.paragraphIndent = i ? continuedIndent(indent) : indent;
     }
-    yield { elements, ...advance, measured: wrapped?.auto, index: i };
+    yield { elements, ...advance, measured: wrapped?.auto, index: i, baseIndent: elements[0]?.paragraphIndent };
   }
 }
 
@@ -1812,6 +1846,7 @@ export class DocxCanvasParser {
     let firstLineLeadingPt: number | undefined;
     let autoLineSpacingPct: number[] | undefined;
     let autoLineGapPt: number | undefined;
+    let autoLineBeforePt: number[] | undefined;
     let breakBeforePicture: boolean | undefined;
     let splitHangul: boolean | undefined;
     let hwpxFitSingleLine: boolean | undefined;
@@ -1842,6 +1877,7 @@ export class DocxCanvasParser {
           firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt ?? layout.autoLines?.metrics?.firstLeadingPt;
           autoLineSpacingPct = layout.autoLines?.metrics?.spacingPct;
           autoLineGapPt = layout.autoLines?.metrics?.gapPt;
+          autoLineBeforePt = layout.autoLines?.metrics?.beforePt;
           breakBeforePicture = layout.autoLines?.metrics?.breakBeforePicture;
           // Word saves fitted labels at their actual text width. A viewer
           // with slightly wider glyphs can wrap the last word out of the box.
@@ -1919,6 +1955,7 @@ export class DocxCanvasParser {
       firstLineLeadingPt,
       autoLineSpacingPct,
       autoLineGapPt,
+      autoLineBeforePt,
       breakBeforePicture,
       breakHangulWords: splitHangul,
       hwpxFitSingleLine,
