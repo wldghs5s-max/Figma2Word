@@ -178,6 +178,55 @@ it("does not estimate missing line boxes or add bottom space to overfull cells",
   expect([...section.matchAll(/<hp:cellMargin [^>]*bottom="(\d+)"/g)].map(m => +m[1])).toEqual([300, 300, 300]);
 });
 
+it("tracks the size of each wrapped line when a large label ends before the final line", async () => {
+  const pkg = await JSZip.loadAsync(await wrappedCells());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  const example = body.match(/<w:p>[\s\S]*?<\/w:p>/g)!.find(p => p.includes(">Review "))!;
+  const mixed = example.replace('w:before="100"', 'w:before="0"')
+    .replace('w:line="560"', 'w:line="480"')
+    .replace('<w:sz w:val="24"/><w:szCs w:val="24"/>', '<w:sz w:val="28"/><w:szCs w:val="28"/>')
+    .replace('<w:sz w:val="24"/><w:szCs w:val="24"/>', '<w:sz w:val="20"/><w:szCs w:val="20"/>');
+  const row = (p: string) => '<w:tr><w:trPr><w:trHeight w:val="1800" w:hRule="exact"/></w:trPr>' +
+    '<w:tc><w:tcPr><w:vAlign w:val="bottom"/></w:tcPr>' + p + '</w:tc></w:tr>';
+  pkg.file("word/document.xml", body.replace(/<w:tr>[\s\S]*<\/w:tr>/,
+    row(mixed) + row(mixed.replace(/<w:drawing>[\s\S]*?<\/w:drawing>/, ""))));
+  const { source, target, word, section, header } = await tableRoundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+  for (const table of [source, target]) {
+    const boxes = table.cells.flat().map(c => c.paragraphLayouts![0].wrappedLines?.boxes);
+    expect(boxes.map(lines => lines?.map(l => l.heightPt))).toEqual([[14, 10], [14, 10]]);
+    expect(boxes[0]![1].start).toBe(boxes[1]![1].start + 1);
+  }
+  const offsets = new Map([...header.matchAll(/<hh:charPr id="(\d+)"[^>]*>[\s\S]*?<hh:offset hangul="(-?\d+)"/g)]
+    .map(m => [m[1], Number(m[2])]));
+  const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+  expect(cells.map(c => c.match(/<hp:p\b/g)?.length)).toEqual([1, 1]);
+  expect(word).not.toContain("<w:br/>");
+  for (const [i, cell] of cells.entries()) {
+    const parts = [...cell.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t>([^<]*)<\/hp:t>/g)];
+    expect(parts.map(m => m[2]).join("")).toBe(source.cells[i][0].textRuns.map(r => r.text).join(""));
+    expect(offsets.get(parts.at(-1)![1])).toBe(i ? 32 : 60);
+  }
+});
+
+it("anchors a taller picture on the second line and adjusts the first line without moving the drawing", async () => {
+  const pkg = await JSZip.loadAsync(await wrappedCells());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  const first = body.match(/<w:p>[\s\S]*?<\/w:p>/)![0];
+  pkg.file("word/document.xml", body.replace(first, first.replace('w:line="360"', 'w:line="520"')
+    .replaceAll('cy="152400"', 'cy="228600"')));
+  const { source, target, section, header } = await tableRoundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+  for (const table of [source, target]) {
+    const lines = table.cells[0][0].paragraphLayouts![0].wrappedLines!.boxes!;
+    expect(lines.map(l => [l.heightPt, !!l.hasPicture])).toEqual([[12, false], [18, true]]);
+  }
+  const firstCell = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+  expect(firstCell).toMatch(/<hp:cellMargin [^>]*top="480"/);
+  const para = firstCell.match(/<hp:p\b[\s\S]*?<\/hp:p>/)![0];
+  const offsets = new Map([...header.matchAll(/<hh:charPr id="(\d+)"[^>]*>[\s\S]*?<hh:offset hangul="(-?\d+)"/g)]
+    .map(m => [m[1], Number(m[2])]));
+  expect([...para.matchAll(/<hp:run charPrIDRef="(\d+)">/g)].map(m => offsets.get(m[1]))).toEqual([70, 20, 0, 20]);
+});
+
 // Word moves v-text-anchor to the shape, removes o:title and omits VML
 // defaults on save. Keep the fixture independent of Word and its metadata.
 function savedRect(row: number, anchor: string, stroke = "", textbox = "", shapeId = "s_2_" + row) {

@@ -11,6 +11,7 @@ import {
   CanvasShadow,
   CanvasTableData,
   CanvasTableCell,
+  CanvasCellLineBox,
   CanvasCellParagraph,
   CanvasCellBorders,
   CanvasParagraphIndent,
@@ -54,8 +55,9 @@ function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (nu
   const offset = offsets.at(-1);
   if (!layouts || !last?.lineHeightPt || offset === undefined) return 0;
   const runs = cell.paragraphs?.at(-1) ?? cell.textRuns;
-  const tallest = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0);
-  const descent = runs.some(r => r.inlinePicture)
+  const finalBox = last.wrappedLines?.boxes?.at(-1);
+  const tallest = finalBox?.heightPt ?? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0);
+  const descent = !finalBox && runs.some(r => r.inlinePicture)
     ? last.lineHeightPt * 0.2 : last.lineHeightPt - offset - tallest;
   // Don't enlarge a tight row or estimate the height of unmeasured lines.
   let room = heightPt - (cell.innerPaddingPt?.top ?? 0) - (cell.innerPaddingPt?.bottom ?? 0);
@@ -123,6 +125,41 @@ function linearBrushXml(gradient: CanvasGradient | undefined, alpha: number): st
 }
 
 type CharacterId = (run: CanvasTextRun, offsetPct?: number) => number;
+
+// Character offsets move glyphs but not the picture itself. Use the tallest
+// picture-bearing line as the reference, even when the first line is plain.
+function referenceHeight(boxes: CanvasCellLineBox[]) {
+  const withPicture = boxes.filter(box => box.hasPicture);
+  return (withPicture.length ? withPicture : boxes).reduce((h, box) => Math.max(h, box.heightPt), 0);
+}
+
+/** Fixed spacing advances the top of each Hancom line. Keep the same Word
+ * baseline when the tallest item changes, without adding a hard break. */
+function* lineSpans(runs: CanvasTextRun[], mixed: boolean, boxes?: CanvasCellLineBox[]) {
+  const base = mixed ? 20 : 0;
+  const reference = boxes && referenceHeight(boxes);
+  let position = 0, line = 0;
+  for (const run of scriptFontRuns(runs)) {
+    if (!boxes?.length || !reference || run.inlinePicture || !run.text) {
+      yield { run, offset: run.inlinePicture ? 0 : base };
+      position += run.text.length + (run.inlinePicture ? 1 : 0);
+      continue;
+    }
+    const start = position, end = start + run.text.length;
+    const size = run.fontSizePt || 10;
+    while (position < end) {
+      while (boxes[line + 1]?.start <= position) line++;
+      const height = boxes[line].heightPt;
+      while (boxes[line + 1]?.heightPt === height && boxes[line + 1].start < end) line++;
+      const next = Math.min(end, boxes[line + 1]?.start ?? end);
+      const shift = (reference - height) * (mixed ? 1 : 0.8);
+      const offset = Math.max(-100, Math.min(100, base + Math.round(shift * 100 / size)));
+      const text = run.text.slice(position - start, next - start);
+      yield { run: { ...run, text, listTabWidthPt: next === end ? run.listTabWidthPt : undefined }, offset };
+      position = next;
+    }
+  }
+}
 
 /** Hancom steps every fixed line from the first one. Reserve the same
  * descent for the whole paragraph, even when its first picture wraps
@@ -1807,14 +1844,14 @@ ${paraPrEntries}
     para: CanvasTextRun[], paraId: number | ((index: number, count: number) => number),
     startId: number, getCharPrId: CharacterId,
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string,
-    alignToPicture: boolean
+    alignToPicture: boolean, boxes?: CanvasCellLineBox[]
   ): string[] {
     const lines: string[][] = [[]];
     // Word puts the bottom of the image on the text baseline. In Hancom,
     // lower the text by the descent (one fifth of an em) on a measured line.
     const lowerText = alignToPicture && para.some(r => r.inlinePicture);
-    for (const run of scriptFontRuns(para)) {
-      const charId = getCharPrId(run, lowerText && !run.inlinePicture ? 20 : 0);
+    for (const { run, offset } of lineSpans(para, lowerText, boxes)) {
+      const charId = getCharPrId(run, offset);
       if (run.inlinePicture) {
         const pic = renderPicture(run.inlinePicture);
         if (pic) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}">${pic}</hp:run>`);
@@ -1951,7 +1988,12 @@ ${paraPrEntries}
           const layout = cell.paragraphLayouts?.[index];
           if (layout?.singleLineOffsetPt !== undefined) return layout.singleLineOffsetPt;
           const leading = layout?.wrappedLines?.firstLineLeadingPt;
-          if (!para.some(run => run.inlinePicture)) return leading;
+          const hasPicture = para.some(run => run.inlinePicture);
+          const boxes = layout?.wrappedLines?.boxes;
+          if (boxes?.length && layout?.lineHeightPt) {
+            return layout.lineHeightPt * 0.8 - referenceHeight(boxes) * (hasPicture ? 1 : 0.8);
+          }
+          if (!hasPicture) return leading;
           return wrappedPictureLeading(para, leading ?? (paragraphs.length === 1 ? cell.firstLineLeadingPt : undefined), layout);
         });
         for (const [index, para] of paragraphs.entries()) {
@@ -1964,7 +2006,7 @@ ${paraPrEntries}
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture,
-            offsets[index] !== undefined));
+            offsets[index] !== undefined, layout?.wrappedLines?.boxes));
         }
 
         const vertAlignAttr =

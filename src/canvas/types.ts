@@ -250,12 +250,20 @@ export interface CanvasParagraphIndent {
 }
 
 /** Per-paragraph cell layout. Gaps are resolved once when importing the source. */
+export interface CanvasCellLineBox {
+  /** UTF-16 position in the paragraph, counting each inline object as one character. */
+  start: number;
+  /** Largest font size or inline object height on this line. */
+  heightPt: number;
+  hasPicture?: boolean;
+}
+
 export interface CanvasCellParagraph {
   paragraphIndent?: CanvasParagraphIndent;
   /** Leading above text or the tallest inline object on a measured single fixed line, including zero. */
   singleLineOffsetPt?: number;
   /** Measured multi-line paragraph with exact spacing. Soft wraps stay editable. */
-  wrappedLines?: { count: number; firstLineLeadingPt: number };
+  wrappedLines?: { count: number; firstLineLeadingPt: number; boxes?: CanvasCellLineBox[] };
   align: "left" | "center" | "right" | "justify";
   spaceBeforePt: number;
   spaceAfterPt: number;

@@ -279,13 +279,27 @@ function measurePictureParagraph(
   const lines = wordTextLines(measured, box.followingWidth, box.firstWidth);
   const inset = indent.leftPt || indent.rightPt || indent.firstLinePt ? indent : undefined;
   const fixed = style.lineHeightRule === "exact" ? style.lineHeightPt : undefined;
-  const tallest = fixed ? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0) : 0;
+  const size = (r: CanvasTextRun) => r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10;
+  const tallest = fixed ? runs.reduce((h, r) => Math.max(h, size(r)), 0) : 0;
   const firstLineLeadingPt = runs.length ? wordFirstLineLeading(measured, lines[0].end) : undefined;
   const fits = fixed && tallest && tallest <= fixed;
+  const wrappedLines: CanvasCellParagraph["wrappedLines"] = fits && lines.length > 1
+    ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
+  if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
+    const slice = wordRunSlicer(measured);
+    const boxes = lines.map(({ start, end }) => {
+      const span = slice(start, end);
+      return {
+        start, heightPt: span.reduce((max, r) => Math.max(max, size(r)), 0),
+        hasPicture: span.some(r => r.inlinePicture) || undefined,
+      };
+    });
+    if (boxes.every(box => box.heightPt > 0)) wrappedLines.boxes = boxes;
+  }
   return {
     paragraphIndent: measuredIndent(inset, lines),
     singleLineOffsetPt: fits && lines.length === 1 ? firstLineLeadingPt ?? 0 : undefined,
-    wrappedLines: fits && lines.length > 1 ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined,
+    wrappedLines,
     firstLineLeadingPt,
     height: wordTextHeight(lines),
   };
