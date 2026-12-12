@@ -269,11 +269,11 @@ function tableEdge(edge: CanvasCellBorders["top"]) {
 type ParagraphId = (
   align?: CanvasTableCell["align"], lineHeightPt?: number, lineHeightRule?: CanvasTextRun["lineHeightRule"],
   lineHeightPct?: number, fontSizePt?: number, beforePt?: number, afterPt?: number,
-  indent?: CanvasParagraphIndent, continuation?: boolean, auto?: { gapPt?: number; breakBeforePicture?: boolean }
+  indent?: CanvasParagraphIndent, continuation?: boolean, auto?: { gapPt?: number; breakBeforePicture?: boolean; breakHangulWords?: boolean }
 ) => number;
 
 interface ParaPrEntry {
-  breakBeforePicture?: boolean;
+  breakHangulWords?: boolean;
   left?: number;
   right?: number;
   intent?: number;
@@ -650,7 +650,10 @@ export class HwpxCanvasRenderer {
     const getParaPrId: ParagraphId = (
       align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation, auto
     ) => {
-      const { gapPt, breakBeforePicture } = auto ?? {};
+      const gapPt = auto?.gapPt;
+      // In Hancom Viewer 13, KEEP_WORD for non-Latin text allows a Korean
+      // word to split between syllables, including before an inline picture.
+      const breakHangulWords = auto?.breakHangulWords || auto?.breakBeforePicture;
       const horizontal = align === "center" ? "CENTER" : align === "right" ? "RIGHT" : align === "justify" ? "JUSTIFY" : "LEFT";
       // Viewer 13 reads paragraph space, fixed height and line gaps in half-HWPUNITs.
       // Use even values to avoid baseline jumps with fractional point sizes.
@@ -678,12 +681,12 @@ export class HwpxCanvasRenderer {
       const right = ptToHwpu(indent?.rightPt ?? 0) * 2;
       const intent = continuation ? 0 : ptToHwpu(firstLine) * 2;
       const key = `${horizontal}_${spacingType}_${spacingValue}` + (before || after ? `_${before}_${after}` : "") +
-        (left || right || intent ? `_ind_${left}_${right}_${intent}` : "") + (breakBeforePicture ? "_picture" : "");
+        (left || right || intent ? `_ind_${left}_${right}_${intent}` : "") + (breakHangulWords ? "_hangul" : "");
       const prior = paraPrRegistry.get(key);
       if (prior !== undefined) return prior;
       const id = paraPrList.length;
       paraPrRegistry.set(key, id);
-      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after, left, right, intent, breakBeforePicture,
+      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after, left, right, intent, breakHangulWords,
         spacingUnit: spacingType === "PERCENT" ? "PERCENT" : "HWPUNIT" });
       return id;
     };
@@ -920,7 +923,7 @@ ${items}
         (p) => `      <hh:paraPr id="${p.id}" tabPrIDRef="${(p.intent ?? 0) < 0 ? 1 : 0}" condense="0" fontLineHeight="0" snapToGrid="0" suppressLineNumbers="0" checked="0">
         <hh:align horizontal="${p.horizontal}" vertical="BASELINE"/>
         <hh:heading type="NONE" idRef="0" level="0"/>
-        <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="${p.breakBeforePicture ? "KEEP_WORD" : "BREAK_WORD"}" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
+        <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="${p.breakHangulWords ? "KEEP_WORD" : "BREAK_WORD"}" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
         <hh:autoSpacing eAsianEng="0" eAsianNum="0"/>
         <hh:margin><hc:intent value="${p.intent ?? 0}" unit="HWPUNIT"/><hc:left value="${p.left ?? 0}" unit="HWPUNIT"/><hc:right value="${p.right ?? 0}" unit="HWPUNIT"/><hc:prev value="${p.before ?? 0}" unit="HWPUNIT"/><hc:next value="${p.after ?? 0}" unit="HWPUNIT"/></hh:margin>
         <hh:lineSpacing type="${p.spacingType}" value="${p.spacingValue}" unit="${p.spacingUnit}"/>
@@ -1367,7 +1370,7 @@ ${paraPrEntries}
         spacingRun?.lineHeightRule,
         elem.autoLineSpacingPct?.[line] ?? spacingRun?.lineHeightPct,
         maxFs, 0, 0, elem.paragraphIndent, line > 0,
-        { gapPt: elem.autoLineGapPt, breakBeforePicture: elem.breakBeforePicture }
+        { gapPt: elem.autoLineGapPt, breakBeforePicture: elem.breakBeforePicture, breakHangulWords: elem.breakHangulWords }
       );
 
       const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&
@@ -2096,7 +2099,9 @@ ${paraPrEntries}
             percentages?.[line] ?? spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0,
-            percentages ? layout?.autoLines?.metrics : undefined);
+            { gapPt: percentages ? layout?.autoLines?.metrics?.gapPt : undefined,
+              breakBeforePicture: percentages ? layout?.autoLines?.metrics?.breakBeforePicture : undefined,
+              breakHangulWords: layout?.breakHangulWords });
           p.characters.calibri.observe(para, innerWidth, layout?.paragraphIndent);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.characters, p.renderPicture,
             offsets[index] !== undefined, layout?.wrappedLines?.boxes, para.length ? undefined : layout?.fontSizePt));

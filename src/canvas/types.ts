@@ -265,6 +265,8 @@ export interface CanvasCellLineBox {
 
 export interface CanvasCellParagraph {
   paragraphIndent?: CanvasParagraphIndent;
+  /** An explicit Word paragraph override permits wrapping between Korean syllables. */
+  breakHangulWords?: boolean;
   /** Leading above text or the tallest inline object on a measured single fixed line, including zero. */
   singleLineOffsetPt?: number;
   /** Measured multi-line paragraph with exact spacing. Soft wraps stay editable. */
@@ -376,6 +378,8 @@ export interface CanvasElement {
   };
   textRuns?: CanvasTextRun[];
   paragraphIndent?: CanvasParagraphIndent;
+  /** An explicit Word paragraph override permits wrapping between Korean syllables. */
+  breakHangulWords?: boolean;
   paragraphAlign?: "left" | "center" | "right" | "justify";
   verticalAlign?: "top" | "center" | "bottom";
   innerPaddingPt?: CanvasPadding;

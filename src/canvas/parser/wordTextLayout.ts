@@ -215,7 +215,7 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
 
 // Viewer advances these syllables by about 0.97em. An extra glyph
 // can change which line holds an image or the largest text.
-export function matchHangulAdvance(runs: CanvasTextRun[], inline = false) {
+export function matchHangulAdvance(runs: CanvasTextRun[], includeSpaces = false) {
   const eligible = (run: CanvasTextRun) => !run.inlinePicture &&
     hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.face === "맑은 고딕";
   for (let i = 0; i < runs.length;) {
@@ -226,14 +226,14 @@ export function matchHangulAdvance(runs: CanvasTextRun[], inline = false) {
     const start = i++;
     // Word may split a phrase into several runs when saving the box.
     // Estimate the width once per continuous span on each side of a picture.
-    while (inline && i < runs.length && eligible(runs[i]) && runs[i].fontSizePt === runs[start].fontSizePt) i++;
+    while (includeSpaces && i < runs.length && eligible(runs[i]) && runs[i].fontSizePt === runs[start].fontSizePt) i++;
     const span = runs.slice(start, i);
     const text = span.map(r => r.text).join("");
     const count = text.match(/[가-힣]/gu)?.length;
     if (!count) continue;
-    // On picture lines Viewer also loses about 0.05em per space
+    // With pictures or syllable breaks, Viewer loses about 0.05em per space
     // between Korean words. Share that width across the syllables.
-    const spaces = inline ? text.match(/[가-힣] (?=[가-힣])/gu)?.length ?? 0 : 0;
+    const spaces = includeSpaces ? text.match(/[가-힣] (?=[가-힣])/gu)?.length ?? 0 : 0;
     const ratio = 103 + Math.min(2, Math.round(5 * spaces / count));
     for (const run of span) if (/[가-힣]/u.test(run.text)) run.hwpxHangulRatioPct = ratio;
   }
@@ -383,7 +383,7 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
  * intact and translate to percentages of the em only for HWPX. Apply the
  * heights to the visual lines before widow control and page splitting. */
 export function measureWordAutoLines(
-  runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow"
+  runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow", breakHangulWords = false
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length) return;
   if (runs.some(r => r.inlinePicture)) {
@@ -427,7 +427,9 @@ export function measureWordAutoLines(
     measured ||= box.measured;
   }
   if (!measured) return fallback;
-  if (!uniform && measurements.some(line => !line.auto!.hardStart)) matchHangulAdvance(runs);
+  if ((breakHangulWords || !uniform) && measurements.some(line => !line.auto!.hardStart)) {
+    matchHangulAdvance(runs, breakHangulWords);
+  }
   if (target === "flow") lines.forEach((line, i) => Object.assign(line, measurements[i]));
   const percentages = flowSpacing(measurements);
   return { count: lines.length, heightPt,
@@ -468,7 +470,7 @@ export function wordFirstLineLeading(runs: CanvasTextRun[], firstLineLength: num
 }
 
 /** Measure flow text only. Absolute Figma text retains the geometry supplied by its frame. */
-export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth = width): TextLine[] {
+export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth = width, breakHangulWords = false): TextLine[] {
   const runs = scriptFontRuns(source);
   const text = runs.map(r => r.text).join("");
   const lines: TextLine[] = [];
@@ -486,7 +488,15 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
   let wordRounding = 0;
   let wordHeight = 0;
   let precedingHeight = 0;
-  let inWord = false;
+  let inWord = false, inHangul = false;
+  // A font or color change can split one Korean word across several runs.
+  // Look ahead only on overflow, using the remaining runs' actual advances.
+  const take = wordRunSlicer(runs);
+  const fitsHangulWord = (from: number, occupied: number) => {
+    let end = from;
+    while (end < text.length && /[가-힣]/u.test(text[end])) end++;
+    return end === from || occupied + wordTextWidth(take(from, end)) <= width + 1e-6;
+  };
   for (const match of text.matchAll(/\r\n|[\s\S]/gu)) {
     const ch = match[0];
     const index = match.index!;
@@ -511,19 +521,23 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     }
     const wide = eastAsian.test(ch);
     const space = /^\s$/u.test(ch);
-    const word = !wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch);
+    const hangul = wide && !breakHangulWords && /[가-힣]/u.test(ch);
+    const word = hangul || (!wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch));
     const tab = ch === " " && index + ch.length === runEnd ? run.listTabWidthPt : undefined;
     const advance = tab ?? picture?.widthPt ?? advancePt(ch, run, widths, wide);
     const loss = widths.latin === courierNew && !wide && !picture && !tab && advance > 0
       ? size * (courierNew - 0.6) : 0;
-    if (!word || !inWord) {
+    if (!word || !inWord || hangul !== inHangul) {
       wordStart = index;
       wordWidth = wordHeight = wordRounding = 0;
       precedingHeight = height;
     }
     const limit = lines.length ? width : firstWidth;
     if (!space && used + advance > limit + 1e-6 && index > start) {
-      const breakAtWord = word && wordStart > start && wordWidth + advance <= width + 1e-6;
+      // Keep a space-delimited Korean word together if it fits the next
+      // measure. A longer word still needs syllable breaks to make progress.
+      const breakAtWord = word && wordStart > start && wordWidth + advance <= width + 1e-6 &&
+        (!hangul || (text[wordStart - 1] === " " && fitsHangulWord(index + 1, wordWidth + advance)));
       const end = breakAtWord ? wordStart : index;
       const line: TextLine = { start, end, height: breakAtWord ? precedingHeight : height };
       if (picture && /[가-힣]/u.test(text[index - 1])) line.breakBeforePicture = true;
@@ -550,6 +564,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     wordWidth += advance;
     wordHeight = Math.max(wordHeight, lh);
     inWord = word;
+    inHangul = hangul;
   }
   lines.push({ start, end: text.length, height: height || emptyHeight });
   return lines;

@@ -1530,8 +1530,9 @@ export class DocxCanvasRenderer {
       const vAnchor = elem.verticalAlign === "center" ? "v-text-anchor:middle" : elem.verticalAlign === "bottom" ? "v-text-anchor:bottom" : "v-text-anchor:top";
       // In OpenXML ECMA-376 Part 1 §17.3.1.44, disabling word wrap in paragraph properties is <w:wordWrap w:val="0"/>
       // (Note: <w:noWrap/> is only valid in table cell properties w:tcPr per §17.4.38 and causes Word corruption dialogs)
-      const wordWrapXml = isSingleLine ? '<w:wordWrap w:val="0"/>\n              ' : "";
       const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph) => {
+        const wordWrapXml = isSingleLine || layout?.breakHangulWords || elem.breakHangulWords
+          ? '<w:wordWrap w:val="0"/>\n              ' : "";
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
         const indent = paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent, runs.some(r => !!r.listTabWidthPt));
         const endMark = layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "";

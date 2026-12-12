@@ -579,3 +579,50 @@ it("keeps automatic spacing on wrapped header and footer pictures without a body
     expect(story[0].autoLineSpacingPct).toEqual([119]);
   }
 });
+
+function hangulParagraph(size: number, properties = "") {
+  const run = (text: string, color = "1F54AB") => '<w:r><w:rPr><w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/>' +
+    '<w:sz w:val="24"/><w:color w:val="' + color + '"/></w:rPr><w:t xml:space="preserve">' + text + '</w:t></w:r>';
+  return '<w:p><w:pPr>' + properties + '<w:spacing w:after="0" w:line="320" w:lineRule="auto"/></w:pPr>' +
+    run("가".repeat(size) + " ") + run("확인", "B71212") + run("하시고") + run(" " + "나".repeat(size)) + '</w:p>';
+}
+
+it.each([false, true])("keeps a Korean word together across formatting runs with a paragraph override (table=%s)", async table => {
+  // With no mid-word break the red prefix moves with the rest of 확인하시고.
+  // Splitting after the third syllable would fit all of the text on two lines.
+  const props = ['<w:pStyle w:val="Syllables"/>', '<w:pStyle w:val="Syllables"/><w:wordWrap/>', ""];
+  const rows = props.map(p => hangulParagraph(table ? 25 : 26, p));
+  const body = table ? '<w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid>' +
+    rows.map(row => '<w:tr><w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr>' + row + '</w:tc></w:tr>').join("") + '</w:tbl>' : rows.join("");
+  const styles = '<w:style w:type="paragraph" w:styleId="Syllables"><w:pPr><w:wordWrap w:val="0"/></w:pPr></w:style>';
+  const zip = new JSZip().file("word/document.xml", "<w:document><w:body>" + body +
+    '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>')
+    .file("word/styles.xml", "<w:styles>" + styles + "</w:styles>");
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const output = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const word = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+  const via = await pipe.convertDocxToHwpx(output);
+  for (const result of [direct, via]) {
+    const page = result.canvasDocument.pages[0];
+    if (table) {
+      const data = page.elements[0].tableData!;
+      expect(data.cells.map(row => row[0].paragraphLayouts![0].autoLines?.count)).toEqual([2, 3, 3]);
+    } else {
+      expect(page.elements.map(e => Math.round(e.bounds.height))).toEqual([55, 83, 83]);
+    }
+    const packageXml = await JSZip.loadAsync(result.hwpxBuffer!);
+    const header = await packageXml.file("Contents/header.xml")!.async("string");
+    const section = await packageXml.file("Contents/section0.xml")!.async("string");
+    // At the narrower Viewer advance, a fourth syllable can slip onto
+    // the first line. Only the paragraph with syllable breaks needs this.
+    const runs = table ? page.elements[0].tableData!.cells.map(row => row[0].textRuns!)
+      : page.elements.map(e => e.textRuns!);
+    expect(runs.map(r => r[0].hwpxHangulRatioPct)).toEqual([103, undefined, undefined]);
+    expect(header).toContain('<hh:ratio hangul="103"');
+    expect(header.match(/breakNonLatinWord="KEEP_WORD"/g)).toHaveLength(1);
+    expect(section).not.toContain("<hp:lineBreak");
+  }
+  expect(word.match(/<w:wordWrap w:val="0"/g)).toHaveLength(1);
+  expect(word).not.toContain("<w:br");
+});

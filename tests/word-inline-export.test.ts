@@ -828,8 +828,12 @@ it("limits the Korean picture wrap rule to a single soft break on the same page"
   const image = { ...text, text: "\uFFFC", inlinePicture: { imageRef: "photo", widthPt: 12, heightPt: 24 } };
   const runs = [text, image, { ...text, text: " " + "가".repeat(25) + " 신청확인주소 " + "나".repeat(26) }];
   const lines = wordTextLines(runs, 360);
-  expect(lines).toHaveLength(3);
+  // Word moves 신청확인주소 to its own line. Permitting mid-word
+  // breaks would instead split this word and fill just three lines.
+  expect(lines).toHaveLength(4);
   expect(lines[1].start).toBe(text.text.length);
+  const story = runs.map(run => run.text).join("");
+  expect(story.slice(lines[2].start, lines[2].end)).toBe("신청확인주소 ");
   const measured = wordPictureLine(runs, 24, 160, lines)!;
   // With additional wraps, changing the entire paragraph can split
   // 신청확인주소 in the middle, even when Word keeps it together.
@@ -866,4 +870,32 @@ it.each([false, true])("preserves picture spacing when Word saves punctuation as
   }
   expect(saved.word.match(/<wp:inline\b/g)).toHaveLength(3);
   expect(saved.section.match(/<hp:pic\b/g)).toHaveLength(3);
+});
+
+it("measures Korean words across runs with first-line indents and preserves UTF-16 offsets", () => {
+  const font = { fontFamily: "맑은 고딕", fontSizePt: 12 };
+  const text = ["접수  ", "확인", "하세요", " 일정\n", "다음🌱"];
+  const runs = text.map((s, i) => ({ ...font, text: s, fontSizePt: i === 2 ? 16 : 12 }));
+  const content = text.join("");
+  const lines = wordTextLines(runs, 80, 65);
+  expect(lines.map(l => content.slice(l.start, l.end))).toEqual(["접수  ", "확인하세요 ", "일정", "다음🌱"]);
+  expect(lines.map(l => l.height)).toEqual([14.4, 19.2, 14.4, 14.4]);
+  const long = "접수 " + "신청".repeat(7);
+  const split = wordTextLines([{ ...font, text: long }], 72);
+  expect(split[0].end).toBe(6);
+});
+
+it("retains syllable wrapping when the only Korean text follows an inline drawing", async () => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 24, 320));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const tail = " 결제 내역을 조회하시려면 접수 번호를 입력하시고 확인을 눌러 주십시오.";
+  zip.file("word/document.xml", xml.replaceAll("<w:pPr>", '<w:pPr><w:wordWrap w:val="off"/>')
+    .replaceAll(" End", tail));
+  const { word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:wordWrap w:val="0"/g)).toHaveLength(3);
+  expect(word).not.toContain("<w:br");
+  for (const out of hwpx) {
+    const header = await (await JSZip.loadAsync(out)).file("Contents/header.xml")!.async("string");
+    expect(header).toContain('breakNonLatinWord="KEEP_WORD"');
+  }
 });
