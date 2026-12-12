@@ -273,19 +273,41 @@ it("reads resaved shape anchors and gives explicit textbox alignment precedence"
 });
 
 it("keeps the usable Word grid width when a VML outline consumes both inner edges", async () => {
-  const cell = (size: number, left = 108, right = 108) =>
-    '<w:tc><w:tcPr><w:tcBorders><w:top w:val="' + (size ? 'single' : 'nil') + '" w:sz="' + size +
-    '"/></w:tcBorders><w:tcMar><w:left w:type="dxa" w:w="' + left + '"/><w:right w:type="dxa" w:w="' +
-    right + '"/></w:tcMar></w:tcPr><w:p><w:r><w:t>Volume 24</w:t></w:r></w:p></w:tc>';
-  const row = [cell(2), cell(4), cell(6), cell(8), cell(0), cell(4, 108, 0), cell(4, 3, 3), cell(4, 0, 0)];
-  const body = '<w:document><w:body><w:tbl><w:tr>' + row.join("") + '</w:tr></w:tbl></w:body></w:document>';
+  for (const [size, left, right, expected] of [
+    [2, 108, 108, 5.2], [4, 108, 108, 4.9], [6, 108, 108, 4.7], [8, 108, 108, 4.4],
+    [0, 108, 108, 5.4], [4, 108, 0, -0.5], [4, 3, 3, -0.15], [4, 0, 0, 0],
+  ]) {
+    const sides = ["left", "right", "top", "bottom"].map(side =>
+      '<w:' + side + ' w:val="' + (size ? 'single' : 'nil') + '" w:sz="' + size + '"/>').join("");
+    const body = '<w:document><w:body><w:tbl><w:tr><w:tc><w:tcPr><w:tcBorders>' + sides +
+      '</w:tcBorders><w:tcMar><w:left w:type="dxa" w:w="' + left + '"/><w:right w:type="dxa" w:w="' +
+      right + '"/></w:tcMar></w:tcPr><w:p><w:r><w:t>Volume 24</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>';
+    const input = await new JSZip().file("word/document.xml", body).generateAsync({ type: "nodebuffer" });
+    const { source, target, word } = await tableRoundtrip(input);
+    const inset = word.match(/<v:textbox [^>]*inset="([^"]+)"/)![1].split(",").map(parseFloat);
+    expect(inset).toEqual([left / 20, 0, expected, 0]);
+    expect(target.cells[0][0].innerPaddingPt).toEqual(source.cells[0][0].innerPaddingPt);
+    expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+  }
+});
+
+it("keeps distinct Word grid sides and draws a shared rule only once across a DOCX round trip", async () => {
+  const borders = '<w:tblBorders><w:top w:val="double" w:color="BC0011" w:sz="16"/>' +
+    '<w:left w:val="single" w:color="004455" w:sz="12"/><w:bottom w:val="nil"/>' +
+    '<w:right w:val="dashed" w:color="0000CC" w:sz="8"/><w:insideV w:val="dotted" w:sz="6"/></w:tblBorders>';
+  const cell = '<w:tc><w:p><w:r><w:t>Header</w:t></w:r></w:p></w:tc>';
+  const body = '<w:document><w:body><w:tbl><w:tblPr>' + borders + '</w:tblPr><w:tr>' + cell + cell +
+    '</w:tr></w:tbl></w:body></w:document>';
   const input = await new JSZip().file("word/document.xml", body).generateAsync({ type: "nodebuffer" });
-  const { source, target, word } = await tableRoundtrip(input);
-  const insets = [...word.matchAll(/<v:textbox [^>]*inset="([^"]+)"/g)].map(m => m[1].split(",").map(parseFloat));
-  expect(insets.map(s => s[2])).toEqual([5.2, 4.9, 4.7, 4.4, 5.4, -0.5, -0.15, 0]);
-  expect(insets.map(s => s[0])).toEqual([5.4, 5.4, 5.4, 5.4, 5.4, 5.4, 0.15, 0]);
-  expect(target.cells[0].map(c => c.innerPaddingPt)).toEqual(source.cells[0].map(c => c.innerPaddingPt));
-  expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+  const { source, target, word, section, header } = await tableRoundtrip(input);
+  expect(target.cells[0].map(c => c.borders)).toEqual(source.cells[0].map(c => c.borders));
+  expect(word.match(/<v:line\b/g)).toHaveLength(5);
+  expect(word.match(/<v:rect [^>]*stroked="f"/g)).toHaveLength(2);
+  expect(section).not.toContain("<hp:line ");
+  expect(section.match(/<hp:tc\b/g)).toHaveLength(2);
+  expect(header).toContain('<hh:topBorder type="DOUBLE_SLIM"');
+  expect(header).toContain('<hh:rightBorder type="DOT"');
+  expect(header).toContain('<hh:rightBorder type="DASH"');
 });
 
 it("recovers the adjusted inset once after Word saves a cell, retaining later margin edits", async () => {
@@ -296,6 +318,24 @@ it("recovers the adjusted inset once after Word saves a cell, retaining later ma
     expect(table.cells[0][0].textRuns[0].text).toBe("Edited");
   }
   expect(word).toContain('inset="5.40pt,0.00pt,4.80pt,0.00pt"');
+});
+
+it("reads saved grid lines in inches and leaves moved or unrelated lines as drawings", async () => {
+  const rule = (id: string, alt: string, y: number) =>
+    '<w:r><w:pict><v:line id="' + id + '" o:spid="_x0000_s' + (1300 + y) + '" alt="' + alt +
+    '" style="position:absolute" from="30pt,' + y + 'pt" to="390pt,' + y + 'pt">' +
+    '<v:stroke dashstyle="1 1"/></v:line></w:pict></w:r>';
+  const input = await savedBoxes(
+    savedRect(0, "top", 'stroked="f"'),
+    rule("s_2_0_edge0", "report_edge_h_0_0_1", 30).replace("390pt", "5.41667in"),
+    rule("s_2_0_edge1", "report_edge_h_1_0_1", 117),
+    rule("other", "report_edge_h_1_0_1", 120));
+  const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(input);
+  const elements = canvasDocument.pages[0].elements;
+  const cell = elements.find(e => e.tableData)!.tableData!.cells[0][0];
+  expect(cell.borders?.top).toEqual({ style: "DOT", color: "#000000", widthPt: 0.75 });
+  expect(cell.borders?.bottom.style).toBe("NONE");
+  expect(elements.filter(e => e.type === "line").map(e => e.bounds.y)).toEqual([117, 120]);
 });
 
 it("restores omitted VML inset defaults without adding padding to explicit zeros", async () => {

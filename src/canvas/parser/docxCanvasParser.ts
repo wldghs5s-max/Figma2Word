@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { lineFromEndpoints } from "../geometry/lineGeometry.js";
+import { tableEdges } from "../geometry/tableEdges.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -8,6 +9,7 @@ import {
   CanvasTextRun,
   CanvasTableData,
   CanvasTableCell,
+  CanvasBorder,
   CanvasCellParagraph,
   CanvasParagraphIndent,
   CanvasResource,
@@ -63,7 +65,16 @@ function parsePt(valStr?: string): number {
 
 const cellIdPattern = /^(.+)_c_(\d+)_(\d+)$/;
 type WordCellContent = Pick<CanvasTableCell, "textRuns" | "paragraphs" | "paragraphLayouts" | "align" | "firstLineLeadingPt">;
-type VmlElement = CanvasElement & { cellContent?: WordCellContent };
+type VmlElement = CanvasElement & { cellContent?: WordCellContent; gridBorder?: CanvasBorder };
+
+function readGridBorder(xml: string, color: string, widthPt: number): CanvasBorder {
+  const stroke = parseXmlAttributes(xml.match(/<v:stroke\b[^>]*>/)?.[0] ?? "");
+  // Word writes a short dotted line as a numeric dash pattern on save.
+  const style = stroke.linestyle === "thinThin" ? "DOUBLE_SLIM" :
+    /^(?:shortdot|dot|1\s+1)$/i.test(stroke.dashstyle) ? "DOT" :
+    stroke.dashstyle && stroke.dashstyle !== "solid" ? "DASH" : "SOLID";
+  return { color, widthPt, style };
+}
 
 function flatCellContent(elem: CanvasElement): WordCellContent {
   // Split multi-line runs cleanly on \n for HWPX cell paragraphs
@@ -1359,13 +1370,16 @@ export class DocxCanvasParser {
       if (flip.includes("x")) [x1, x2] = [x2, x1];
       if (flip.includes("y")) [y1, y2] = [y2, y1];
 
-      const strokeColor = attrs["strokecolor"] ? attrs["strokecolor"] : undefined;
-      const strokeWidth = attrs["strokeweight"] ? parsePt(attrs["strokeweight"]) : 1;
+      const gridLine = /^s_\d+_\d+_edge\d+$/.test(attrs.id ?? "") &&
+        /_edge_[hv]_\d+_\d+_\d+$/.test(altText ?? "");
+      const strokeColor = attrs.strokecolor ?? (gridLine ? "#000000" : undefined);
+      const strokeWidth = attrs.strokeweight ? parsePt(attrs.strokeweight) : gridLine ? 0.75 : 1;
 
       return {
         id: elementId,
         name: elementName || "Line",
         type: "line",
+        gridBorder: gridLine ? readGridBorder(shapeXml, strokeColor!, strokeWidth) : undefined,
         ...lineFromEndpoints(x1, y1, x2, y2),
         zIndex,
         style: {
@@ -2376,10 +2390,15 @@ export class DocxCanvasParser {
     };
   }
 
-  private reconstructVmlTables(elements: CanvasElement[]): CanvasElement[] {
+  private reconstructVmlTables(elements: VmlElement[]): CanvasElement[] {
     const groups = new Map<string, Array<{ idx: number; elem: VmlElement }>>();
+    const rules = new Map<string, { idx: number; bounds: CanvasBounds; border: CanvasBorder }>();
 
     elements.forEach((el, idx) => {
+      if (el.gridBorder) {
+        rules.set(el.id, { idx, bounds: el.bounds, border: el.gridBorder });
+        return;
+      }
       const m = el.id.match(cellIdPattern);
       if (!m) return;
       const tableId = m[1];
@@ -2491,7 +2510,7 @@ export class DocxCanvasParser {
           }
         }
 
-        rowsBucket[rStart].push({
+        const cell: CanvasTableCell = {
           row: rStart,
           col: cStart,
           colSpan: colSpan > 1 ? colSpan : undefined,
@@ -2504,7 +2523,30 @@ export class DocxCanvasParser {
           borderWidth: elem.style.strokeWidth !== undefined ? elem.style.strokeWidth : 0,
           ...(elem.cellContent ?? flatCellContent(elem)),
           verticalAlign: elem.verticalAlign || (rStart === 0 ? "center" : "top"),
-        });
+        };
+        if (rules.size && !cell.borderWidth) {
+          const edges = tableEdges(tableId, cell, elem.bounds);
+          const readSide = (side: keyof typeof edges): CanvasBorder => {
+            const segment = edges[side];
+            const rule = rules.get(segment.id);
+            // A line moved away in Word remains a drawing. Word rounds saved
+            // endpoints to twips, so allow one twip of error at each end.
+            if (rule && (["x", "y", "width", "height"] as const)
+              .every(key => Math.abs(rule.bounds[key] - segment[key]) <= 0.1)) {
+              consumedIndices.add(rule.idx);
+              return { ...rule.border };
+            }
+            return { color: "#000000", widthPt: 0, style: "NONE" };
+          };
+          const borders = { top: readSide("top"), left: readSide("left"), bottom: readSide("bottom"), right: readSide("right") };
+          const visible = Object.values(borders).find(b => b.widthPt > 0);
+          if (visible) {
+            cell.borders = borders;
+            cell.borderWidth = visible.widthPt;
+            cell.borderColor = visible.color;
+          }
+        }
+        rowsBucket[rStart].push(cell);
       }
 
       for (const row of rowsBucket) {

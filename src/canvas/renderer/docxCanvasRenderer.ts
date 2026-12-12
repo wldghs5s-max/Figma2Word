@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
+import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import { inlineParagraphs } from "./inlineParagraphs.js";
 import {
@@ -892,6 +893,8 @@ export class DocxCanvasRenderer {
 
       const occupied: boolean[][] = Array.from({ length: rowCount }, () => Array(colCount).fill(false));
       const renderedCells: string[] = [];
+      const separateBorders = td.cells.some(row => row.some(needsBorderLines));
+      const lines = new Map<string, string>();
       let subIdx = 0;
 
       for (let r = 0; r < rowCount; r++) {
@@ -939,6 +942,7 @@ export class DocxCanvasRenderer {
               (cell.singleLine !== false &&
                 (cell.textAutoResize === "WIDTH_AND_HEIGHT" || hasTightSingleCellHeight)));
 
+          const borders = separateBorders ? cell.borders : undefined;
           const cellElem: CanvasElement = {
             id: `${elem.id}_c_${r}_${c}`,
             name: `${elem.name || "Table"}_Cell_${r}_${c}`,
@@ -948,7 +952,7 @@ export class DocxCanvasRenderer {
             style: {
               fillColor: cell.backgroundColor,
               strokeColor: cell.borderColor || "#D0D5DD",
-              strokeWidth: cell.borderWidth !== undefined ? cell.borderWidth : 1,
+              strokeWidth: borders ? 0 : cell.borderWidth ?? 1,
             },
             textRuns: cellTextRuns,
             innerPaddingPt: cell.innerPaddingPt,
@@ -958,10 +962,26 @@ export class DocxCanvasRenderer {
             verticalAlign: cell.verticalAlign || (r === 0 ? "center" : "top"),
           };
           renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, nextDrawingId, resources, cell));
+          if (borders) {
+            const edges = tableEdges(elem.id, cell, cellElem.bounds);
+            for (const side of Object.keys(edges) as Array<keyof typeof edges>) {
+              const { id, x, y, width, height } = edges[side];
+              const edge = borders[side];
+              if (edge.style === "NONE" || edge.widthPt <= 0 || lines.has(id)) continue;
+              const stroke = edge.style === "DOUBLE_SLIM" ? '<v:stroke linestyle="thinThin"/>' :
+                edge.style === "DOT" ? '<v:stroke dashstyle="shortdot"/>' :
+                edge.style === "DASH" ? '<v:stroke dashstyle="dash"/>' : "";
+              lines.set(id, `<w:r><w:pict><v:line id="${shapeId}_edge${lines.size}" alt="${escapeXml(id)}"
+    from="${x.toFixed(3)}pt,${y.toFixed(3)}pt" to="${(x + width).toFixed(3)}pt,${(y + height).toFixed(3)}pt"
+    style="position:absolute;z-index:${z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page"
+    strokecolor="#${cleanHex(edge.color)}" strokeweight="${edge.widthPt}pt">${stroke}</v:line></w:pict></w:r>`);
+            }
+          }
           subIdx++;
         }
       }
-      return renderedCells.join("\n");
+      // Put the rules after every cell fill, including the other side of a shared edge.
+      return [...renderedCells, ...lines.values()].join("\n");
     }
 
     // 1. Line
