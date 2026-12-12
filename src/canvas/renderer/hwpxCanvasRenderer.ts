@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
+import { hangulFont, scriptFontRuns } from "../utils/scriptFonts.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -120,6 +121,8 @@ function linearBrushXml(gradient: CanvasGradient | undefined, alpha: number): st
 
 interface CharPrKey {
   fontId: number;
+  eastAsiaId: number;
+  highAnsiId: number;
   fontSizePt: number;
   colorHex: string;
   bold: boolean;
@@ -486,17 +489,24 @@ export class HwpxCanvasRenderer {
     const charPrRegistry = new Map<string, number>(); // serializedKey -> id
     const charPrList: { id: number; key: CharPrKey }[] = [];
 
+    const registerFont = (name: string) => {
+      const face = hangulFont(name)?.face ?? name;
+      const id = fontRegistry.get(face) ?? fontRegistry.size;
+      fontRegistry.set(face, id);
+      return id;
+    };
     const getCharPrId = (run: CanvasTextRun): number => {
       const font = run.fontFamily?.trim() || "맑은 고딕";
-      const fontId = fontRegistry.get(font) ?? fontRegistry.size;
-      fontRegistry.set(font, fontId);
+      const fontId = registerFont(font);
+      const eastAsiaId = registerFont(run.eastAsiaFontFamily?.trim() || font);
+      const highAnsiId = registerFont(run.highAnsiFontFamily?.trim() || font);
       const fontSizePt = Math.round((run.fontSizePt || 10) * 10) / 10;
       const letterSpacingPct =
         run.letterSpacingPt !== undefined && fontSizePt > 0
           ? Math.max(-50, Math.min(50, Math.round((run.letterSpacingPt / fontSizePt) * 100)))
           : 0;
       const key: CharPrKey = {
-        fontId,
+        fontId, eastAsiaId, highAnsiId,
         fontSizePt,
         colorHex: cleanHex(run.color, "000000"),
         bold: (run.fontWeight || 400) >= 600,
@@ -505,7 +515,7 @@ export class HwpxCanvasRenderer {
         strike: !!run.strike,
         letterSpacingPct,
       };
-      const serialized = `${fontId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}`;
+      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}`;
       if (charPrRegistry.has(serialized)) {
         return charPrRegistry.get(serialized)!;
       }
@@ -763,7 +773,7 @@ ${items}
         ? `\n      <hh:strikeout shape="CONTINUOUS" color="#${key.colorHex}"/>`
         : "";
       charPrEntries += `\n    <hh:charPr id="${id}" height="${heightHwpu}" textColor="#${key.colorHex}" shadeColor="none" useFontSpace="1" useKerning="1" symMark="NONE" borderFillIDRef="1">
-      <hh:fontRef hangul="${key.fontId}" latin="${key.fontId}" hanja="${key.fontId}" japanese="${key.fontId}" other="${key.fontId}" symbol="${key.fontId}" user="${key.fontId}"/>
+      <hh:fontRef hangul="${key.eastAsiaId}" latin="${key.fontId}" hanja="${key.eastAsiaId}" japanese="${key.eastAsiaId}" other="${key.highAnsiId}" symbol="${key.highAnsiId}" user="${key.fontId}"/>
       <hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
       <hh:spacing hangul="${ls}" latin="${ls}" hanja="${ls}" japanese="${ls}" other="${ls}" symbol="${ls}" user="${ls}"/>
       <hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
@@ -1763,7 +1773,7 @@ ${paraPrEntries}
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string
   ): string[] {
     const lines: string[][] = [[]];
-    for (const run of para) {
+    for (const run of scriptFontRuns(para)) {
       const charId = getCharPrId(run);
       if (run.inlinePicture) {
         const pic = renderPicture(run.inlinePicture);

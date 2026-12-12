@@ -90,9 +90,9 @@ export function isEastAsiaFontSubstituted(fontFamily?: string): boolean {
  * Returns true when an individual run contains East Asian characters whose rendered
  * `w:eastAsia` font undergoes fallback substitution in Word.
  */
-export function doesRunNeedEastAsiaScale(run: { text?: string; fontFamily?: string }): boolean {
+export function doesRunNeedEastAsiaScale(run: { text?: string; fontFamily?: string; eastAsiaFontFamily?: string }): boolean {
   return Boolean(
-    run.text &&
+    run.text && !run.eastAsiaFontFamily &&
       EAST_ASIAN_CHAR_REGEX.test(run.text) &&
       isEastAsiaFontSubstituted(run.fontFamily)
   );
@@ -411,7 +411,7 @@ export class DocxCanvasRenderer {
     zip.file("docProps/app.xml", this.buildAppPropsXml(doc));
 
     // 4. word/styles.xml & settings.xml
-    zip.file("word/styles.xml", this.buildStylesXml());
+    zip.file("word/styles.xml", this.buildStylesXml(doc.defaultLanguages));
     zip.file("word/settings.xml", this.buildSettingsXml());
 
     // 5. word/media/
@@ -516,7 +516,12 @@ export class DocxCanvasRenderer {
 </Properties>`.trim();
   }
 
-  private buildStylesXml(): string {
+  private buildStylesXml(languages: CanvasDocument["defaultLanguages"] = { latin: "ko-KR" }): string {
+    // A Word document with no Latin default must not inherit the Figma export
+    // default here. Word would substitute the East Asian face in mixed textboxes.
+    const latin = languages.latin ? ` w:val="${escapeXml(languages.latin)}"` : "";
+    const eastAsia = escapeXml(languages.eastAsia ?? "ko-KR");
+    const bidi = escapeXml(languages.bidi ?? "ar-SA");
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
@@ -525,7 +530,7 @@ export class DocxCanvasRenderer {
         <w:rFonts w:ascii="Inter" w:hAnsi="Inter" w:eastAsia="맑은 고딕" w:cs="Inter"/>
         <w:sz w:val="20"/>
         <w:szCs w:val="20"/>
-        <w:lang w:val="ko-KR" w:eastAsia="ko-KR" w:bidi="ar-SA"/>
+        <w:lang${latin} w:eastAsia="${eastAsia}" w:bidi="${bidi}"/>
       </w:rPr>
     </w:rPrDefault>
     <w:pPrDefault>
@@ -775,7 +780,11 @@ export class DocxCanvasRenderer {
     // Single-line labels, metrics, chips, badges, button texts, and auto-width elements must NOT wrap,
     // preventing Word DirectWrite font variance from dropping words into invisible/awkward second lines.
     let wrapStyle = "mso-wrap-style:none";
-    if (hasText) {
+    if (hasText && isTableCell) {
+      // In Word, VML nowrap shrinks the rectangle to the text even with fit-to-text off.
+      // Fix the cell to its grid and skip the extra width reserved for standalone labels.
+      wrapStyle = "mso-wrap-style:square";
+    } else if (hasText) {
       const isAutoWidth = elem.textAutoResize === "WIDTH_AND_HEIGHT";
       if (!isAutoWidth) {
         const hasHardNewline = elem.textRuns!.some((r) => r.text && /[\r\n]/.test(r.text));
@@ -1393,7 +1402,8 @@ export class DocxCanvasRenderer {
       for (const run of elem.textRuns) {
         const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
         const fontAscii = escapeXml(ascii);
-        const fontEastAsia = escapeXml(eastAsia);
+        const fontEastAsia = escapeXml(run.eastAsiaFontFamily || eastAsia);
+        const fontHighAnsi = escapeXml(run.highAnsiFontFamily || ascii);
         const fontSizeHalfPt = Math.round((run.fontSizePt || 10) * 2);
         const colorHex = cleanHex(run.color, "000000");
 
@@ -1421,7 +1431,7 @@ export class DocxCanvasRenderer {
 
         runsXml.push(`<w:r>
   <w:rPr>
-    <w:rFonts w:ascii="${fontAscii}" w:hAnsi="${fontAscii}" w:eastAsia="${fontEastAsia}" w:cs="${fontAscii}"/>
+    <w:rFonts w:ascii="${fontAscii}" w:hAnsi="${fontHighAnsi}" w:eastAsia="${fontEastAsia}" w:cs="${fontAscii}"/>
     <w:sz w:val="${fontSizeHalfPt}"/>
     <w:szCs w:val="${fontSizeHalfPt}"/>
     <w:color w:val="${colorHex}"/>
@@ -1439,7 +1449,7 @@ export class DocxCanvasRenderer {
       // Auto-fit height for pure text elements (or elements with auto-resize), fixed height for cards/buttons
       // For vertically centered elements (v-text-anchor:middle), keep fixed height so Word anchors to middle
       const shouldFitHeight =
-        elem.verticalAlign !== "center" &&
+        !isTableCell && elem.verticalAlign !== "center" &&
         (isPureText ||
           elem.textAutoResize === "HEIGHT" ||
           elem.textAutoResize === "WIDTH_AND_HEIGHT");

@@ -1,0 +1,222 @@
+import JSZip from "jszip";
+import { expect, it } from "vitest";
+import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer, doesRunNeedEastAsiaScale } from "../src/canvas/renderer/docxCanvasRenderer.js";
+import { makeHangulWidthReport, makeScriptFontsReport, makeScriptWrapReport, makeThemeFontsReport } from "./fixtures/generalization/wordFlowReport.js";
+
+async function convert(docx: Buffer) {
+  const result = await new CanvasPipeline().convertDocxToHwpx(docx);
+  const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+  return {
+    doc: result.canvasDocument, pages: result.canvasDocument.pages,
+    header: await pkg.file("Contents/header.xml")!.async("string"),
+    section: await pkg.file("Contents/section0.xml")!.async("string"),
+  };
+}
+
+function faces(header: string, section: string, text: string) {
+  const ids = [...section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t>([^<]*)<\/hp:t>/g)]
+    .filter(m => m[2] === text).map(m => m[1]);
+  return ids.map(id => {
+    const style = header.match(new RegExp('<hh:charPr id="' + id + '"[^>]*>([\\s\\S]*?)</hh:charPr>'))![1];
+    const face = (slot: string) => {
+      const index = style.match(new RegExp('<hh:fontRef [^>]*?\\b' + slot + '="(\\d+)"'))![1];
+      const family = header.match(new RegExp('<hh:fontface lang="' + slot.toUpperCase() + '"[^>]*>([\\s\\S]*?)</hh:fontface>'))![1];
+      return family.match(new RegExp('<hh:font id="' + index + '" face="([^"]+)"'))![1];
+    };
+    return [face("latin"), face("hangul"), face("hanja"), face("japanese")];
+  });
+}
+
+it("keeps mixed text editable in one run with separate Latin and East Asian references in body and table", async () => {
+  const { doc, pages, header, section } = await convert(await makeScriptFontsReport());
+  const label = "일정 확인  WWW MMM WWW MMM";
+  const runs = pages[0].elements.map(e => e.textRuns?.[0]).filter(r => r?.text === label);
+  expect(runs.map(r => [r!.fontFamily, r!.eastAsiaFontFamily])).toEqual([
+    ["Courier New", "Nanum Gothic"], ["Arial", "Nanum Gothic"], ["Times New Roman", "Nanum Myeongjo"],
+  ]);
+  const expected = [
+    ["Courier New", "나눔고딕", "나눔고딕", "나눔고딕"],
+    ["Arial", "나눔고딕", "나눔고딕", "나눔고딕"],
+    ["Times New Roman", "나눔명조", "나눔명조", "나눔명조"],
+  ];
+  expect(faces(header, section, label)).toEqual([...expected, ...expected]);
+  expect(section.match(/<hp:pic\b/g)).toHaveLength(10);
+  expect(doesRunNeedEastAsiaScale(runs[0]!)).toBe(false);
+  const word = await (await new DocxCanvasRenderer().buildZip(doc)).file("word/document.xml")!.async("string");
+  expect(word).toContain('w:ascii="Courier New" w:hAnsi="Courier New" w:eastAsia="Nanum Gothic"');
+});
+
+it("measures narrow and wide Latin letters in Korean paragraphs before choosing the page boundary", async () => {
+  const { pages } = await convert(await makeScriptWrapReport());
+  expect(pages.map(p => p.elements.length)).toEqual([13, 3]);
+  expect(pages[0].elements.slice(0, 4).map(e => e.bounds.height)).toEqual([22, 22, 44, 22]);
+  expect(pages[1].elements[0].textRuns![0].text).toBe("Row 7");
+});
+
+it("inherits font slots independently across defaults, paragraph and character styles and run overrides", async () => {
+  const pkg = new JSZip();
+  pkg.file("word/styles.xml", `<w:styles>
+    <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:eastAsia="Nanum Gothic"/></w:rPr></w:rPrDefault></w:docDefaults>
+    <w:style w:type="paragraph" w:styleId="Base"><w:rPr><w:rFonts w:ascii="Courier New"/></w:rPr></w:style>
+    <w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/><w:rPr><w:rFonts w:eastAsia="Nanum Myeongjo"/></w:rPr></w:style>
+    <w:style w:type="character" w:styleId="Em"><w:rPr><w:rFonts w:ascii="Times New Roman"/></w:rPr></w:style>
+  </w:styles>`);
+  pkg.file("word/document.xml", `<w:document><w:body>
+    <w:p><w:r><w:t>기본 A</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Child"/></w:pPr>
+      <w:r><w:t>상속 B</w:t></w:r>
+      <w:r><w:rPr><w:rStyle w:val="Em"/></w:rPr><w:t>강조 C</w:t></w:r>
+      <w:r><w:rPr><w:rStyle w:val="Em"/><w:rFonts w:eastAsia="A &amp; B"/></w:rPr><w:t>지정 D</w:t></w:r>
+      <w:r><w:rPr><w:rFonts w:ascii="Arial"/></w:rPr><w:t>영문 E</w:t></w:r>
+    </w:p></w:body></w:document>`);
+  const { pages, header, section } = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const runs = pages[0].elements.flatMap(e => e.textRuns!);
+  expect(runs.map(r => [r.fontFamily, r.eastAsiaFontFamily])).toEqual([
+    ["Arial", "Nanum Gothic"], ["Courier New", "Nanum Myeongjo"], ["Times New Roman", "Nanum Myeongjo"],
+    ["Times New Roman", "A & B"], ["Arial", "Nanum Myeongjo"],
+  ]);
+  expect(faces(header, section, "지정 D")[0].slice(0, 2)).toEqual(["Times New Roman", "A &amp; B"]);
+});
+
+it("measures Hangul with the East Asian face and keeps the native family names on DOCX export", async () => {
+  const { pages, header, doc } = await convert(await makeHangulWidthReport());
+  expect(pages).toHaveLength(1);
+  expect(pages[0].elements.filter((_, i) => i % 2 === 0).map(e => e.bounds.height)).toEqual([22, 44, 22, 44, 22, 44]);
+  for (const face of ["나눔고딕", "나눔명조", "Apple SD 산돌고딕 Neo"]) expect(header).toContain('face="' + face + '"');
+  const word = await (await new DocxCanvasRenderer().buildZip(doc)).file("word/document.xml")!.async("string");
+  for (const face of ["Nanum Gothic", "Nanum Myeongjo", "Apple SD Gothic Neo"]) expect(word).toContain('w:eastAsia="' + face + '"');
+});
+
+it("resolves the linked theme and its Korean supplemental fonts ahead of cached run faces", async () => {
+  const { pages, header, section } = await convert(await makeThemeFontsReport());
+  const first = pages[0].elements[0].textRuns![0];
+  expect([first.fontFamily, first.highAnsiFontFamily, first.eastAsiaFontFamily])
+    .toEqual(["Courier New", "Courier New", "Nanum Gothic"]);
+  const refs = faces(header, section, "일정 확인  WWW MMM WWW MMM");
+  expect(refs.map(row => row.slice(0, 2))).toEqual([
+    ["Courier New", "나눔고딕"], ["Arial", "나눔명조"], ["Arial", "나눔명조"],
+    ["Courier New", "나눔고딕"], ["Arial", "나눔명조"], ["Arial", "나눔명조"],
+  ]);
+});
+
+it("uses the high ANSI face for accented letters without splitting the Canvas text or duplicating an image", async () => {
+  const pkg = await JSZip.loadAsync(await makeScriptFontsReport());
+  const document = await pkg.file("word/document.xml")!.async("string");
+  const text = "Résumé Ωμέγα Über 한글";
+  pkg.file("word/document.xml", document.replace(/<w:rFonts\b[^>]*\/>/,
+    '<w:rFonts w:ascii="Arial" w:hAnsi="Courier New" w:eastAsia="Nanum Gothic"/>')
+    .replace("일정 확인  WWW MMM WWW MMM", text));
+  const { pages, header, section } = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  expect(pages[0].elements[0].textRuns![0].text).toBe(text);
+  expect(faces(header, section, "é").map(f => f[0])).toEqual(["Courier New", "Courier New"]);
+  expect(faces(header, section, "Ü")[0][0]).toBe("Courier New");
+  expect(faces(header, section, "sum")[0][0]).toBe("Arial");
+  expect(section.match(/<hp:pic\b/g)).toHaveLength(10);
+  const box = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+  const words = [...box.matchAll(/<hp:t>([^<]*)<\/hp:t>/g)].map(m => m[1]).join("");
+  expect(words).toBe(text + " 끝");
+});
+
+it("keeps the document default for Korean separate from the Latin language on Word re-export", async () => {
+  const { doc } = await convert(await makeHangulWidthReport());
+  const zip = await new DocxCanvasRenderer().buildZip(doc);
+  const styles = await zip.file("word/styles.xml")!.async("string");
+  expect(styles).toContain('w:eastAsia="ko-KR"');
+  expect(styles).not.toContain('w:val="ko-KR"');
+  const reopened = await convert(await zip.generateAsync({ type: "nodebuffer" }));
+  const runs = reopened.pages[0].elements.flatMap(e => e.textRuns ?? []);
+  expect(runs.filter(r => r.text.startsWith("가나다")).map(r => r.eastAsiaFontFamily)).toEqual([
+    "Nanum Gothic", "Nanum Gothic", "Nanum Myeongjo", "Nanum Myeongjo", "Apple SD Gothic Neo", "Apple SD Gothic Neo",
+  ]);
+  expect(runs.every(r => r.fontFamily === "Arial")).toBe(true);
+});
+
+it("retains the grid width of cells containing different fonts and pictures on DOCX export", async () => {
+  const { doc } = await convert(await makeScriptFontsReport());
+  const word = await (await new DocxCanvasRenderer().buildZip(doc)).file("word/document.xml")!.async("string");
+  const cells = [...word.matchAll(/<v:rect\b[^>]*alt="[^"]*_c_\d+_\d+"[^>]*>/g)].map(m => m[0]);
+  expect(cells).toHaveLength(5);
+  for (const cell of cells) {
+    expect(cell).toContain("width:360.000pt");
+    expect(cell).toContain("mso-wrap-style:square");
+  }
+});
+
+it("uses cached faces for missing themes and a linked theme's explicit East Asian face when available", async () => {
+  const cached = await JSZip.loadAsync(await makeThemeFontsReport());
+  cached.remove("word/theme/alternate.xml");
+  const fallback = await convert(await cached.generateAsync({ type: "nodebuffer" }));
+  expect(fallback.pages[0].elements[0].textRuns![0]).toMatchObject({
+    fontFamily: "Times New Roman", eastAsiaFontFamily: "AppleMyungjo",
+  });
+
+  const explicit = await JSZip.loadAsync(await makeThemeFontsReport());
+  const theme = await explicit.file("word/theme/alternate.xml")!.async("string");
+  explicit.file("word/theme/alternate.xml", theme.replace('<a:ea typeface=""/>', '<a:ea typeface="Apple SD Gothic Neo"/>'));
+  const override = await convert(await explicit.generateAsync({ type: "nodebuffer" }));
+  expect(override.pages[0].elements[0].textRuns![0]).toMatchObject({
+    fontFamily: "Courier New", eastAsiaFontFamily: "Apple SD Gothic Neo",
+  });
+});
+
+it("preserves the positions and widths of short, single-line Word cells with different alignments", async () => {
+  const { doc } = await convert(await makeScriptFontsReport());
+  const table = doc.pages[0].elements.find(e => e.tableData)!;
+  doc.pages[0].elements = [table];
+  table.bounds = { x: 30, y: 38, width: 360, height: 18 };
+  const colWidthsPt = [108, 144, 108];
+  const alignments = ["left", "center", "right"] as const;
+  table.tableData = {
+    rowCount: 1, colCount: 3, colWidthsPt, rowHeightsPt: [18],
+    cells: [colWidthsPt.map((widthPt, col) => ({
+      row: 0, col, widthPt, heightPt: 18, singleLine: true, align: alignments[col],
+      textAutoResize: "WIDTH_AND_HEIGHT", textRuns: [{ text: ["항목", "Review", "완료"][col], fontSizePt: 11 }],
+    }))],
+  };
+  const word = await (await new DocxCanvasRenderer().buildZip(doc)).file("word/document.xml")!.async("string");
+  const cells = [...word.matchAll(/<v:rect\b[^>]*alt="[^"]*_c_\d+_\d+"[^>]*>/g)].map(m => m[0]);
+  expect(cells).toHaveLength(3);
+  for (const [col, cell] of cells.entries()) {
+    expect(cell).toContain("margin-left:" + [30, 138, 282][col] + ".000pt");
+    expect(cell).toContain("width:" + colWidthsPt[col] + ".000pt");
+    expect(cell).toContain("mso-wrap-style:square");
+  }
+});
+
+it("uses the high ANSI advance before wrapping and leaves combining marks attached", async () => {
+  const zip = new JSZip();
+  const row = (text: string) => '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Courier New"/><w:sz w:val="24"/></w:rPr>' +
+    '<w:t>' + text + '</w:t></w:r></w:p>';
+  zip.file("word/document.xml", '<w:document><w:body>' + row("Ü".repeat(49)) + row("Ü".repeat(50)) +
+    row("aÉ\u0301e\u0301") + '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>');
+  const { pages, header, section } = await convert(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(pages[0].elements.map(e => e.bounds.height)).toEqual([20, 40, 20]);
+  expect(faces(header, section, "É\u0301")[0][0]).toBe("Courier New");
+  expect(faces(header, section, "e\u0301")[0][0]).toBe("Arial");
+});
+
+it("retains Word default language slots while leaving the existing Figma export defaults alone", async () => {
+  const source = new JSZip().file("word/document.xml",
+    "<w:document><w:body><w:p><w:r><w:t>Résumé</w:t></w:r></w:p></w:body></w:document>");
+  source.file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr>' +
+    '<w:lang w:val="fr-FR" w:eastAsia="ja-JP" w:bidi="he-IL"/>' +
+    '</w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
+  const { doc } = await convert(await source.generateAsync({ type: "nodebuffer" }));
+  const renderer = new DocxCanvasRenderer();
+  const native = await (await renderer.buildZip(doc)).file("word/styles.xml")!.async("string");
+  expect(native).toContain('<w:lang w:val="fr-FR" w:eastAsia="ja-JP" w:bidi="he-IL"/>');
+  const fromFigma = await new CanvasPipeline().convertFigma({
+    id: "form", name: "Form", type: "FRAME", visible: true,
+    absoluteBoundingBox: { x: 0, y: 0, width: 600, height: 700 },
+    children: [{
+      id: "label", name: "Name", type: "TEXT", visible: true, characters: "성명 (Full Name)",
+      absoluteBoundingBox: { x: 80, y: 100, width: 160, height: 24 },
+      style: { fontFamily: "Inter", fontSize: 16 },
+    }],
+  }, { format: "docx" });
+  const figma = await (await JSZip.loadAsync(fromFigma.docxBuffer!)).file("word/styles.xml")!.async("string");
+  expect(figma).toContain('<w:lang w:val="ko-KR" w:eastAsia="ko-KR" w:bidi="ar-SA"/>');
+});

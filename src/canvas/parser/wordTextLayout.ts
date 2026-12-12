@@ -1,4 +1,5 @@
 import type { CanvasTextRun } from "../types.js";
+import { hangulFont, scriptFontRuns } from "../utils/scriptFonts.js";
 
 interface TextLine {
   start: number;
@@ -40,7 +41,7 @@ const serifBold = advances({
 // changes which word fits at the right edge of a paragraph or cell.
 const courierNew = 1229 / 2048;
 
-function runAdvances(run: CanvasTextRun): number | Map<string, number> | undefined {
+function latinAdvances(run: CanvasTextRun): number | Map<string, number> | undefined {
   const bold = (run.fontWeight ?? 400) >= 600;
   switch (run.fontFamily?.trim().toLowerCase()) {
     case "arial": case "helvetica": return bold ? sansBold : sans;
@@ -50,16 +51,24 @@ function runAdvances(run: CanvasTextRun): number | Map<string, number> | undefin
   }
 }
 
+function runAdvances(run: CanvasTextRun) {
+  const latin = latinAdvances(run);
+  const wide = latin ? 1 : 1.02;
+  const hangul = hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.advance ?? wide;
+  return { latin, wide, hangul };
+}
+
 function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof runAdvances>, wide: boolean) {
   if (/^\p{M}$/u.test(ch)) return 0;
-  const em = wide ? (widths ? 1 : 1.02) : typeof widths === "number" ? widths : widths?.get(ch) ?? 0.56;
+  const em = wide ? (/[가-힣]/u.test(ch) ? widths.hangul : widths.wide)
+    : typeof widths.latin === "number" ? widths.latin : widths.latin?.get(ch) ?? 0.56;
   return Math.max(0, (run.fontSizePt || 10) * em + (run.letterSpacingPt ?? 0));
 }
 
 /** Trailing spaces stay in the text but do not consume the right edge of a wrapped line. */
 export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
   let width = 0, visible = 0;
-  for (const run of runs) {
+  for (const run of scriptFontRuns(runs)) {
     const widths = runAdvances(run);
     let remaining = run.text.length;
     for (const ch of run.text) {
@@ -113,11 +122,13 @@ export function wordFirstLineLeading(runs: CanvasTextRun[], firstLineLength: num
 }
 
 /** Measure flow text only. Absolute Figma text retains the geometry supplied by its frame. */
-export function wordTextLines(runs: CanvasTextRun[], width: number, firstWidth = width): TextLine[] {
+export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth = width): TextLine[] {
+  const runs = scriptFontRuns(source);
   const text = runs.map(r => r.text).join("");
   const lines: TextLine[] = [];
   let runIndex = 0;
-  let widths = runs.length ? runAdvances(runs[0]) : undefined;
+  if (!runs.length) return [{ start: 0, end: 0, height: 14 }];
+  let widths = runAdvances(runs[0]);
   let runEnd = runs[0]?.text.length ?? 0;
   let start = 0;
   let used = 0;
@@ -157,7 +168,7 @@ export function wordTextLines(runs: CanvasTextRun[], width: number, firstWidth =
     const word = !wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch);
     const tab = ch === " " && index + ch.length === runEnd ? run.listTabWidthPt : undefined;
     const advance = tab ?? picture?.widthPt ?? advancePt(ch, run, widths, wide);
-    const loss = widths === courierNew && !wide && !picture && !tab && advance > 0
+    const loss = widths.latin === courierNew && !wide && !picture && !tab && advance > 0
       ? size * (courierNew - 0.6) : 0;
     if (!word || !inWord) {
       wordStart = index;

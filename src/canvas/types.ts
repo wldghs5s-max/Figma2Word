@@ -219,6 +219,9 @@ export interface CanvasTextRun {
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'
+  /** Explicit script-specific faces from a Word run or its inherited styles. */
+  eastAsiaFontFamily?: string;
+  highAnsiFontFamily?: string;
   fontSizePt?: number; // pt
   fontWeight?: number; // 400, 500, 600, 700
   italic?: boolean;
@@ -409,6 +412,8 @@ export interface CanvasResource {
 
 export interface CanvasDocument {
   title: string;
+  /** A Word source can leave the Latin language unspecified independently of East Asian text. */
+  defaultLanguages?: { latin?: string; eastAsia?: string; bidi?: string };
   pageSize: {
     name: "A4" | "Letter" | "Custom";
     widthPt: number;

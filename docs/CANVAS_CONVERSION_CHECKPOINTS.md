@@ -280,3 +280,35 @@ Mac Word와 한컴뷰어에서 같은 합성 문서를 열고, 화면상 종이 
 기존 Word 합성 문서 18종 중 16종은 HWPX의 모든 내부 파일이 일치했다. 보고서와 글꼴 표본은 헤더와 본문 XML이 변경됐으며 쪽 수, 표 행 수, 그림 수와 공백을 제외한 본문은 그대로다. 글꼴 표본의 문서 표시 영역 픽셀 차이는 0개다. 합성 Figma 13종의 직접·DOCX 경유 HWPX 본문 및 헤더 XML은 기준과 일치했다.
 
 다음은 한영 혼합 문단에서 w:rFonts의 ascii와 eastAsia를 구분할 때 글꼴과 줄바꿈이 어떻게 달라지는지 확인한다. 번호 글자색과 글꼴은 첫 본문 글자에서 상속되어 Word와 다를 수 있다. 별도 탭 위치, 내어쓰기보다 긴 번호, 본문 밖 음수 여백, 글자 단위 여백과 오른쪽에서 왼쪽으로 쓰는 문단은 추가 검증이 필요하다. 본문에 부동 그림이 섞인 경우, 고정 줄보다 큰 그림, 인라인 VML은 기존 별도 배치를 유지한다.
+
+## 2026-12-12 · 한영 혼합 글꼴, 테마 상속과 Word 재출력 표 너비
+
+기준 74f57dd에서 DOCX를 읽을 때 w:rFonts의 eastAsia, ascii, hAnsi 중 하나를 골라 모든 문자에 썼다. 본문과 셀의 영문 폭이 같아지고 줄바꿈과 쪽 경계가 달라졌다. Word로 다시 내보내면 짧은 글자가 들어 있는 셀의 테두리도 글자 길이까지 줄었다.
+
+- docxCanvasParser.ts의 parseStylesXml과 extractRunsFromParagraphXml이 문서 기본값, 문단·문자·표 스타일과 직접 지정한 글꼴을 문자 종류별로 상속한다. wordThemeFonts.ts의 WordThemeFonts가 문서에 연결된 테마의 제목·본문 글꼴과 언어별 보조 글꼴을 먼저 찾는다. 항목이 비어 있으면 문서에 함께 저장된 이름을 쓴다.
+- types.ts에 선택 속성 eastAsiaFontFamily, highAnsiFontFamily, defaultLanguages를 추가했다. scriptFonts.ts의 scriptFontRuns와 wordTextLayout.ts의 wordTextWidth·wordTextLines가 같은 범위에 같은 글꼴을 적용한다. 한글 완성형은 Mac에서 측정한 나눔고딕 940/1000em, 나눔명조 973/1024em, Apple SD 산돌고딕 Neo 865/1000em을 반영한다.
+- hwpxCanvasRenderer.ts의 getCharPrId가 한글·한자·일본어와 영문 글꼴을 구분해 한 텍스트 안에 기록한다. HWPX에서 영문 글꼴 하나로 표현할 수 없는 확장 라틴 문자 등은 해당 부분만 나누며 결합 문자를 유지한다. docxCanvasRenderer.ts는 원래 글꼴 이름과 언어 설정을 보존한다. Word의 VML에서 줄바꿈을 막으면 셀까지 수축하므로 셀에는 격자 폭을 유지하고 단독 레이블의 너비 보정과 자동 높이 조정을 적용하지 않는다.
+
+합성 문서를 Mac Word와 한컴뷰어에서 열어 화면의 종이 폭을 420pt로 환산했다. 오차는 원본 Word 대비 평균 절대 오차다. 그림은 왼쪽 위치, 후속 문구는 글자 영역 중심선을 측정했다.
+
+| 검증 내용 | 수정 전 | 수정 후 | 측정 방법 | 판정 |
+|---|---:|---:|---|---|
+| 한영 혼합 본문·표의 그림 10개 가로 오차 | 25.12pt | 0.42pt | 한컴뷰어, 최대 오차 89.37→1.05pt | PARTIALLY_VERIFIED |
+| 테마와 저장된 글꼴명이 다른 그림 10개 | 37.70pt | 0.85pt | 한컴뷰어, 제목·본문 테마 각 적용 | PARTIALLY_VERIFIED |
+| 확장 라틴·그리스·키릴 문자 뒤 그림 10개 | 3.32pt | 0.92pt | hAnsi 처리 전 중간 결과는 3.66pt | PARTIALLY_VERIFIED |
+| 두 쪽의 후속 문구 8개 세로 오차 | 18.81pt | 0.62pt | 한컴뷰어, 최대 오차 50.79→0.92pt | PARTIALLY_VERIFIED |
+| 본문과 후속 문구가 겹친 곳 | 4곳 | 0곳 | 두 중심선 간격 10pt 미만, 쪽별 본문 12·4줄에서 Word와 같은 10·2줄로 변경 | VERIFIED |
+| 한글 글꼴 3종의 줄바꿈 경계 | 12줄·2쪽 | 9줄·1쪽 | 360pt 너비에 12pt 한글 31·32자 또는 34·35자, Word와 일치 | VERIFIED |
+| DOCX 재출력 후 18pt 높이 3열 표의 온전한 가로선 | 0/8 | 8/8 | Word에서 가운데 350pt 중 349pt 이상 표시, 평균 38.9→100%. 24pt 대조군 8/8 유지 | VERIFIED |
+| DOCX 재출력 후 그림이 있는 표의 온전한 가로선 | 0/6 | 6/6 | Word에서 같은 기준, 평균 64.4→100% | VERIFIED |
+| DOCX 재출력 후 그림 10개 가로 오차 | 31.74pt | 2.07pt | Word에서 셀 5곳 0pt, 본문 5곳 3.69~4.43pt | PARTIALLY_VERIFIED |
+| 실제 Figma 원본 5화면 | 자료 없음 | 자료 없음 | 로컬 합성 표본을 별도 검증 | ASSET_MISSING |
+| 한글 편집기에서 수정·저장 후 재열기 | 미실시 | 미실시 | 뷰어와 패키지 검사까지 수행 | NOT_VERIFIED |
+
+Word 문서에 라틴 언어 기본값이 비어 있을 때 한글 설정을 강제하던 동작을 고쳤다. 중간 버전에서 이 변경이 Figma 입력 양식과 표 글꼴에도 영향을 주어 두 경로의 기본값을 분리했다. 최종 Word 화면에서 합성 양식과 표의 문서 표시 영역은 기준과 픽셀 차이가 없었다. 한컴뷰어의 양식 본문도 동일했다.
+
+재현은 tests/fixtures/generalization/wordFlowReport.ts의 makeScriptFontsReport, makeScriptWrapReport, makeHangulWidthReport, makeThemeFontsReport와 `npm test -- tests/word-script-fonts.test.ts`를 사용한다. 새 시험 12개와 관련 18개 파일 총 156개 통과. 격리한 전체 시험은 862→874개 통과, 2개 건너뜀, 실패 10개로 기준과 동일하다. 실제 Figma 자료 부재 8개와 Word 자동화 격리 2개다. 엔진·웹 빌드, 프로젝트 및 새 시험 타입 검사, ZIP 223개와 XML 1,923개 검사를 통과했다. 별도 검사에서 기존 figmaFixtures.ts의 FigmaTypeStyle.color 타입 오류 5건은 기준에서도 재현됐다.
+
+기존 합성 Word 23종의 HWPX와 합성 Figma 13종의 직접 HWPX는 모든 내부 파일이 동일하다. Figma DOCX는 생성 시각 외 차이가 없었다. DOCX 경유 HWPX 본문 13종이 일치하고 헤더 8종에는 영문 Inter가 추가됐다. 실측한 신규 5종의 HWPX와 최종 출력의 내부 파일도 동일하다.
+
+다음은 docxCanvasParser.ts의 inlineParts가 글상자에 더한 여유 폭 4pt를 본문 그림 위치 계산에 포함하는지 확인한다. 연속 그림, 줄 끝, 정렬과 머리말·꼬리말도 함께 비교한다. 별도 탭 위치와 번호 서식, 미측정 글꼴의 폭, 일본어·중국어 테마 실측과 Windows 검증도 남아 있다.

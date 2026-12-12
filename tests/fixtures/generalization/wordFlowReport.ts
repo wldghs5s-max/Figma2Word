@@ -1,3 +1,4 @@
+import JSZip from "jszip";
 import {
   Document, Footer, Header, HeadingLevel, HeightRule, HorizontalPositionRelativeFrom, ImageRun,
   LevelFormat, LineRuleType, Packer, PageBreak, PageNumber, PageOrientation, Paragraph, Table,
@@ -248,4 +249,89 @@ export function makeMixedIndentReport() {
       new Paragraph({ spacing, children: [text("End")] }),
     ],
   }] }));
+}
+
+const scriptFonts = (ascii: string, eastAsia: string) => ({ ascii, hAnsi: ascii, eastAsia });
+const mixedSpacing = { line: 440, lineRule: LineRuleType.EXACT, before: 0, after: 120 };
+const mixedPage = { size: { width: 8400, height: 9800 },
+  margin: { top: 600, bottom: 600, left: 600, right: 600 } };
+
+export function makeScriptFontsReport() {
+  const marker = () => new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } });
+  const row = (label: string, ascii: string, eastAsia: string) => new Paragraph({
+    spacing: mixedSpacing, children: [
+      new TextRun({ text: label, size: 24, color: "1F54AB", font: scriptFonts(ascii, eastAsia) }), marker(),
+      new TextRun({ text: " 끝", size: 24, color: "B71212", font: scriptFonts(ascii, eastAsia) }),
+    ],
+  });
+  const rows = () => [
+    row("일정 확인  WWW MMM WWW MMM", "Courier New", "Nanum Gothic"),
+    row("일정 확인  WWW MMM WWW MMM", "Arial", "Nanum Gothic"),
+    row("일정 확인  WWW MMM WWW MMM", "Times New Roman", "Nanum Myeongjo"),
+    row("검토  initial filing list in italic", "Arial", "Nanum Myeongjo"),
+    row("검토  initial filing list in italic", "Courier New", "Nanum Gothic"),
+  ];
+  return Packer.toBuffer(new Document({ sections: [{
+    properties: { page: mixedPage },
+    children: [...rows(), new Table({ width: { size: 7200, type: WidthType.DXA }, columnWidths: [7200],
+      rows: rows().map(p => new TableRow({ children: [new TableCell({ children: [p] })] })) })],
+  }] }));
+}
+
+export function makeScriptWrapReport() {
+  const narrow = "문서 검토  Fill in the list of file titles in the initial listing before filing.";
+  const wide = "주간 보고  WWW MMM WWW MMM WWW MMM WWW MMM WWW";
+  const children = Array.from({ length: 8 }, (_, index) => {
+    const row = new Paragraph({ spacing: mixedSpacing, children: [
+      new TextRun({ text: index % 2 ? wide : narrow, size: 24, color: "1F54AB",
+        font: scriptFonts("Arial", index % 2 ? "Nanum Myeongjo" : "Nanum Gothic") }),
+    ] });
+    const label = new Paragraph({ spacing: mixedSpacing,
+      children: [new TextRun({ text: "Row " + (index + 1), size: 24, font: "Arial", color: "B71212" })] });
+    return [row, label];
+  }).flat();
+  return Packer.toBuffer(new Document({ sections: [{ properties: { page: mixedPage }, children }] }));
+}
+
+export function makeHangulWidthReport() {
+  const syllables = "가나다라마바사아자차카타파하".repeat(3);
+  const fonts = ["Nanum Gothic", "Nanum Myeongjo", "Apple SD Gothic Neo"];
+  const children = fonts.flatMap((eastAsia, index) => {
+    const fitting = index === 2 ? 34 : 31;
+    return [fitting, fitting + 1].flatMap(count => [
+      new Paragraph({ spacing: mixedSpacing, children: [new TextRun({
+        text: syllables.slice(0, count), size: 24, color: "1F54AB", font: scriptFonts("Arial", eastAsia),
+      })] }),
+      new Paragraph({ spacing: mixedSpacing, children: [new TextRun({
+        text: eastAsia + " " + count, size: 24, color: "B71212", font: "Arial",
+      })] }),
+    ]);
+  });
+  return Packer.toBuffer(new Document({ sections: [{ properties: { page: mixedPage }, children }] }));
+}
+
+/** Use conflicting cached names to detect importers that skip the document's linked theme. */
+export async function makeThemeFontsReport() {
+  const pkg = await JSZip.loadAsync(await makeScriptFontsReport());
+  const read = (name: string) => pkg.file(name)!.async("string");
+  const theme = await read("word/theme/theme1.xml");
+  const updated = theme.replace(/<a:(major|minor)Font>.*?<\/a:\1Font>/gs, (block, kind) => {
+    const major = kind === "major";
+    return block.replace(/<a:latin [^>]*\/>/, '<a:latin typeface="' + (major ? "Courier New" : "Arial") + '"/>')
+      .replace(/<a:font script="Hang" [^>]*\/>/,
+        '<a:font script="Hang" typeface="' + (major ? "Nanum Gothic" : "Nanum Myeongjo") + '"/>');
+  });
+  pkg.file("word/theme/alternate.xml", updated);
+  pkg.remove("word/theme/theme1.xml");
+  for (const part of ["word/_rels/document.xml.rels", "[Content_Types].xml"]) {
+    pkg.file(part, (await read(part)).replace("theme/theme1.xml", "theme/alternate.xml"));
+  }
+  pkg.file("word/settings.xml", (await read("word/settings.xml")).replace("</w:settings>",
+    '<w:themeFontLang w:val="en-US" w:eastAsia="ko-KR"/></w:settings>'));
+  pkg.file("word/document.xml", (await read("word/document.xml")).replace(/<w:rFonts\b[^>]*\/>/g, tag => {
+    const kind = tag.includes('w:ascii="Courier New"') ? "major" : "minor";
+    return '<w:rFonts w:ascii="Times New Roman" w:eastAsia="AppleMyungjo" w:asciiTheme="' + kind +
+      'HAnsi" w:hAnsiTheme="' + kind + 'HAnsi" w:eastAsiaTheme="' + kind + 'EastAsia"/>';
+  }));
+  return pkg.generateAsync({ type: "nodebuffer" });
 }

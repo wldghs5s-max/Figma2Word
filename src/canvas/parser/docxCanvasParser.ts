@@ -20,6 +20,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
+import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThemeFonts.js";
 import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
@@ -59,10 +60,9 @@ function parsePt(valStr?: string): number {
   return num;
 }
 
-interface PartialParagraphStyle extends WordIndent {
+interface PartialParagraphStyle extends WordIndent, WordFonts {
   numId?: string;
   listLevel?: number;
-  fontFamily?: string;
   fontSizePt?: number;
   bold?: boolean;
   italic?: boolean;
@@ -421,26 +421,22 @@ interface WordStyleSheet {
   styles: Map<string, PartialParagraphStyle>;
   tables: WordTableStyles<PartialParagraphStyle & WordBorderProperties & WordCellLayout & { backgroundColor?: string | null }>;
   theme: WordThemeColors;
+  fonts: WordThemeFonts;
   defaultParagraphId?: string;
 }
 
-function parseStylesXml(stylesXml: string, theme: WordThemeColors): WordStyleSheet {
-  const defaults: PartialParagraphStyle = { fontFamily: "Pretendard", fontSizePt: 10, color: "#000000" };
+function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordThemeFonts): WordStyleSheet {
+  const defaults: PartialParagraphStyle = { fontSizePt: 10, color: "#000000" };
   const rawStyles = new Map<string, PartialParagraphStyle & { basedOn?: string }>();
   const tables: WordStyleSheet["tables"] = new WordTableStyles();
-  if (!stylesXml) return { defaults, styles: new Map(), tables, theme };
+  if (!stylesXml) return { defaults, styles: new Map(), tables, theme, fonts };
   let defaultParagraphId: string | undefined;
 
   const extractStyleProps = (block: string): PartialParagraphStyle => {
     const out: PartialParagraphStyle = {};
     const rPr = block.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
     const pPr = block.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
-    const rFonts = rPr.match(/<w:rFonts\b[\s\S]*?>/)?.[0];
-    if (rFonts) {
-      const fa = parseXmlAttributes(rFonts);
-      const ff = fa["w:eastAsia"] || fa["w:ascii"] || fa["w:hAnsi"];
-      if (ff) out.fontFamily = ff;
-    }
+    Object.assign(out, fonts.read(rPr));
     const sz = rPr.match(/<w:sz\b[\s\S]*?>/)?.[0];
     if (sz) {
       const val = parseInt(parseXmlAttributes(sz)["w:val"] || "", 10);
@@ -520,7 +516,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors): WordStyleShe
   const h3 = resolved.get("Heading3");
   if (!h3 || !h3.fontSizePt) resolved.set("Heading3", { ...defaults, bold: true, fontSizePt: 12, ...h3 });
 
-  return { defaults, styles: resolved, tables, theme, defaultParagraphId };
+  return { defaults, styles: resolved, tables, theme, fonts, defaultParagraphId };
 }
 
 interface BodyBlock {
@@ -781,7 +777,10 @@ export class DocxCanvasParser {
       zip.file(stylesPart)?.async("string"), themePart ? zip.file(themePart)?.async("string") : undefined,
       zip.file(settingsPart)?.async("string"),
     ]);
-    const styleSheet = parseStylesXml(stylesXml ?? "", new WordThemeColors(themeXml ?? "", settings ?? ""));
+    const defaultLanguages = wordDefaultLanguages(stylesXml ?? "");
+    const styleSheet = parseStylesXml(stylesXml ?? "",
+      new WordThemeColors(themeXml ?? "", settings ?? ""),
+      new WordThemeFonts(themeXml ?? "", settings ?? "", defaultLanguages.eastAsia));
     const numberingXml = await zip.file(numberingPart)?.async("string") ?? "";
     const numbering = new WordNumbering(numberingXml);
     // Diagnostic Scope Checks (F-14):
@@ -1226,6 +1225,7 @@ export class DocxCanvasParser {
 
     return {
       title: "Extracted Canvas Document",
+      defaultLanguages,
       pageSize: {
         name:
           (Math.abs(docWidthPt - 595.28) < 2 && Math.abs(docHeightPt - 841.89) < 2) ||
@@ -1649,12 +1649,10 @@ export class DocxCanvasParser {
       const runStyle = styleRef && styleSheet.styles.get(parseXmlAttributes(styleRef)["w:val"]);
       const inherited = runStyle ? { ...paragraphStyle, ...runStyle } : paragraphStyle;
 
-      const rFontsMatch = rXml.match(/<w:rFonts\b[\s\S]*?>/);
-      let fontFamily = inherited?.fontFamily || "Pretendard";
-      if (rFontsMatch) {
-        const fAttrs = parseXmlAttributes(rFontsMatch[0]);
-        fontFamily = fAttrs["w:eastAsia"] || fAttrs["w:ascii"] || fAttrs["w:hAnsi"] || fontFamily;
-      }
+      const direct = styleSheet.fonts.read(rXml);
+      const eastAsiaFontFamily = direct.eastAsiaFontFamily ?? inherited.eastAsiaFontFamily;
+      const highAnsiFontFamily = direct.highAnsiFontFamily ?? inherited.highAnsiFontFamily;
+      const fontFamily = direct.fontFamily ?? inherited.fontFamily ?? highAnsiFontFamily ?? eastAsiaFontFamily ?? "Pretendard";
 
       const szMatch = rXml.match(/<w:sz\b[\s\S]*?>/) || rXml.match(/<w:szCs\b[\s\S]*?>/);
       let fontSizePt = inherited?.fontSizePt ?? 10;
@@ -1690,6 +1688,8 @@ export class DocxCanvasParser {
       out.push({
         text,
         fontFamily,
+        eastAsiaFontFamily,
+        highAnsiFontFamily,
         fontSizePt,
         fontWeight: bold ? 700 : 400,
         italic: italic || undefined,
