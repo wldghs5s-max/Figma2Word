@@ -24,7 +24,7 @@ import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThem
 import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
-import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
+import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordRunSlicer,
@@ -1541,6 +1541,9 @@ export class DocxCanvasParser {
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, width, relsMap);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
+      if (parasToProcess.length === 1 && pRuns.some(r => r.listTabWidthPt)) {
+        paragraphIndent = wordIndent(pStyle, undefined, width);
+      }
       const plainLineBox = tag === "rect" && !filled && !stroked && verticalAlign === "top" &&
         pStyle.lineHeightRule === "exact" && !innerPaddingPt?.top && !innerPaddingPt?.bottom;
       if (parasToProcess.length === 1 && (hasPicture || plainLineBox)) {
@@ -1712,6 +1715,8 @@ export class DocxCanvasParser {
     const out: CanvasTextRun[] = [];
     const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
     const runs = Array.from(pXml.matchAll(rRegex)).map((m) => m[0]);
+    const tabSpaces = "    ";
+    let firstTab: { run: number; offset: number } | undefined;
 
     for (const rXml of runs) {
       const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|tab)\b[^>]*>/g;
@@ -1723,7 +1728,8 @@ export class DocxCanvasParser {
         if (tokenMatch[1] !== undefined) {
           text += unescapeXmlEntities(tokenMatch[1]);
         } else if (tokenMatch[0].startsWith("<w:tab")) {
-          text += "    ";
+          firstTab ??= { run: out.length, offset: text.length };
+          text += tabSpaces;
         } else if (!tokenMatch[0].startsWith("<w:t") && !/w:type\s*=\s*["'](?:page|column)["']/i.test(tokenMatch[0])) {
           text += "\n";
         }
@@ -1789,6 +1795,20 @@ export class DocxCanvasParser {
       });
     }
 
+    // Word can split the tab into a separate run or join it with the body.
+    if (firstTab) {
+      const { run, offset } = firstTab;
+      const current = out[run];
+      const prefix = current.text.slice(0, offset);
+      const label = [...out.slice(0, run), { ...current, text: prefix }];
+      const gap = hangingTabGap(pXml, paragraphStyle, label);
+      if (gap !== undefined) {
+        const rest = current.text.slice(offset + tabSpaces.length);
+        if (rest) out.splice(run + 1, 0, { ...current, text: rest });
+        current.text = prefix + " ";
+        current.listTabWidthPt = gap;
+      }
+    }
     return out;
   }
 

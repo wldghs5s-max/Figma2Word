@@ -5,6 +5,7 @@ import {
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 
 async function convert(body: string, styles = "") {
   const section = '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr>';
@@ -456,6 +457,48 @@ it("aligns list labels with a native hanging tab and uses the continuation inden
   expect(props(ids[0])).toContain('<hc:intent value="-7200"');
   expect(props(ids[1])).toContain('<hc:left value="7200"');
   expect(props(ids[1])).toContain('<hc:intent value="0"');
+});
+
+it("keeps the label tab editable at the hanging indent in Word and after reimport", async () => {
+  const pipe = new CanvasPipeline();
+  const { canvasDocument } = await pipe.convertDocxToHwpx(await makeListIndentReport());
+  const docx = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(word.match(/<w:tab\/>/g)).toHaveLength(7);
+  expect(word.match(/<w:tabs><w:tab w:val="left" w:pos="720"\/><\/w:tabs>/g)).toHaveLength(7);
+  const via = await pipe.convertDocxToHwpx(docx);
+  const markers = (doc: typeof canvasDocument) => doc.pages[0].elements.slice(0, 7).map(e => {
+    const run = e.textRuns![0];
+    return [run.text, run.listTabWidthPt, e.paragraphIndent?.firstLinePt];
+  });
+  expect(markers(via.canvasDocument)).toEqual(markers(canvasDocument));
+  const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(section.match(/<hp:tab\b/g)).toHaveLength(7);
+});
+
+it("recognizes a left tab after a label in merged and separate Word runs", async () => {
+  const props = '<w:tabs><w:tab w:pos="1440" w:val="left"/></w:tabs><w:ind w:left="1440" w:hanging="900"/>';
+  const joined = paragraph("2.1</w:t><w:tab/><w:t>Review notes", 0, 0, props);
+  const split = joined.replace("<w:tab/>", "</w:r><w:r><w:tab/></w:r><w:r>");
+  const { pages, xml } = await convert(joined + split);
+  const runs = pages[0].elements.map(e => e.textRuns!);
+  expect(runs.map(r => r.map(t => t.text).join(""))).toEqual(["2.1 Review notes", "2.1 Review notes"]);
+  expect(runs[0][0].listTabWidthPt).toBeGreaterThan(0);
+  expect(runs[1][1].listTabWidthPt).toBe(runs[0][0].listTabWidthPt);
+  expect(runs.every(r => r.at(-1)?.listTabWidthPt === undefined)).toBe(true);
+  expect(xml.match(/<hp:tab\b/g)).toHaveLength(2);
+});
+
+it("leaves unrelated tab stops and tab leaders outside list alignment", async () => {
+  const props = '<w:tabs><w:tab w:pos="720" w:val="left"/></w:tabs><w:ind w:left="720" w:hanging="720"/>';
+  const p = paragraph("X</w:t><w:tab/><w:t>Y", 0, 0, props);
+  const body = [p.replace('w:pos="720"', 'w:pos="600"'), p.replace('w:val="left"', 'w:val="right"'),
+    p.replace('w:pos', 'w:leader="dot" w:pos'), p.replace("</w:tabs>", '<w:tab w:pos="960" w:val="left"/></w:tabs>'),
+    p.replace('w:hanging="720"', 'w:firstLine="0"'), p.replace("X</w:t>", "An unusually long label</w:t>")];
+  const { pages, xml } = await convert(body.join(""));
+  expect(pages[0].elements).toHaveLength(body.length);
+  expect(pages[0].elements.every(e => e.textRuns![0].text.endsWith("    Y"))).toBe(true);
+  expect(xml).not.toMatch(/<hp:tab\b/);
 });
 
 it("keeps the first-line offset on mixed text and picture paragraphs and inside table cells", async () => {

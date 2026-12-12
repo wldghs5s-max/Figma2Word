@@ -35,14 +35,15 @@ function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, 
 }
 
 /** Canvas measures the left margin from the outermost line. Word uses the following lines. */
-function paragraphIndentXml(indent: CanvasElement["paragraphIndent"]) {
+function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], hasListTab: boolean) {
   if (!indent) return "";
   const first = ptToTwip(indent.firstLinePt);
   const left = ptToTwip(indent.leftPt) + Math.max(0, -first);
   const right = ptToTwip(indent.rightPt);
   if (!left && !right && !first) return "";
   const offset = first < 0 ? `w:hanging="${-first}"` : `w:firstLine="${first}"`;
-  return `<w:ind w:left="${left}" w:right="${right}" ${offset}/>`;
+  const stop = hasListTab && first < 0 ? `<w:tabs><w:tab w:val="left" w:pos="${left}"/></w:tabs>` : "";
+  return `${stop}<w:ind w:left="${left}" w:right="${right}" ${offset}/>`;
 }
 
 function cellSpacingXml(layout: CanvasCellParagraph) {
@@ -1442,12 +1443,13 @@ export class DocxCanvasRenderer {
             ? `<w:w w:val="${textScalePct}"/>`
             : "";
 
-        const lines = run.text.split(/\r\n|\r|\n/);
+        const tab = !!run.listTabWidthPt && run.text.endsWith(" ");
+        const lines = (tab ? run.text.slice(0, -1) : run.text).split(/\r\n|\r|\n/);
         const textParts = lines.map((l) => `<w:t xml:space="preserve">${escapeXml(l)}</w:t>`);
         const picture = run.inlinePicture;
         const relationship = picture && imageRelMap.get(picture.imageRef);
         const drawing = picture && relationship ? inlinePictureXml(picture, relationship, nextDrawingId()) : "";
-        const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "");
+        const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "") + (tab ? "<w:tab/>" : "");
 
         return `<w:r>
   <w:rPr>
@@ -1495,10 +1497,11 @@ export class DocxCanvasRenderer {
       const wordWrapXml = isSingleLine ? '<w:wordWrap w:val="0"/>\n              ' : "";
       const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph) => {
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
+        const indent = paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent, runs.some(r => !!r.listTabWidthPt));
         const endMark = layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "";
         return `<w:p>
             <w:pPr>
-              ${wordWrapXml}${paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent)}<w:jc w:val="${align === "justify" ? "both" : align}"/>
+              ${wordWrapXml}${indent}<w:jc w:val="${align === "justify" ? "both" : align}"/>
               ${layout ? cellSpacingXml(layout) : spacingXml}
               <w:contextualSpacing w:val="0"/>
               <w:autoSpaceDE w:val="0"/>

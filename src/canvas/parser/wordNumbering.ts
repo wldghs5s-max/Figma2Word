@@ -1,6 +1,6 @@
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { wordTextWidth } from "./wordTextLayout.js";
-import { wordIndentProperties } from "./wordIndent.js";
+import { wordIndentProperties, type WordIndent } from "./wordIndent.js";
 import type { CanvasTextRun } from "../types.js";
 
 function tagAttributes(xml: string, name: string) {
@@ -73,6 +73,22 @@ export function prependListLabel(runs: CanvasTextRun[], label?: WordListLabel, f
     if (gap > 0) marker.listTabWidthPt = gap;
   }
   runs.unshift(marker);
+}
+
+/** An exported label has one left tab stop at the continuation indent.
+ * Leave ordinary tabs, leaders and ambiguous tab sets to the usual fallback. */
+export function hangingTabGap(xml: string, style: WordIndent, label: CanvasTextRun[]) {
+  const hanging = -(style.firstLineTwips ?? 0);
+  if (hanging <= 0 || (style.leftTwips ?? 0) < hanging) return;
+  const tabs = xml.match(/<w:tabs\b[^>]*>([\s\S]*?)<\/w:tabs>/)?.[1] ?? "";
+  const stops = tabs.match(/<w:tab\b[^>]*>/g);
+  if (stops?.length !== 1) return;
+  const stop = parseXmlAttributes(stops[0]);
+  if (stop["w:val"] !== "left" || Number(stop["w:pos"]) !== style.leftTwips) return;
+  if (stop["w:leader"] && stop["w:leader"] !== "none") return;
+  if (!label.some(r => r.text.trim()) || label.some(r => /[\r\n]/.test(r.text))) return;
+  const gap = hanging / 20 - wordTextWidth(label);
+  if (gap > 0) return gap;
 }
 
 /** Numbering is shared across body blocks, including paragraphs nested in table cells. */
