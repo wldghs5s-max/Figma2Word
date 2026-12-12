@@ -106,3 +106,82 @@ it("positions adjacent fixed lines by their baselines without changing the sourc
   });
   expect(layout).toEqual([[20, 0], [22, 18], [20, 0]]);
 });
+
+// Word moves v-text-anchor to the shape, removes o:title and omits VML
+// defaults on save. Keep the fixture independent of Word and its metadata.
+function savedRect(row: number, anchor: string, stroke = "", textbox = "", shapeId = "s_2_" + row) {
+  return '<w:r><w:pict><v:rect id="' + shapeId + '" o:spid="_x0000_s' + (1200 + row) +
+    '" alt="report_c_' + row + '_0" style="position:absolute;margin-left:30pt;margin-top:' + (30 + row * 90) +
+    'pt;width:5in;height:90pt;v-text-anchor:' + anchor + '" filled="f" ' + stroke + '>' +
+    '<v:textbox ' + textbox + '><w:txbxContent><w:p><w:pPr><w:spacing w:line="440" w:lineRule="exact"/>' +
+    '</w:pPr><w:r><w:t>Edited</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r>';
+}
+
+function savedBoxes(...shapes: string[]) {
+  return new JSZip().file("word/document.xml", "<w:document><w:body><w:p>" + shapes.join("") +
+    "</w:p></w:body></w:document>").generateAsync({ type: "nodebuffer" });
+}
+
+it("reads resaved shape anchors and gives explicit textbox alignment precedence", async () => {
+  const { source, target, section } = await tableRoundtrip(await savedBoxes(
+    savedRect(0, "top"), savedRect(1, "middle"), savedRect(2, "bottom"),
+    savedRect(3, "bottom", "", 'style="v-text-anchor:top"')));
+  for (const table of [source, target]) {
+    expect(table.cells.flat().map(c => c.verticalAlign)).toEqual(["top", "center", "bottom", "top"]);
+  }
+  expect(section).toContain('vertAlign="BOTTOM"');
+});
+
+it("restores omitted VML inset defaults without adding padding to explicit zeros", async () => {
+  const { source, target } = await tableRoundtrip(await savedBoxes(
+    savedRect(0, "top"), savedRect(1, "top", "", 'inset="0,0,0,0"'),
+    savedRect(2, "top", "", 'inset="5.4pt,0,5.4pt,0"')));
+  for (const table of [source, target]) {
+    expect(table.cells.flat().map(c => c.innerPaddingPt)).toEqual([
+      { left: 7.2, top: 3.6, right: 7.2, bottom: 3.6 },
+      { left: 0, top: 0, right: 0, bottom: 0 },
+      { left: 5.4, top: 0, right: 5.4, bottom: 0 },
+    ]);
+  }
+});
+
+it("preserves implicit black and 0.75pt VML outlines as well as colored and disabled borders", async () => {
+  const { source, target } = await tableRoundtrip(await savedBoxes(
+    savedRect(0, "top"), savedRect(1, "top", 'strokeweight=".5pt"'),
+    savedRect(2, "top", 'strokecolor="#00A0B0" strokeweight="2pt"'),
+    savedRect(3, "top", 'stroked="f"')));
+  for (const table of [source, target]) {
+    expect(table.cells.flat().map(c => [c.borderColor, c.borderWidth])).toEqual([
+      ["#000000", 0.75], ["#000000", 0.5], ["#00A0B0", 2], [undefined, 0],
+    ]);
+  }
+});
+
+it("recovers a single exported cell after Word removes its title, without promoting unrelated labels", async () => {
+  const pipeline = new CanvasPipeline();
+  const saved = await pipeline.convertDocxToHwpx(await savedBoxes(savedRect(0, "top")));
+  const cell = saved.canvasDocument.pages[0].elements[0].tableData!.cells[0][0];
+  expect(cell.textRuns[0].text).toBe("Edited");
+  expect(cell.paragraphLayouts?.[0].lineHeightPt).toBe(22);
+  const label = await pipeline.convertDocxToHwpx(await savedBoxes(savedRect(0, "top", "", "", "label")));
+  expect(label.canvasDocument.pages[0].elements[0].tableData).toBeUndefined();
+});
+
+it("reserves the final fixed line's space below the baseline when centering or bottom-aligning a cell", async () => {
+  const pkg = await JSZip.loadAsync(await makeCellAlignmentReport());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const mixed = xml.match(/<w:p>[\s\S]*?<\/w:p>/)![0].replace('w:after="120"', 'w:after="0"');
+  const plain = mixed.replace(/<w:drawing>[\s\S]*?<\/w:drawing>/, "");
+  const row = (alignment: string, content: string) =>
+    '<w:tr><w:trPr><w:trHeight w:val="1500" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    '<w:tcMar><w:bottom w:w="60" w:type="dxa"/></w:tcMar><w:vAlign w:val="' + alignment +
+    '"/></w:tcPr>' + content + '</w:tc></w:tr>';
+  const rows = row("top", mixed) + row("bottom", mixed + mixed) + row("center", plain) +
+    row("bottom", plain.replace('w:lineRule="exact"', 'w:lineRule="atLeast"'));
+  pkg.file("word/document.xml", xml.replace(/<w:tr>[\s\S]*<\/w:tr>/, rows));
+  const { source, target, section } = await tableRoundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+  for (const table of [source, target]) {
+    expect(table.cells.flat().map(c => c.innerPaddingPt?.bottom)).toEqual([3, 3, 3, 3]);
+  }
+  expect([...section.matchAll(/<hp:cellMargin [^>]*bottom="(\d+)"/g)].map(m => +m[1])).toEqual([300, 740, 500, 300]);
+});

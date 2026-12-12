@@ -78,8 +78,11 @@ it("resolves table and conditional cell margins per side and keeps explicit zero
   expect(table.rowHeightsPt).toEqual([26, 35, 23]);
   expect(table.cells.flat().map(c => c.verticalAlign)).toEqual(["bottom", "center", "top"]);
   expect(table.cells.flat().map(c => c.innerPaddingPt?.top)).toEqual([3, 12, 0]);
-  // 18pt exact line on a 10pt run adds 6.4pt of leading in the viewer, independent of the Word insets.
-  expect(xml).toContain('<hp:cellMargin left="1700" right="900" top="940" bottom="500"/>');
+  expect(table.cells.flat().map(c => c.innerPaddingPt?.bottom)).toEqual([5, 5, 5]);
+  // An exact 18pt line on a 10pt run adds 6.4pt above the text and leaves
+  // 1.6pt below it for bottom and center alignment. Source insets stay intact.
+  expect(xml).toContain('<hp:cellMargin left="1700" right="900" top="940" bottom="660"/>');
+  expect(xml).toContain('<hp:cellMargin left="1700" right="900" top="1840" bottom="660"/>');
   expect(xml).toContain('<hp:cellMargin left="0" right="900" top="640" bottom="500"/>');
   expect(xml).toContain('vertAlign="CENTER"');
   expect(xml).toContain('vertAlign="BOTTOM"');

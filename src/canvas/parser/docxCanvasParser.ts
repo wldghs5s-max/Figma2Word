@@ -1310,7 +1310,12 @@ export class DocxCanvasParser {
     const altText = attrs["alt"];
     const titleText = attrs["o:title"];
     const elementId = altText || attrs["id"] || `elem_p${pageIdx}_e${elemIdx}`;
-    const elementName = titleText || attrs["name"] || undefined;
+    // Word keeps the exported shape id and alt text but drops o:title on save.
+    // A cell-like suffix alone isn't enough to promote an isolated label.
+    const savedRect = tag === "rect" && !!attrs["o:spid"];
+    const savedCell = savedRect && /^s_\d+_\d+$/.test(attrs.id ?? "") && altText?.match(cellIdPattern);
+    const elementName = titleText || attrs["name"] ||
+      (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
 
     const zIndex = parseInt(styleMap["z-index"] || "1", 10);
     const strokeDashed =
@@ -1349,11 +1354,13 @@ export class DocxCanvasParser {
     const height = parsePt(styleMap["height"]);
 
     const filled = attrs["filled"] !== "f" && attrs["filled"] !== "false";
-    const stroked = attrs["stroked"] !== "f" && attrs["stroked"] !== "false";
+    const stroked = !/^(?:f|false|0|off)$/i.test(attrs.stroked ?? "");
 
     const fillColor = filled && attrs["fillcolor"] ? attrs["fillcolor"] : undefined;
-    const strokeColor = stroked && attrs["strokecolor"] ? attrs["strokecolor"] : undefined;
-    const strokeWidth = stroked && attrs["strokeweight"] ? parsePt(attrs["strokeweight"]) : undefined;
+    // Word omits the black stroke color and the default 0.75pt weight independently.
+    const strokeColor = stroked ? attrs.strokecolor ?? (savedRect ? "#000000" : undefined) : undefined;
+    const weight = attrs.strokeweight ?? (savedRect ? "0.75pt" : undefined);
+    const strokeWidth = stroked && weight ? parsePt(weight) : undefined;
 
     let cornerRadius: number | undefined;
     if (tag === "roundrect" && attrs["arcsize"]) {
@@ -1495,14 +1502,15 @@ export class DocxCanvasParser {
             bottom: parts[3],
           };
         }
+      } else if (savedRect) {
+        // The omitted VML textbox inset is 0.1in horizontally and 0.05in vertically.
+        innerPaddingPt = { left: 7.2, top: 3.6, right: 7.2, bottom: 3.6 };
       }
-      if (tbAttrs["style"]) {
-        const tbStyle = parseVmlStyle(tbAttrs["style"]);
-        const anchor = tbStyle["v-text-anchor"];
-        if (anchor === "middle") verticalAlign = "center";
-        else if (anchor === "bottom") verticalAlign = "bottom";
-        else if (anchor === "top") verticalAlign = "top";
-      }
+      const tbStyle = parseVmlStyle(tbAttrs.style ?? "");
+      const anchor = (tbStyle["v-text-anchor"] ?? styleMap["v-text-anchor"])?.toLowerCase();
+      if (anchor === "middle") verticalAlign = "center";
+      else if (anchor === "bottom") verticalAlign = "bottom";
+      else if (anchor === "top") verticalAlign = "top";
     }
 
     const align: "left" | "center" | "right" | "justify" = resolveWordAlign(shapeXml) || "left";
@@ -1512,7 +1520,7 @@ export class DocxCanvasParser {
     // Older canvas exports use a single flat label with manual breaks.
     // Preserve those while retaining true cell paragraphs and paragraph marks.
     if (tag === "rect" && cellIdPattern.test(elementId) && paragraphs.length &&
-        (paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
+        (savedCell || paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
           /<w:rPr\b/.test(paragraphs[0].match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1] ?? ""))) {
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
       const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap);

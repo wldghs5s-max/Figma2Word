@@ -45,6 +45,26 @@ function cellSpacing(layouts: CanvasCellParagraph[] | undefined, index: number) 
   };
 }
 
+/** Hancom aligns the bottom of the last glyph or picture. Word aligns the
+ * entire line, including the descent below the picture baseline. */
+function cellTrailingSpace(cell: CanvasTableCell, heightPt: number): number {
+  if (cell.verticalAlign !== "center" && cell.verticalAlign !== "bottom") return 0;
+  const layouts = cell.paragraphLayouts;
+  const last = layouts?.at(-1);
+  if (!layouts || !last?.lineHeightPt || last.singleLineOffsetPt === undefined) return 0;
+  const runs = cell.paragraphs?.at(-1) ?? cell.textRuns;
+  const tallest = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0);
+  const descent = runs.some(r => r.inlinePicture)
+    ? last.lineHeightPt * 0.2 : last.lineHeightPt - last.singleLineOffsetPt - tallest;
+  // Don't enlarge a tight row or estimate the height of unmeasured lines.
+  let room = heightPt - (cell.innerPaddingPt?.top ?? 0) - (cell.innerPaddingPt?.bottom ?? 0);
+  for (const layout of layouts) {
+    if (!layout.lineHeightPt || layout.singleLineOffsetPt === undefined) return 0;
+    room -= layout.spaceBeforePt + layout.lineHeightPt + layout.spaceAfterPt;
+  }
+  return Math.max(0, Math.min(descent, room + last.lineHeightPt - last.singleLineOffsetPt - tallest));
+}
+
 /** The local geometry stays unrotated. Hancom sizes the display box after applying the matrix. */
 function shapeRotation({ w, h, rotation = 0 }: { w: number; h: number; rotation?: number }) {
   const angle = ((rotation % 360) + 360) % 360;
@@ -1920,8 +1940,9 @@ ${paraPrEntries}
         // Leading belongs inside the first line. Do not add it to row height or repeat it on hard breaks.
         const pad = cell.innerPaddingPt ?? {};
         const top = (pad.top ?? 0) + (cell.firstLineLeadingPt ?? 0);
-        const hasPadding = cell.innerPaddingPt !== undefined || top > 0;
-        const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(top)}" bottom="${ptToHwpu(pad.bottom ?? 0)}"/>` : "";
+        const bottom = (pad.bottom ?? 0) + cellTrailingSpace(cell, cellHHwpu / 100);
+        const hasPadding = cell.innerPaddingPt !== undefined || top > 0 || bottom > 0;
+        const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(top)}" bottom="${ptToHwpu(bottom)}"/>` : "";
 
         trCells.push(`    <hp:tc id="${cellId}" name="" header="${isHeader}" hasMargin="${hasPadding ? 1 : 0}" protect="0" editable="1" dirty="0" borderFillIDRef="${cellBorderFillId}">
       <hp:cellAddr colAddr="${c}" rowAddr="${r}"/>
