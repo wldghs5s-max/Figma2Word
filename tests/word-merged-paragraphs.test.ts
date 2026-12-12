@@ -69,6 +69,16 @@ it("retains an empty paragraph and continues list numbering once in the merged c
     const rest = tables[1].cells[0][0];
     expect(rest.paragraphs?.map(p => p.map(r => r.text).join(""))).toEqual(["", "2. South"]);
     expect(rest.paragraphLayouts?.map(p => p.lineHeightPt)).toEqual([20, 20]);
+    const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const cell = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)![32];
+    expect(cell.match(/<hp:t\/>/g)).toHaveLength(1);
+    const styles = [...cell.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)];
+    expect(styles).toHaveLength(2);
+    const style = header.match(/<hh:paraPr\b[\s\S]*?<\/hh:paraPr>/g)!.find(s => s.includes(' id="' + styles[1][1] + '"'));
+    // The new page starts with an empty line. Only South's own leading applies.
+    expect(Number(style!.match(/<hc:prev value="(\d+)"/)![1])).toBe(Math.round(rest.paragraphLayouts![1].singleLineOffsetPt! * 200));
   }
 });
 

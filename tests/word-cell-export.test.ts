@@ -84,12 +84,15 @@ it("keeps plain text and empty paragraphs with exact, minimum and proportional h
   expect(word).toContain('w:line="360" w:lineRule="auto"');
 });
 
-function fixedCellSpacing(header: string, section: string) {
+function cellParagraphStyles(header: string, section: string) {
   const styles = new Map([...header.matchAll(/<hh:paraPr\b[^>]*\bid="(\d+)"[^>]*>([\s\S]*?)<\/hh:paraPr>/g)]
     .map(m => [m[1], m[2]]));
   const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
-  return cells.map(c => [...c.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(m => {
-    const style = styles.get(m[1])!;
+  return cells.map(c => [...c.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(m => styles.get(m[1])!));
+}
+
+function fixedCellSpacing(header: string, section: string) {
+  return cellParagraphStyles(header, section).map(paragraphs => paragraphs.map(style => {
     return [Number(style.match(/<hh:lineSpacing type="FIXED" value="(\d+)"/)![1]) / 200,
       Number(style.match(/<hc:prev value="(-?\d+)"/)![1]) / 200];
   }));
@@ -144,6 +147,75 @@ it("preserves measured zero leading between exact lines shorter and taller than 
     expect(a[0].singleLineOffsetPt).toBe(0);
     expect(b[1].singleLineOffsetPt).toBe(0);
     expect(c[1].wrappedLines).toMatchObject({ count: 2, firstLineLeadingPt: 0 });
+  }
+});
+
+function markHeights(header: string, section: string) {
+  const sizes = new Map([...header.matchAll(/<hh:charPr id="(\d+)" height="(\d+)"/g)].map(m => [m[1], Number(m[2])]));
+  const marks = [...section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t\/><\/hp:run>/g)];
+  return marks.map(m => sizes.get(m[1]));
+}
+
+function cellLine(height: number, mark?: number, rule = "exact") {
+  return '<w:p><w:pPr><w:spacing w:lineRule="' + rule + '" w:line="' + height * 20 + '"/>' +
+    (mark ? '<w:rPr><w:sz w:val="' + mark * 2 + '"/></w:rPr></w:pPr>' :
+      '</w:pPr><w:r><w:rPr><w:sz w:val="26"/></w:rPr><w:t>Text</w:t></w:r>') + "</w:p>";
+}
+
+async function cellRows(...rows: string[]) {
+  const contents = rows.map(content => '<w:tr><w:trPr><w:trHeight w:val="1920" w:hRule="exact"/></w:trPr>' +
+    '<w:tc><w:tcPr><w:vAlign w:val="bottom"/></w:tcPr>' + content + "</w:tc></w:tr>");
+  const xml = "<w:document><w:body><w:tbl>" + contents.join("") + "</w:tbl></w:body></w:document>";
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(input);
+  const via = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  return Promise.all([direct, via].map(async result => {
+    const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    return { header, section };
+  }));
+}
+
+it("keeps empty fixed paragraphs editable and carries the baseline across them in both HWPX routes", async () => {
+  const a = cellLine(16), b = cellLine(26), blank = cellLine(12, 10);
+  const wrapped = b.replace("</w:t>", "</w:t><w:br/><w:t>Next</w:t>");
+  const outputs = await cellRows(a + blank + b, b + blank + a, blank + a + b,
+    a + b + cellLine(12, 20), b + blank + blank + a, wrapped + blank + a);
+  for (const { header, section } of outputs) {
+    expect(fixedCellSpacing(header, section)).toEqual([
+      [[16, 0], [12, 0], [26, 8]],
+      [[26, 0], [12, 0], [16, -8]],
+      [[12, 0], [16, 2.4], [26, 8]],
+      [[16, 0], [26, 8], [12, -18.4]],
+      [[26, 0], [12, 0], [12, 0], [16, -8]],
+      [[26, 0], [26, 0], [12, 0], [16, -8]],
+    ]);
+    expect(markHeights(header, section)).toEqual([1000, 1000, 1000, 2000, 1000, 1000, 1000]);
+  }
+});
+
+it("does not leak a leading mark's size into automatic paragraphs or consecutive hard breaks", async () => {
+  const content = cellLine(12, 20) + cellLine(12, 10, "auto") + cellLine(12, 11, "atLeast") +
+    '<w:p><w:r><w:rPr><w:sz w:val="26"/></w:rPr><w:t>A</w:t><w:br/><w:br/><w:t>B</w:t></w:r></w:p>';
+  for (const { header, section } of await cellRows(content)) {
+    expect(markHeights(header, section)).toEqual([2000, 1000, 1100, 1300]);
+  }
+});
+
+it("keeps percentage spacing on blank lines between fixed text and reserves the trailing mark", async () => {
+  const a = cellLine(16), b = cellLine(26), blank = cellLine(12, 18, "auto");
+  const outputs = await cellRows(a + cellLine(18, 10, "auto") + b, b + cellLine(12, 7.5, "atLeast") + a, a + b + blank);
+  for (const { header, section } of outputs) {
+    const formats = cellParagraphStyles(header, section);
+    expect(formats.map(p => p.map(s => Number(s.match(/<hc:prev value="(-?\d+)"/)![1]) / 200)))
+      .toEqual([[0, 0, 8], [0, 0, -8], [0, 8, -10.4]]);
+    const blanks = [formats[0][1], formats[1][1], formats[2][2]];
+    expect(blanks.map(s => Number(s.match(/<hh:lineSpacing type="PERCENT" value="(\d+)"/)![1])))
+      .toEqual([180, 160, 120]);
+    const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+    expect(cells[2]).toMatch(/<hp:cellMargin\b[^>]*bottom="360"/);
   }
 });
 

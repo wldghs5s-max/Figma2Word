@@ -12,7 +12,6 @@ import {
   CanvasTableData,
   CanvasTableCell,
   CanvasCellLineBox,
-  CanvasCellParagraph,
   CanvasCellBorders,
   CanvasParagraphIndent,
   ptToMm,
@@ -28,21 +27,36 @@ import { inlineParagraphs } from "./inlineParagraphs.js";
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
 
+/** A blank paragraph has just one mark, so its percentage line height is
+ * known without guessing the metrics or wraps of any text. */
+function cellLineHeight(cell: CanvasTableCell, index: number) {
+  const layout = cell.paragraphLayouts?.[index];
+  if (!layout || cell.paragraphs?.[index]?.length !== 0) return layout?.lineHeightPt;
+  const size = layout.fontSizePt ?? 10;
+  if (layout.lineHeightRule === "auto" && layout.lineHeightPct) return size * layout.lineHeightPct / 100;
+  if (layout.lineHeightRule === "atLeast" && layout.lineHeightPt) return Math.max(size * 1.2, layout.lineHeightPt);
+  return layout.lineHeightPt;
+}
+
 /** Hancom advances from the previous baseline. Word positions each baseline
  * inside its own line. A single line can absorb a negative gap, but changing
- * a wrapped paragraph's line height would move all its internal lines. */
-function cellSpacing(layouts: CanvasCellParagraph[] | undefined, offsets: (number | undefined)[], index: number) {
+ * a wrapped paragraph's line height would move all its internal lines.
+ * Keep the exact heights on either side of an empty mark as well. */
+function cellSpacing(cell: CanvasTableCell, offsets: (number | undefined)[], index: number) {
+  const layouts = cell.paragraphLayouts;
   const layout = layouts?.[index];
   const offset = offsets[index];
   const before = layout?.spaceBeforePt ?? 0;
   const height = layout?.lineHeightPt;
-  if (offset === undefined || !height) return { before, height };
+  if (offset === undefined) return { before, height };
   const boundary = before + offset - (offsets[index - 1] ?? offset);
   const next = offsets[index + 1];
   const gap = next === undefined ? 0 : (layouts?.[index + 1]?.spaceBeforePt ?? 0) + next - offset;
+  const keepHeight = (i: number) => layouts?.[i]?.wrappedLines ||
+    cell.paragraphs?.[i]?.length === 0 || cell.paragraphs?.[i + 1]?.length === 0;
   return {
-    before: layouts?.[index - 1]?.wrappedLines ? boundary : Math.max(0, boundary),
-    height: layout?.wrappedLines ? height : height + Math.min(0, gap),
+    before: keepHeight(index - 1) ? boundary : Math.max(0, boundary),
+    height: !height || keepHeight(index) ? height : height + Math.min(0, gap),
   };
 }
 
@@ -53,19 +67,23 @@ function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (nu
   const layouts = cell.paragraphLayouts;
   const last = layouts?.at(-1);
   const offset = offsets.at(-1);
-  if (!layouts || !last?.lineHeightPt || offset === undefined) return 0;
+  if (!layouts || !last || offset === undefined) return 0;
+  const lastHeight = cellLineHeight(cell, layouts.length - 1);
+  if (!lastHeight) return 0;
   const runs = cell.paragraphs?.at(-1) ?? cell.textRuns;
   const finalBox = last.wrappedLines?.boxes?.at(-1);
-  const tallest = finalBox?.heightPt ?? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0);
+  const tallest = finalBox?.heightPt ?? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10),
+    runs.length ? 0 : last.fontSizePt ?? 10);
   const descent = !finalBox && runs.some(r => r.inlinePicture)
-    ? last.lineHeightPt * 0.2 : last.lineHeightPt - offset - tallest;
+    ? lastHeight * 0.2 : lastHeight - offset - tallest;
   // Don't enlarge a tight row or estimate the height of unmeasured lines.
   let room = heightPt - (cell.innerPaddingPt?.top ?? 0) - (cell.innerPaddingPt?.bottom ?? 0);
   for (const [index, layout] of layouts.entries()) {
-    if (!layout.lineHeightPt || offsets[index] === undefined) return 0;
-    room -= layout.spaceBeforePt + layout.lineHeightPt * (layout.wrappedLines?.count ?? 1) + layout.spaceAfterPt;
+    const height = cellLineHeight(cell, index);
+    if (!height || offsets[index] === undefined) return 0;
+    room -= layout.spaceBeforePt + height * (layout.wrappedLines?.count ?? 1) + layout.spaceAfterPt;
   }
-  return Math.max(0, Math.min(descent, room + last.lineHeightPt - offset - tallest));
+  return Math.max(0, Math.min(descent, room + lastHeight - offset - tallest));
 }
 
 /** The local geometry stays unrotated. Hancom sizes the display box after applying the matrix. */
@@ -1846,9 +1864,10 @@ ${paraPrEntries}
     para: CanvasTextRun[], paraId: number | ((index: number, count: number) => number),
     startId: number, getCharPrId: CharacterId,
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string,
-    alignToPicture: boolean, boxes?: CanvasCellLineBox[]
+    alignToPicture: boolean, boxes?: CanvasCellLineBox[], markSize?: number
   ): string[] {
     const lines: string[][] = [[]];
+    const breakStyles: number[] = [];
     // Word puts the bottom of the image on the text baseline. In Hancom,
     // lower the text by the descent (one fifth of an em) on a measured line.
     const lowerText = alignToPicture && para.some(r => r.inlinePicture);
@@ -1865,12 +1884,17 @@ ${paraPrEntries}
       }
       const parts = run.text.split(/\r\n|\r|\n/);
       for (const [i, part] of parts.entries()) {
-        if (i) lines.push([]);
+        if (i) {
+          breakStyles[lines.length - 1] = charId;
+          lines.push([]);
+          breakStyles[lines.length - 1] = charId;
+        }
         if (part) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}"><hp:t>${escapeXml(part)}</hp:t></hp:run>`);
       }
     }
+    const markId = markSize !== undefined ? getCharPrId({ text: "", fontSizePt: markSize }) : 0;
     return lines.map((line, i) => {
-      const content = line.join("") || '<hp:run charPrIDRef="0"><hp:t/></hp:run>';
+      const content = line.join("") || `<hp:run charPrIDRef="${breakStyles[i] ?? markId}"><hp:t/></hp:run>`;
       const id = typeof paraId === "number" ? paraId : paraId(i, lines.length);
       return `<hp:p id="${startId + i}" paraPrIDRef="${id}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${content}</hp:p>`;
     });
@@ -1998,17 +2022,28 @@ ${paraPrEntries}
           if (!hasPicture) return leading;
           return wrappedPictureLeading(para, leading ?? (paragraphs.length === 1 ? cell.firstLineLeadingPt : undefined), layout);
         });
+        // An empty line advances by its own height without resetting the previous
+        // baseline. At the end Hancom counts the mark itself in vertical alignment.
+        for (const [i, para] of paragraphs.entries()) {
+          const layout = cell.paragraphLayouts?.[i];
+          if (para.length || !layout?.lineHeightRule) continue;
+          const height = cellLineHeight(cell, i);
+          if (!height) continue;
+          const previous = i === 0 ? 0 : offsets[i - 1];
+          offsets[i] = i > 0 && i === paragraphs.length - 1 && previous !== undefined
+            ? Math.min(0, height - (layout.fontSizePt ?? 10)) : previous;
+        }
         for (const [index, para] of paragraphs.entries()) {
           const layout = cell.paragraphLayouts?.[index];
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
-          const adjusted = cellSpacing(cell.paragraphLayouts, offsets, index);
+          const adjusted = cellSpacing(cell, offsets, index);
           const maxFs = para.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 10);
           const paraId = (line: number, count: number) => p.getParaPrId(
             layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture,
-            offsets[index] !== undefined, layout?.wrappedLines?.boxes));
+            offsets[index] !== undefined, layout?.wrappedLines?.boxes, para.length ? undefined : layout?.fontSizePt));
         }
 
         const vertAlignAttr =
