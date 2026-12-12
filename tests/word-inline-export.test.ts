@@ -1173,3 +1173,51 @@ it("keeps syllable wrapping on each HWPX paragraph after Word splits the text in
     }
   }
 });
+
+it.each([
+  ["\n입장", "안내"],
+  ["\n\n입장", "안내"],
+  ["입장", "안내\n\n확인"],
+  ["신청\n\n입장", "안내"],
+  ["입장", "안내\n\n\n문의"],
+  [wrappedNote + "\n\n입장", "안내"],
+])("preserves empty lines inside the editable picture paragraph %s / %s", async (before, after) => {
+  const { direct, via, word, hwpx } = await roundtrip(await manualPictureReport(before, after));
+  const expected = before + "#" + after;
+  const lines = expected.split("\n");
+  expect(word.match(/<w:br\b/g)).toHaveLength(lines.length - 1);
+  expect(word.match(/<w:txbxContent>/g)).toHaveLength(2);
+  const box = via.pages[0].elements[0];
+  expect(box.textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")).toBe(expected);
+  expect(box.autoLineSpacingPct).toHaveLength(lines.length);
+  expect(box.autoLineSpacingPct).toEqual(direct.pages[0].elements[0].autoLineSpacingPct);
+  for (const pkg of hwpx) {
+    const xml = await (await JSZip.loadAsync(pkg)).file("Contents/section0.xml")!.async("string");
+    const shape = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+    expect(shape.match(/<hp:p\b/g)).toHaveLength(lines.length);
+    expect(shape.match(/<hp:t\/>/g)).toHaveLength(lines.filter(s => !s).length);
+    expect(shape.match(/<hp:pic\b/g)).toHaveLength(1);
+  }
+});
+
+it("takes the leading blank line's font from its own carriage return", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("입장", " 안내"));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const blank = '<w:r><w:rPr><w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/><w:sz w:val="32"/></w:rPr><w:cr/></w:r>';
+  zip.file("word/document.xml", xml.replace("</w:pPr>", "</w:pPr>" + blank));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    const runs = doc.pages[0].elements[0].textRuns!;
+    expect(runs[0].fontSizePt).toBe(16);
+    expect(doc.pages[0].elements.at(-1)!.bounds.y).toBeCloseTo(30 + 27.666 + 29.295 + 8, 1);
+  }
+  expect(via.pages[0].elements[0].textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")).toBe("\n입장# 안내");
+});
+
+it("keeps the original gaps when a picture paragraph with a blank line spans pages", async () => {
+  const { word, via } = await roundtrip(await manualPictureReport("입장", " 안내\n\n확인\n문의", 240, 2480));
+  expect(via.pages.length).toBeGreaterThan(1);
+  expect(word).not.toMatch(/<w:br\b/);
+  const boxes = via.pages.flatMap(p => p.elements.map(e => e.textRuns!.map(r => r.inlinePicture ? "#" : r.text).join("")));
+  expect(boxes).toEqual(["입장# 안내", "확인", "문의", "Next"]);
+});

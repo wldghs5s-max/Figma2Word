@@ -495,9 +495,12 @@ function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: numbe
     const start = lines[i].start;
     let end = i + 1;
     while (end < lines.length && lines[end].start === lines[end - 1].end) end++;
-    if (start === lines[end - 1].end) return;
-    if (i) measuredRuns.push(...take(lines[i - 1].end, start));
-    const span = take(start, lines[end - 1].end);
+    // An empty line takes its font from the break that ends it. Consume
+    // that break once, preserving its style even beside a wrapped run.
+    const empty = start === lines[end - 1].end;
+    if (empty && end === lines.length) return;
+    if (i && lines[i - 1].start !== lines[i - 1].end) measuredRuns.push(...take(lines[i - 1].end, start));
+    const span = take(start, empty ? lines[end].start : lines[end - 1].end);
     const picture = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
     if (picture) {
       if (end > i + 1) return;

@@ -19,9 +19,11 @@ export function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasEl
     }
     let top = first.bounds.y, bottom = top + first.bounds.height;
     const runs: CanvasTextRun[] = [];
-    for (const part of parts) {
-      if (part !== first && part.inlineRow?.hardBreakBefore) {
-        runs.push({ ...text.textRuns?.[0], text: "\n", listTabWidthPt: undefined });
+    for (const [index, part] of parts.entries()) {
+      if (index && part.inlineRow?.hardBreakBefore) {
+        const previous = parts[index - 1].textRuns?.[0];
+        const style = previous?.text === "" ? previous : text.textRuns?.[0];
+        runs.push({ ...style, text: "\n", listTabWidthPt: undefined });
       }
       top = Math.min(top, part.bounds.y);
       bottom = Math.max(bottom, part.bounds.y + part.bounds.height);

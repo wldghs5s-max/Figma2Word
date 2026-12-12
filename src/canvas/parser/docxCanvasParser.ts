@@ -456,15 +456,32 @@ interface InlineRow {
   index?: number;
   plainLines?: ReturnType<typeof wordTextLines>;
   baseIndent?: CanvasParagraphIndent;
+  emptyRun?: CanvasTextRun;
   manual?: { leading: number; em: number; text: CanvasElement };
 }
 
 /** A wrapped text row continues its hard line. Keep separate boxes if a
  * line is missing or a drawing itself wraps and needs its own spacing. */
-function linkManualRows(rows: InlineRow[]) {
-  if (rows.length < 2 || !rows.some(r => r.plainLines)) return;
+function linkManualRows(rows: InlineRow[], nextId: () => string) {
+  if (rows.length < 2 || !rows.some(r => r.plainLines || r.emptyRun)) return;
+  const box = rows.find(row => row.elements.length)?.elements[0].inlineRow;
+  if (!box) return;
   const lines = [];
   for (const row of rows) {
+    if (row.emptyRun) {
+      const run = row.emptyRun;
+      const empty = [{ start: 0, end: 0, height: row.height }];
+      const metrics = measureWordAutoLines([run], empty, run.lineHeightPct ?? 120, "flow")?.metrics;
+      if (!metrics) return;
+      const text: CanvasElement = {
+        id: nextId(), type: "text", style: {}, zIndex: 0,
+        bounds: { x: box.leftPt, y: 0, width: box.widthPt, height: row.height },
+        textRuns: [run], verticalAlign: "top", textAutoResize: "HEIGHT", paragraphIndent: row.baseIndent,
+        inlineRow: { ...box, firstLineLeadingPt: metrics.firstLeadingPt },
+      };
+      lines.push({ text, leading: metrics.firstLeadingPt, em: run.fontSizePt ?? 10 });
+      continue;
+    }
     const text = row.elements.find(e => e.type === "text");
     if (!text?.autoLineSpacingPct || row.measured || (row.index && !row.plainLines)) return;
     if (row.elements.some(part => !part.inlineRow)) return;
@@ -474,9 +491,11 @@ function linkManualRows(rows: InlineRow[]) {
       : (part.textRuns ?? []).reduce((h, r) => Math.max(h, r.fontSizePt ?? 10), max), 0);
     lines.push({ leading, em, text });
   }
-  const id = rows[0].elements[0].id;
+  // Only materialize empty runs when every row can share a text box.
+  const id = rows[0].elements[0]?.id ?? lines[0].text.id;
   for (const [i, row] of rows.entries()) {
     row.manual = lines[i];
+    if (row.emptyRun) row.elements.push(lines[i].text);
     for (const element of row.elements) element.inlineRow!.id = id;
     if (i && !row.index) row.elements[0].inlineRow!.hardBreakBefore = true;
   }
@@ -1316,12 +1335,15 @@ export class DocxCanvasParser {
             before = 0;
             placedInline = true;
           };
-          const finishRow = (emptyHeight = 0) => {
+          const finishRow = (emptyHeight = 0, breakRun?: CanvasTextRun) => {
             const rows = measureInlineRows(row, spec.margin.left, contentW, pStyle, {
               id: hasInlineVml ? undefined : row[0]?.id, indent, reflow: !!pending, manual: splitLines, emptyHeight,
             });
             for (const line of rows) {
-              if (pending) pending.push(line);
+              if (pending && !line.elements.length && breakRun) {
+                pending.push({ ...line, emptyRun: { ...breakRun, text: "", listTabWidthPt: undefined },
+                  baseIndent: wordTextBox(spec.margin.left, contentW, indent).paragraphIndent });
+              } else if (pending) pending.push(line);
               else {
                 if (ensureVerticalSpace(before + line.height)) before = 0;
                 appendRow(line.elements, line.height);
@@ -1339,7 +1361,7 @@ export class DocxCanvasParser {
           const label = segIdx === 0 ? listLabel : undefined;
           for (const part of this.inlineParts(pStr, pStyle, styleSheet, label, contentW, splitLines, !!pending, indent?.firstLinePt)) {
             if (part.kind === "break") {
-              finishRow(part.height);
+              finishRow(part.height, part.breakRun);
             } else if (part.kind === "text") {
               part.element.id = nextPartId();
               addInline(part.element);
@@ -1371,11 +1393,16 @@ export class DocxCanvasParser {
           }
           finishRow();
           if (pending?.length) {
-            if (splitLines && pStyle.lineHeightRule === "auto") linkManualRows(pending);
             const bottom = spec.height - spec.margin.bottom;
             const printable = bottom - spec.margin.top;
             if (ensureVerticalSpace(before + wordMinimumHeight(pending, printable, pStyle))) before = 0;
             const available = bottom - flowCursorY - before;
+            // Keep the original gaps when pagination could leave an isolated
+            // blank line or require a paragraph mark at the end of a box.
+            if (splitLines && pStyle.lineHeightRule === "auto" &&
+                (!pending.some(r => r.emptyRun) || (!pStyle.keepNext && wordTextHeight(pending) <= available))) {
+              linkManualRows(pending, nextPartId);
+            }
             for (const { first, end } of wordLinePages(pending, available, printable, pStyle.widowControl ?? true)) {
               if (first > 0) flushPage(true);
               setPageSpacing(pending, first, end);
@@ -2009,7 +2036,7 @@ export class DocxCanvasParser {
             line = [];
             trailingBreak = wordLineHeight(run);
             const height = reflow && style.lineHeightRule === "auto" ? emptyWordLineHeight(run) : trailingBreak;
-            yield { kind: "break" as const, height };
+            yield { kind: "break" as const, height, breakRun: run };
           }
           if (text) {
             line.push(pieces.length === 1 ? run : { ...run, text });
