@@ -291,7 +291,8 @@ export interface CanvasElement {
   originalBounds?: CanvasBounds; // Phase 46.1: Exact unclipped geometry in scaled canvas pt
   clipBounds?: CanvasBounds; // Phase 46.1: Active clipping rectangle in scaled canvas pt
   zIndex: number;
-  rotation?: number; // degrees
+  rotation?: number; // clockwise degrees
+  rotationUnit?: "deg"; // absent in older Figma IR, which stored radians
   opacity?: number; // 0.0 ~ 1.0
   style: CanvasStyle;
   
@@ -326,6 +327,15 @@ export interface CanvasElement {
   sourceNodeId?: string;
   sourceNodeType?: string;
   unsupportedProperties?: string[];
+}
+
+export function canvasRotationDegrees(element: CanvasElement): number {
+  const angle = element.rotation ?? 0;
+  if (!Number.isFinite(angle)) return 0;
+  if (!element.rotationUnit && element.sourceNodeType && Math.abs(angle) <= 2 * Math.PI + 0.01) {
+    return -angle * 180 / Math.PI;
+  }
+  return angle;
 }
 
 export interface CanvasVectorSubpath {

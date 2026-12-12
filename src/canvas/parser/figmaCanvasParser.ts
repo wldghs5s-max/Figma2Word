@@ -1193,6 +1193,19 @@ export class FigmaCanvasParser {
 
         // Helper to push element while preserving exact original geometry & clip bounds (Phase 46.1)
         const pushElement = (elem: CanvasElement) => {
+          if (elem.rotation && !elem.rotationUnit) {
+            const angle = elem.rotation;
+            elem.rotation = Math.abs(angle) <= Math.PI * 2 + 0.01 ? -angle * 180 / Math.PI : angle;
+            elem.rotationUnit = "deg";
+            // The absolute box encloses the rotated shape. Figma's local size is unrotated.
+            if (child.size && child.size.x > 0 && child.size.y > 0 && !isPartiallyClipped &&
+                (elem.type === "card" || elem.type === "oval" || elem.type === "image")) {
+              const width = child.size.x * scaleX, height = child.size.y * scaleY;
+              elem.bounds = {
+                x: origXPt + (origWPt - width) / 2, y: origYPt + (origHPt - height) / 2, width, height,
+              };
+            }
+          }
           if (!elem.originalBounds) {
             elem.originalBounds = origBounds;
           }
@@ -1324,6 +1337,7 @@ export class FigmaCanvasParser {
             bounds: { x: xPt, y: yPt, width: wPt, height: hPt },
             zIndex: currentZIndex++,
             rotation: elemRotation,
+            ...(affineAnalysis?.rotationDegrees !== undefined && { rotationUnit: "deg" as const }),
             opacity: finalElemOpacity,
             style: this.extractStyle(child, scaleX),
             imageRef: resId,

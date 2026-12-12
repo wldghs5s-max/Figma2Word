@@ -64,6 +64,7 @@ export interface FigmaNode {
   visible?: boolean;
   children?: FigmaNode[];
   absoluteBoundingBox?: FigmaBoundingBox;
+  size?: { x: number; y: number };
   rotation?: number;
   fills?: FigmaPaint[];
   strokes?: FigmaPaint[];

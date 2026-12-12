@@ -11,6 +11,7 @@ import {
   CanvasTableCell,
   CanvasBounds,
   CanvasGradient,
+  canvasRotationDegrees,
   ptToHwpu,
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
@@ -18,6 +19,27 @@ import { multiStopTexture } from "./gradientTexture.js";
 
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
+
+/** The local geometry stays unrotated. Hancom sizes the display box after applying the matrix. */
+function shapeRotation({ w, h, rotation = 0 }: { w: number; h: number; rotation?: number }) {
+  const angle = ((rotation % 360) + 360) % 360;
+  const radians = angle * Math.PI / 180;
+  const cos = Number(Math.cos(radians).toFixed(10));
+  const sin = Number(Math.sin(radians).toFixed(10));
+  const cx = w / 2, cy = h / 2;
+  const dx = Math.round(cx - cx * cos + cy * sin);
+  const dy = Math.round(cy - cx * sin - cy * cos);
+  return {
+    width: Math.round(w * Math.abs(cos) + h * Math.abs(sin)),
+    height: Math.round(h * Math.abs(cos) + w * Math.abs(sin)),
+    xml: `<hp:rotationInfo angle="${Math.round(angle) % 360}" centerX="${Math.round(cx)}" centerY="${Math.round(cy)}" rotateimage="1"/>
+  <hp:renderingInfo>
+    <hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
+    <hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
+    <hc:rotMatrix e1="${cos}" e2="${-sin}" e3="${dx}" e4="${sin}" e5="${cos}" e6="${dy}"/>
+  </hp:renderingInfo>`,
+  };
+}
 
 export interface HwpxCanvasRendererOptions {
   creator?: string;
@@ -940,6 +962,7 @@ ${paraPrEntries}
     const wHwpu = Math.max(100, ptToHwpu(elem.bounds.width));
     const hHwpu = Math.max(100, ptToHwpu(elem.bounds.height));
     const zOrder = elem.zIndex;
+    const rotation = canvasRotationDegrees(elem);
 
     const renderPicture = (picture: NonNullable<CanvasTextRun["inlinePicture"]>): string => {
       const image = imageBinMap.get(picture.imageRef);
@@ -1072,6 +1095,7 @@ ${paraPrEntries}
         return [
           this.renderPicXml({
             id: picId,
+            rotation,
             zOrder,
             x: picX,
             y: picY,
@@ -1212,9 +1236,12 @@ ${paraPrEntries}
       const marginT = elem.innerPaddingPt?.top ? ptToHwpu(elem.innerPaddingPt.top) : 0;
       const marginB = elem.innerPaddingPt?.bottom ? ptToHwpu(elem.innerPaddingPt.bottom) : 0;
 
+      // Hancom keeps shape text upright. Vertical writing turns Latin glyphs clockwise.
+      const textDirection = ((rotation % 360) + 360) % 360 === 90 &&
+        elem.textRuns.every(run => !run.inlinePicture && /^[\x20-\x7e]*$/.test(run.text)) ? "VERTICAL" : "HORIZONTAL";
       drawTextPart = `
   <hp:drawText lastWidth="${shapeW}" name="${drawName}" editable="1">
-    <hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="${vertAlignAttr}" linkListIDRef="0" linkListNextIDRef="0" textWidth="${shapeW}" textHeight="0" hasTextRef="0" hasNumRef="0">
+    <hp:subList id="" textDirection="${textDirection}" lineWrap="BREAK" vertAlign="${vertAlignAttr}" linkListIDRef="0" linkListNextIDRef="0" textWidth="${shapeW}" textHeight="0" hasTextRef="0" hasNumRef="0">
       ${parasXml.join("\n      ")}
     </hp:subList>
     <hp:textMargin left="${marginL}" right="${marginR}" top="${marginT}" bottom="${marginB}"/>
@@ -1327,6 +1354,7 @@ ${paraPrEntries}
           renderedShapes.push(
             this.renderPolygonXml({
               id: polyId,
+              rotation,
               zOrder,
               x: xHwpu,
               y: yHwpu,
@@ -1383,6 +1411,7 @@ ${paraPrEntries}
       return [
         this.renderOvalXml({
           id: ovalId,
+          rotation,
           zOrder,
           x: xHwpu,
           y: yHwpu,
@@ -1410,6 +1439,7 @@ ${paraPrEntries}
     return [
       this.renderRectXml({
         id: rectId,
+        rotation,
         zOrder,
         x: xHwpu,
         y: yHwpu,
@@ -1434,6 +1464,7 @@ ${paraPrEntries}
    */
   private renderRectXml(p: {
     id: number;
+    rotation?: number;
     zOrder: number;
     x: number;
     y: number;
@@ -1451,6 +1482,7 @@ ${paraPrEntries}
     drawTextXml?: string;
     shadow?: CanvasShadow;
   }): string {
+    const transform = shapeRotation(p);
     const rawColor = p.lineColorHex || p.colorHex || "000000";
     const rawWidth = p.lineWidth || p.width || "0";
     const rawStyle = p.lineStyle || p.style || "NONE";
@@ -1478,12 +1510,7 @@ ${paraPrEntries}
   <hp:orgSz width="${p.w}" height="${p.h}"/>
   <hp:curSz width="${p.w}" height="${p.h}"/>
   <hp:flip horizontal="0" vertical="0"/>
-  <hp:rotationInfo angle="0" centerX="${Math.round(p.w / 2)}" centerY="${Math.round(p.h / 2)}" rotateimage="1"/>
-  <hp:renderingInfo>
-    <hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-  </hp:renderingInfo>
+  ${transform.xml}
   <hp:lineShape color="#${cleanLineColor}" width="${safeWidth}" style="${safeStyle}" endCap="FLAT" headStyle="NORMAL" tailStyle="NORMAL" headfill="0" tailfill="0" headSz="SMALL_SMALL" tailSz="SMALL_SMALL" outlineStyle="NORMAL" alpha="0"/>
   ${fillBrush}${drawText}
   ${shadowXml}
@@ -1491,7 +1518,7 @@ ${paraPrEntries}
   <hc:pt1 x="${p.w}" y="0"/>
   <hc:pt2 x="${p.w}" y="${p.h}"/>
   <hc:pt3 x="0" y="${p.h}"/>
-  <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
+  <hp:sz width="${transform.width}" height="${transform.height}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
   <hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>
 </hp:rect>`;
@@ -1502,6 +1529,7 @@ ${paraPrEntries}
    */
   private renderOvalXml(p: {
     id: number;
+    rotation?: number;
     zOrder: number;
     x: number;
     y: number;
@@ -1514,6 +1542,7 @@ ${paraPrEntries}
     drawTextXml: string;
     shadow?: CanvasShadow;
   }): string {
+    const transform = shapeRotation(p);
     const cx = Math.round(p.w / 2);
     const cy = Math.round(p.h / 2);
 
@@ -1532,12 +1561,7 @@ ${paraPrEntries}
   <hp:orgSz width="${p.w}" height="${p.h}"/>
   <hp:curSz width="${p.w}" height="${p.h}"/>
   <hp:flip horizontal="0" vertical="0"/>
-  <hp:rotationInfo angle="0" centerX="${cx}" centerY="${cy}" rotateimage="1"/>
-  <hp:renderingInfo>
-    <hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-  </hp:renderingInfo>
+  ${transform.xml}
   <hp:lineShape color="#${safeColor}" width="${safeWidth}" style="${safeStyle}" endCap="FLAT" headStyle="NORMAL" tailStyle="NORMAL" headfill="0" tailfill="0" headSz="SMALL_SMALL" tailSz="SMALL_SMALL" outlineStyle="NORMAL" alpha="0"/>
   ${p.fillBrushXml}${p.drawTextXml}
   ${shadowXml}
@@ -1548,7 +1572,7 @@ ${paraPrEntries}
   <hc:end1 x="${p.w}" y="${cy}"/>
   <hc:start2 x="${p.w}" y="${cy}"/>
   <hc:end2 x="${p.w}" y="${cy}"/>
-  <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
+  <hp:sz width="${transform.width}" height="${transform.height}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
   <hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>
 </hp:ellipse>`;
@@ -1610,6 +1634,7 @@ ${paraPrEntries}
    */
   private renderPolygonXml(p: {
     id: number;
+    rotation?: number;
     zOrder: number;
     x: number;
     y: number;
@@ -1622,6 +1647,7 @@ ${paraPrEntries}
     fillBrushXml: string;
     drawTextXml: string;
   }): string {
+    const transform = shapeRotation(p);
     const safeColor = cleanHex(p.colorHex, "000000");
     const safeWidth = /^\d+$/.test(String(p.width).trim()) ? String(p.width).trim() : "0";
     const safeStyle = ["NONE", "SOLID", "DASH", "DOT", "DASH_DOT", "DASH_DOT_DOT"].includes(p.style)
@@ -1644,17 +1670,12 @@ ${paraPrEntries}
   <hp:orgSz width="${p.w}" height="${p.h}"/>
   <hp:curSz width="${p.w}" height="${p.h}"/>
   <hp:flip horizontal="0" vertical="0"/>
-  <hp:rotationInfo angle="0" centerX="${Math.round(p.w / 2)}" centerY="${Math.round(p.h / 2)}" rotateimage="1"/>
-  <hp:renderingInfo>
-    <hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-  </hp:renderingInfo>
+  ${transform.xml}
   <hp:lineShape color="#${safeColor}" width="${safeWidth}" style="${safeStyle}" endCap="FLAT" headStyle="NORMAL" tailStyle="NORMAL" headfill="0" tailfill="0" headSz="SMALL_SMALL" tailSz="SMALL_SMALL" outlineStyle="NORMAL" alpha="0"/>
   ${p.fillBrushXml}${p.drawTextXml}
   <hp:shadow type="NONE" color="#B2B2B2" offsetX="0" offsetY="0" alpha="0"/>
   ${ptXml}
-  <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
+  <hp:sz width="${transform.width}" height="${transform.height}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
   <hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>
 </hp:polygon>`;
@@ -1665,6 +1686,7 @@ ${paraPrEntries}
    */
   private renderPicXml(p: {
     id: number;
+    rotation?: number;
     inline?: boolean;
     zOrder: number;
     x: number;
@@ -1683,6 +1705,7 @@ ${paraPrEntries}
     strokeWidth?: string;
     strokeStyle?: string;
   }): string {
+    const transform = shapeRotation(p);
     const safeStrokeColor = cleanHex(p.strokeColorHex, "000000");
     const safeStrokeWidth = /^\d+$/.test(String(p.strokeWidth).trim()) ? String(p.strokeWidth).trim() : "0";
     const safeStrokeStyle = ["NONE", "SOLID", "DASH", "DOT", "DASH_DOT", "DASH_DOT_DOT"].includes(p.strokeStyle || "")
@@ -1698,12 +1721,7 @@ ${paraPrEntries}
   <hp:orgSz width="${p.w}" height="${p.h}"/>
   <hp:curSz width="${p.w}" height="${p.h}"/>
   <hp:flip horizontal="0" vertical="0"/>
-  <hp:rotationInfo angle="0" centerX="${Math.round(p.w / 2)}" centerY="${Math.round(p.h / 2)}" rotateimage="1"/>
-  <hp:renderingInfo>
-    <hc:transMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:scaMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-    <hc:rotMatrix e1="1" e2="0" e3="0" e4="0" e5="1" e6="0"/>
-  </hp:renderingInfo>
+  ${transform.xml}
   <hp:lineShape color="#${safeStrokeColor}" width="${safeStrokeWidth}" style="${safeStrokeStyle}" endCap="FLAT" headStyle="NORMAL" tailStyle="NORMAL" headfill="0" tailfill="0" headSz="SMALL_SMALL" tailSz="SMALL_SMALL" outlineStyle="NORMAL" alpha="0"/>
   <hp:imgRect>
     <hc:pt0 x="0" y="0"/>
@@ -1717,7 +1735,7 @@ ${paraPrEntries}
   <hc:img binaryItemIDRef="${p.binId}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/>
   <hp:effects/>
   ${shadowXml}
-  <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
+  <hp:sz width="${transform.width}" height="${transform.height}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
   <hp:pos treatAsChar="${p.inline ? 1 : 0}" affectLSpacing="${p.inline ? 1 : 0}" flowWithText="${p.inline ? 1 : 0}" allowOverlap="${p.inline ? 0 : 1}" holdAnchorAndSO="1" vertRelTo="${p.inline ? "PARA" : "PAPER"}" horzRelTo="${p.inline ? "PARA" : "PAPER"}" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>
 </hp:pic>`;

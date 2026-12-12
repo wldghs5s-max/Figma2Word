@@ -7,6 +7,7 @@ import {
   CanvasTextRun,
   CanvasResource,
   CanvasBounds,
+  canvasRotationDegrees,
   ptToTwip,
 } from "../types.js";
 
@@ -760,14 +761,7 @@ export class DocxCanvasRenderer {
     const { x, y, width, height } = elem.bounds;
     const z = elem.zIndex;
 
-    let rotDeg = 0;
-    if (typeof elem.rotation === "number" && elem.rotation !== 0) {
-      // If rotation is in radians (<= 2*PI) vs degrees, only apply to non-line elements
-      rotDeg =
-        Math.abs(elem.rotation) <= Math.PI * 2 + 0.01 && Math.abs(elem.rotation) < 6.5
-          ? (-elem.rotation * 180) / Math.PI
-          : elem.rotation;
-    }
+    const rotDeg = canvasRotationDegrees(elem);
     const rotStyle =
       elem.type !== "line" && Math.abs(rotDeg) > 0.1
         ? `;rotation:${rotDeg.toFixed(2)}`
