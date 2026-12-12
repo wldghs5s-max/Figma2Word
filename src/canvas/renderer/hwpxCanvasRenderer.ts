@@ -222,6 +222,7 @@ interface CharPrKey {
   underline: boolean;
   strike: boolean;
   letterSpacingPct: number;
+  hangulRatio: number;
 }
 
 
@@ -608,8 +609,9 @@ export class HwpxCanvasRenderer {
         underline: !!run.underline,
         strike: !!run.strike,
         letterSpacingPct,
+        hangulRatio: run.hwpxHangulRatioPct ?? 100,
       };
-      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}_${key.offsetPct}_${key.useKerning}`;
+      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}_${key.offsetPct}_${key.useKerning}_${key.hangulRatio}`;
       if (charPrRegistry.has(serialized)) {
         return charPrRegistry.get(serialized)!;
       }
@@ -870,7 +872,7 @@ ${items}
         : "";
       charPrEntries += `\n    <hh:charPr id="${id}" height="${heightHwpu}" textColor="#${key.colorHex}" shadeColor="none" useFontSpace="1" useKerning="${key.useKerning ? 1 : 0}" symMark="NONE" borderFillIDRef="1">
       <hh:fontRef hangul="${key.eastAsiaId}" latin="${key.fontId}" hanja="${key.eastAsiaId}" japanese="${key.eastAsiaId}" other="${key.highAnsiId}" symbol="${key.highAnsiId}" user="${key.fontId}"/>
-      <hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
+      <hh:ratio hangul="${key.hangulRatio}" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
       <hh:spacing hangul="${ls}" latin="${ls}" hanja="${ls}" japanese="${ls}" other="${ls}" symbol="${ls}" user="${ls}"/>
       <hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
       <hh:offset hangul="${offset}" latin="${offset}" hanja="${offset}" japanese="${offset}" other="${offset}" symbol="${offset}" user="${offset}"/>${emphasisXml}${underlineXml}${strikeXml}

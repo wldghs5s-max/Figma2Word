@@ -183,6 +183,153 @@ async function automaticTable() {
   return new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
 }
 
+async function mixedSizes(spans: Array<[number, string, string?]>, cell = false, spacing = 240, width = 360) {
+  const runs = spans.map(([pt, text, face = "맑은 고딕"]) =>
+    '<w:r><w:rPr><w:rFonts w:ascii="' + face + '" w:eastAsia="' + face + '"/><w:sz w:val="' + pt * 2 +
+    '"/></w:rPr><w:t>' + text.replaceAll("\n", "</w:t><w:br/><w:t>") + "</w:t></w:r>").join("");
+  const p = '<w:p><w:pPr><w:spacing w:lineRule="auto" w:line="' + spacing + '"/></w:pPr>' + runs + '</w:p>';
+  const body = cell ? "<w:tbl><w:tr><w:tc>" + p + "</w:tc></w:tr></w:tbl>" : p;
+  const xml = "<w:document><w:body>" + body +
+    '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="440"/></w:pPr><w:r><w:t>End</w:t></w:r></w:p>' +
+    '<w:sectPr><w:pgSz w:w="' + (width + 60) * 20 + '" w:h="9800"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>';
+  const direct = await convert(await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" }));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  return [direct, await convert(docx)];
+}
+
+it("preserves the spelling of the Word family when its localized line pitch differs", async () => {
+  const pkg = await JSZip.loadAsync(await automaticTable());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g)!;
+  const english = rows[5].replace("나눔명조", "Nanum Myeongjo");
+  pkg.file("word/document.xml", xml.replace(rows.join(""), rows[5] + english));
+  const direct = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(word).toContain('w:eastAsia="나눔명조"');
+  for (const { pages } of [direct, await convert(docx)]) {
+    const grid = pages[0].elements[0].tableData!;
+    expect(grid.rowHeightsPt![0]).toBeCloseTo(22.53, 1);
+    expect(grid.rowHeightsPt![1]).toBeCloseTo(25.92, 1);
+    expect(grid.cells.map(row => row[0].paragraphLayouts![0].autoLines?.metrics?.spacingPct)).toEqual([[173], [199]]);
+  }
+});
+
+it("accounts for changing leading when the next automatic line has larger text", async () => {
+  for (const { pages } of await mixedSizes([[10, "보고\n"], [17, "확인"]], true)) {
+    const grid = pages[0].elements[0].tableData!;
+    expect(grid.rowHeightsPt![0]).toBeCloseTo(46.686, 1);
+    expect(grid.cells[0][0].paragraphLayouts![0].autoLines?.metrics?.spacingPct).toEqual([198, 173]);
+  }
+});
+
+it("uses the largest text on each automatic line for mixed-size body paragraphs", async () => {
+  const results = await mixedSizes([[12, "문"], [16, "서\n"], [12, "확"], [9, "인"]]);
+  for (const { pages } of results) {
+    const [body, end] = pages[0].elements;
+    expect(end.bounds.y - body.bounds.y).toBeCloseTo(48.415, 1);
+    expect(body.firstLineLeadingPt).toBeCloseTo(5.833);
+    expect(body.textRuns!.map(r => r.text).join("")).toBe("문서\n확인");
+    expect(body.textRuns!.map(r => r.fontSizePt)).toEqual([12, 16, 12, 9]);
+    expect(body.textRuns!.every(r => r.lineHeightPct === 120)).toBe(true);
+  }
+});
+
+it("uses the size of the intervening break in a mixed-size automatic table cell", async () => {
+  const results = await mixedSizes([[13, "보"], [17, "고\n"], [13, "\n보"], [17, "고"]], true);
+  for (const { pages, header, section } of results) {
+    const grid = pages[0].elements[0].tableData!;
+    const layout = grid.cells[0][0].paragraphLayouts![0].autoLines;
+    // The second break is 13pt. The visible lines on either side are 17pt.
+    expect(grid.rowHeightsPt![0]).toBeCloseTo(81.268, 1);
+    expect(layout?.metrics?.totalHeightPt).toBeCloseTo(81.268);
+    expect(layout?.metrics?.lastTrailingPt).toBeCloseTo(6.197);
+    const blank = section.match(/<hp:run charPrIDRef="(\d+)"><hp:t\/><\/hp:run>/)![1];
+    expect(header).toContain('<hh:charPr id="' + blank + '" height="1300"');
+  }
+});
+
+it("measures the font and size of each run together on a multilingual line", async () => {
+  for (const { pages } of await mixedSizes([[10, "문서"], [16, "Memo", "Arial"]])) {
+    const [body, end] = pages[0].elements;
+    // Arial supplies the ascent and Malgun Gothic supplies the descent.
+    expect(end.bounds.y - body.bounds.y).toBeCloseTo(19.42, 1);
+    expect(body.autoLineSpacingPct).toEqual([121]);
+  }
+});
+
+it("combines the ascent and descent of different fonts in an automatic table cell", async () => {
+  for (const { pages } of await mixedSizes([[10, "보"], [16, "Hi", "Arial"]], true)) {
+    const grid = pages[0].elements[0].tableData!;
+    const metrics = grid.cells[0][0].paragraphLayouts![0].autoLines?.metrics;
+    expect(grid.rowHeightsPt![0]).toBeCloseTo(19.42, 1);
+    expect(metrics?.firstLeadingPt).toBeCloseTo(1.199);
+    expect(metrics?.lastTrailingPt).toBeCloseTo(2.22, 1);
+  }
+});
+
+it("keeps a line's measured height independent of font sizes after a hard break", async () => {
+  const pair: Array<[number, string, string]> = [[13, "첫", "맑은 고딕"], [13, "줄", "Apple SD Gothic Neo"]];
+  const [alone] = await mixedSizes(pair);
+  const [more] = await mixedSizes([...pair, [13, "\n"], [17, "끝"]]);
+  expect(more.pages[0].elements[0].bounds.height - alone.pages[0].elements[0].bounds.height).toBeCloseTo(29.395, 1);
+});
+
+it("uses the largest em as the HWPX reference when the smaller font has the greater ascent", async () => {
+  const text: Array<[number, string, string]> = [[12, "보", "맑은 고딕"], [16, "Hi", "Times New Roman"]];
+  for (const { pages } of await mixedSizes(text)) {
+    const body = pages[0].elements[0];
+    expect(body.bounds.height).toBeCloseTo(20.75, 1);
+    expect(body.firstLineLeadingPt).toBeCloseTo(1.2, 1);
+  }
+  for (const { pages } of await mixedSizes(text, true)) {
+    const grid = pages[0].elements[0].tableData!;
+    expect(grid.cells[0][0].paragraphLayouts![0].autoLines?.metrics?.firstLeadingPt).toBeCloseTo(1.2, 1);
+  }
+});
+
+it("keeps a mixed-size soft wrap editable and uses the smaller last line in the total", async () => {
+  const results = await mixedSizes([[17, "가".repeat(20)], [10, "나".repeat(3)]]);
+  for (const { pages, section } of results) {
+    const [body, end] = pages[0].elements;
+    expect(end.bounds.y - body.bounds.y).toBeCloseTo(46.686, 1);
+    expect(body.bounds.width).toBeCloseTo(360);
+    expect(body.autoLineSpacingPct).toHaveLength(1);
+    expect(body.textRuns!.map(r => r.text).join("")).toBe("가".repeat(20) + "나나나");
+    expect(section).toContain("<hp:t>나나나</hp:t>");
+  }
+});
+
+it("paginates mixed-size automatic lines without carrying leading across the page break", async () => {
+  const lines = Array.from({ length: 20 }, (_, i) => "문단 " + (i + 1));
+  const spans = lines.map((line, i): [number, string] => [i % 2 ? 17 : 10, line + (i < 19 ? "\n" : "")]);
+  for (const { pages } of await mixedSizes(spans)) {
+    expect(pages).toHaveLength(2);
+    for (const [i, page] of pages.entries()) {
+      const body = page.elements[0];
+      const part = i ? lines.slice(18) : lines.slice(0, 18);
+      expect(body.textRuns!.map(run => run.text).join("")).toBe(part.join("\n"));
+      expect(body.firstLineLeadingPt).toBeCloseTo(3.646, 1);
+      expect(body.bounds.height).toBeCloseTo(i ? 46.686 : 420.172, 1);
+      expect(body.autoLineSpacingPct).toHaveLength(part.length);
+      expect(body.autoLineSpacingPct!.at(-1)).toBe(173);
+    }
+  }
+});
+
+it("restores the measured Hangul advance only for soft-wrapped Malgun Gothic", async () => {
+  const spans: Array<[number, string]> = [[10, "가".repeat(35)], [17, "나다라"]];
+  for (const { header, pages } of await mixedSizes(spans)) {
+    const body = pages[0].elements[0];
+    expect(body.textRuns!.map(r => r.text).join("")).toBe("가".repeat(35) + "나다라");
+    expect(header).toContain('<hh:ratio hangul="103" latin="100"');
+  }
+  for (const { header } of await mixedSizes([[10, "가\n"], [17, "나다라"]])) {
+    expect(header).not.toContain('<hh:ratio hangul="103"');
+  }
+});
+
 it("distinguishes explicit Malgun Gothic from fallback glyphs across localized Word names", async () => {
   for (const face of ["맑은 고딕", "Malgun Gothic", "MalgunGothic"]) {
     const direct = await convert(await automaticBody(["보고", "업무 Memo"], face, 320));
@@ -255,7 +402,7 @@ it("measures automatic cell lines with the font actually used on each line", asy
   const { pages } = await convert(await automaticTable());
   const table = pages[0].elements[0].tableData!;
   // An empty manual line in the mixed run uses the Latin slot.
-  const expected = [40.56, 27.04, 56.16, 15.6, 25.91, 25.92, 20.55, 20];
+  const expected = [40.56, 27.04, 56.16, 15.6, 25.91, 22.53, 20.55, 20];
   expect(table.rowHeightsPt).toHaveLength(expected.length);
   table.rowHeightsPt!.forEach((height, i) => expect(height).toBeCloseTo(expected[i], 1));
   expect(table.cells[1][0].paragraphLayouts![0].lineHeightPct).toBe(160);
@@ -272,7 +419,7 @@ it("exports font-specific spacing to both HWPX routes while retaining Word line 
     const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
     const values = cells.map(c => [...c.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)]
       .map(m => Number(styles.get(m[1])!.match(/<hh:lineSpacing type="\w+" value="(\d+)"/)![1])));
-    expect(values).toEqual([[156, 156], [208], [156, 120, 156], [120], [199], [199], [158], [4000]]);
+    expect(values).toEqual([[156, 156], [208], [156, 120, 156], [120], [199], [173], [158], [4000]]);
     expect(cells[0]).toMatch(/<hp:cellMargin\b[^>]*top="364"/);
   }
 });

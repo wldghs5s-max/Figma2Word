@@ -234,6 +234,8 @@ export interface CanvasTextRun {
   lineHeightRule?: "exact" | "atLeast" | "auto";
   lineHeightPct?: number;
   letterSpacingPt?: number;
+  /** Horizontal Hangul scale for measured Word soft wraps in HWPX. */
+  hwpxHangulRatioPct?: number;
 }
 
 export interface CanvasBorder {
@@ -267,7 +269,7 @@ export interface CanvasCellParagraph {
   singleLineOffsetPt?: number;
   /** Measured multi-line paragraph with exact spacing. Soft wraps stay editable. */
   wrappedLines?: { count: number; firstLineLeadingPt: number; boxes?: CanvasCellLineBox[] };
-  /** Uniform-size text with automatic spacing. heightPt is the last line's pitch. */
+  /** Text with automatic spacing. heightPt is the last line's pitch. */
   autoLines?: {
     count: number;
     heightPt: number;

@@ -1,5 +1,5 @@
 import type { CanvasCellParagraph, CanvasTextRun } from "../types.js";
-import { hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontLineEm } from "../utils/scriptFonts.js";
+import { hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontMetrics } from "../utils/scriptFonts.js";
 
 interface PageLine {
   height: number;
@@ -10,7 +10,7 @@ interface TextLine extends PageLine {
   start: number;
   end: number;
   wrapInsetPt?: number;
-  auto?: { spacingPct: number; leadingPt: number; hardStart: boolean };
+  auto?: { size: number; spacingPct: number; leadingPt: number; hardStart: boolean };
 }
 
 const eastAsian = /[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Extended_Pictographic}]/u;
@@ -95,20 +95,85 @@ export function wordLineHeight(run: CanvasTextRun): number {
 
 // A soft wrap stays editable as one paragraph. If the script changes
 // between visual lines, preserve the distance from the first to last em.
-function flowSpacing(lines: TextLine[], size: number) {
+function flowSpacing(lines: TextLine[]) {
   const percentages: number[] = [];
   for (let i = 0; i < lines.length;) {
     const first = lines[i].auto!;
-    let last = i, distance = 0, mixed = false;
+    let last = i, distance = 0, ems = 0, mixed = false;
     while (last + 1 < lines.length && !lines[last + 1].auto!.hardStart) {
+      ems += lines[last].auto!.size;
       distance += lines[last++].height;
-      mixed ||= lines[last].auto!.spacingPct !== first.spacingPct;
+      mixed ||= lines[last].auto!.spacingPct !== first.spacingPct || lines[last].auto!.size !== first.size;
     }
-    distance += lines[last].auto!.leadingPt - first.leadingPt;
-    percentages.push(mixed ? Math.max(1, Math.round(100 * distance / ((last - i) * size))) : first.spacingPct);
+    // A manual break may move the following baseline when its font size
+    // changes. For a soft wrap, keep a single rule for the editable text.
+    const next = lines[last + 1]?.auto;
+    const throughBreak = next && next.size !== lines[last].auto!.size;
+    if (throughBreak) {
+      ems += lines[last].auto!.size;
+      distance += lines[last].height;
+    }
+    distance += (throughBreak ? next : lines[last].auto!).leadingPt - first.leadingPt;
+    percentages.push(mixed || throughBreak ? Math.max(1, Math.round(100 * distance / ems)) : first.spacingPct);
     i = last + 1;
   }
   return percentages;
+}
+
+// The horizontal header heights of Arial and Times New Roman agree,
+// but the descents differ. Include their gaps on the ascent side.
+const arialLine = lineMetrics(2355 / 2048, 434 / 2048);
+const timesLine = lineMetrics(2355 / 2048, 443 / 2048);
+const hangulFallback = lineMetrics(1.3, 0.3, 0.2);
+
+function lineMetrics(pitch: number, descent: number, leading = (pitch - 1) / 2) {
+  return { pitch, descent, leading };
+}
+
+function latinLine(face?: string) {
+  switch (face?.trim().toLowerCase()) {
+    case "arial": return arialLine;
+    case "times new roman": return timesLine;
+  }
+}
+
+function runLineMetrics(run: CanvasTextRun, empty: boolean, useLatin: boolean) {
+  const face = run.eastAsiaFontFamily ?? run.fontFamily;
+  const hangul = !empty && /\p{Script=Hangul}/u.test(run.text);
+  const east = hangul ? wordFontMetrics(face) : undefined;
+  const west = empty || /[\p{Script=Latin}0-9]/u.test(run.text) ? wordFontMetrics(run.fontFamily) : undefined;
+  const font = !east || (west && west.lineEm > east.lineEm) ? west : east;
+  if (font) {
+    // The measured pitch is consistent with half the extra 30% on each side.
+    return lineMetrics(1.3 * font.lineEm, font.descentEm + 0.15 * font.lineEm);
+  }
+  if (hangul && usesWordHangulFallback(face)) return hangulFallback;
+  if (useLatin && (empty || /^[\p{Script=Latin}\p{M}\x20-\x7e\t]+$/u.test(run.text))) return latinLine(run.fontFamily);
+}
+
+function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "flow") {
+  const size = runs.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 0);
+  const mixed = runs.some(run => (run.fontSizePt ?? 10) !== size);
+  let ascent = 0, descent = 0, leading = 0, pitch = 0, unmeasured = 0;
+  for (const run of runs) {
+    const pt = run.fontSizePt ?? 10;
+    // Retain the cell default for unmeasured, uniform Latin rows.
+    const metrics = runLineMetrics(run, empty, mixed || target === "flow");
+    if (!metrics) {
+      unmeasured = Math.max(unmeasured, pt * 1.2);
+      continue;
+    }
+    // A large Latin run can supply the ascent while a smaller Korean
+    // run reaches further below the same baseline.
+    ascent = Math.max(ascent, pt * (metrics.pitch - metrics.descent));
+    // Hancom starts the largest em at the top. Express each run's
+    // leading relative to that em using the same 4:1 baseline as fixed lines.
+    leading = Math.max(leading, pt * metrics.leading - 0.8 * (size - pt));
+    descent = Math.max(descent, pt * metrics.descent);
+    pitch = Math.max(pitch, pt * metrics.pitch);
+  }
+  const natural = mixed ? Math.max(ascent + descent, unmeasured) : pitch || unmeasured;
+  return { size, natural, leading, measured: pitch > 0 };
 }
 
 /** In Word the measured Korean faces use approximately 1.30 times their
@@ -118,72 +183,55 @@ function flowSpacing(lines: TextLine[], size: number) {
 export function measureWordAutoLines(
   runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow"
 ): CanvasCellParagraph["autoLines"] {
-  if (!runs.length || !runs.every(r => !r.inlinePicture && r.fontSizePt === runs[0].fontSizePt) ||
-    !lines.every(line => line.height === lines[0].height)) return;
-  const fallback = pct > 120 ? { count: lines.length, heightPt: lines[0].height } : undefined;
-  const latin = (face?: string) => target === "flow" && /^(arial|times new roman)$/i.test(face?.trim() ?? "");
-  const known = runs.some(r => wordFontLineEm(r.fontFamily) || wordFontLineEm(r.eastAsiaFontFamily) ||
-    wordFontLineEm(r.highAnsiFontFamily) || latin(r.fontFamily) || latin(r.highAnsiFontFamily) ||
+  if (!runs.length || runs.some(r => r.inlinePicture)) return;
+  const uniform = runs.every(r => r.fontSizePt === runs[0].fontSizePt) &&
+    lines.every(line => line.height === lines[0].height);
+  const fallback = uniform && pct > 120 ? { count: lines.length, heightPt: lines[0].height } : undefined;
+  const known = runs.some(r => wordFontMetrics(r.fontFamily) || wordFontMetrics(r.eastAsiaFontFamily) ||
+    wordFontMetrics(r.highAnsiFontFamily) ||
+    ((target === "flow" || !uniform) && (latinLine(r.fontFamily) || latinLine(r.highAnsiFontFamily))) ||
     (usesWordHangulFallback(r.eastAsiaFontFamily ?? r.fontFamily) && /\p{Script=Hangul}/u.test(r.text)));
   if (!known) return fallback;
-  const size = runs[0].fontSizePt ?? 10;
   const spans = scriptFontRuns(runs);
   const text = spans.map(r => r.text).join("");
   const take = wordRunSlicer(spans);
-  const spacingPct: number[] = [];
-  const measurements: Pick<TextLine, "height" | "auto" | "extraAfterPt">[] = [];
+  const measurements: TextLine[] = [];
   let firstLeadingPt = 0, lastTrailingPt = 0, totalHeightPt = 0, heightPt = 0;
   let measured = false;
   for (const { start, end } of lines) {
-    let em = 0;
-    let latinOnly = true;
-    let fallbackHangul = false;
-    // An empty manual line uses the break's Latin face.
-    if (start === end) {
-      const mark = take(start, start + 1)[0] ?? spans.at(-1)!;
-      em = wordFontLineEm(mark.fontFamily) ?? 0;
-      latinOnly = latin(mark.fontFamily);
-    } else {
-      for (const run of take(start, end)) {
-        latinOnly &&= latin(run.fontFamily) && /^[\p{Script=Latin}\p{M}\x20-\x7e\t]+$/u.test(run.text);
-        if (/\p{Script=Hangul}/u.test(run.text)) {
-          const face = run.eastAsiaFontFamily ?? run.fontFamily;
-          em = Math.max(em, wordFontLineEm(face) ?? 0);
-          fallbackHangul ||= usesWordHangulFallback(face);
-        }
-        if (/[\p{Script=Latin}0-9]/u.test(run.text)) {
-          em = Math.max(em, wordFontLineEm(run.fontFamily) ?? 0);
-        }
-      }
-    }
-    // Arial and Times New Roman have the same hhea height in em.
-    const single = em ? 1.3 * em : fallbackHangul ? 1.3 : latinOnly ? 2355 / 2048 : 1.2;
-    const percent = Math.max(1, Math.round(pct * (single / 1.2)));
-    // A soft wrap must still be editable as one paragraph with one line rule.
+    // An empty manual line uses the size and Latin face of its break.
+    const empty = start === end;
+    const lineRuns = empty ? [take(start, start + 1)[0] ?? spans.at(-1)!] : take(start, end);
+    const box = autoLineBox(lineRuns, empty, target);
+    const { size, natural } = box;
+    if (!size || !natural) return fallback;
+    const percent = Math.max(1, Math.round(pct * (natural / size / 1.2)));
     const hardStart = !start || /[\r\n]/.test(text[start - 1]);
-    if (target === "cell") {
-      if (hardStart) spacingPct.push(percent);
-      else if (percent !== spacingPct.at(-1)) return fallback;
-    }
-    // In the measured fallback line Word puts about 0.2em above the
-    // visible text and 0.1em below. A taller named face takes precedence.
-    const naturalLeading = em || latinOnly ? size * (single - 1) / 2 : fallbackHangul ? size * 0.2 : 0;
-    heightPt = size * single * pct / 120;
+    heightPt = natural * pct / 120;
     // Compact Word lines move the baseline up with the reduced ascent.
     // Expanded lines keep the original baseline and add space below.
-    const leading = Math.max(0, naturalLeading - 0.8 * Math.max(0, size * single - heightPt));
+    const leading = Math.max(0, box.leading - 0.8 * Math.max(0, natural - heightPt));
     if (!start) firstLeadingPt = leading;
-    if (target === "flow") measurements.push({
-      height: heightPt, auto: { spacingPct: percent, leadingPt: leading, hardStart },
-      extraAfterPt: Math.max(0, heightPt - size * single),
+    measurements.push({
+      start, end, height: heightPt, auto: { size, spacingPct: percent, leadingPt: leading, hardStart },
+      extraAfterPt: Math.max(0, heightPt - natural),
     });
     totalHeightPt += heightPt;
-    lastTrailingPt = heightPt - (em || latinOnly || fallbackHangul ? size + leading : 1.2 * size);
-    measured ||= em > 0 || latinOnly || fallbackHangul;
+    lastTrailingPt = heightPt - (box.measured ? size + leading : 1.2 * size);
+    measured ||= box.measured;
   }
   if (!measured) return fallback;
+  // Viewer advances these Hangul syllables by about 0.97em. At a soft
+  // wrap one extra glyph can change which size determines the entire line.
+  if (!uniform && measurements.some(line => !line.auto!.hardStart)) {
+    for (const run of runs) {
+      if (hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.face === "맑은 고딕" && /[가-힣]/u.test(run.text)) {
+        run.hwpxHangulRatioPct = 103;
+      }
+    }
+  }
   if (target === "flow") lines.forEach((line, i) => Object.assign(line, measurements[i]));
-  const percentages = target === "flow" ? flowSpacing(lines, size) : spacingPct;
+  const percentages = flowSpacing(measurements);
   return { count: lines.length, heightPt,
     metrics: { spacingPct: percentages, totalHeightPt, firstLeadingPt, lastTrailingPt } };
 }
@@ -378,7 +426,7 @@ export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHe
     yield {
       runs: slice, height,
       firstLineLeadingPt: auto?.leadingPt ?? wordFirstLineLeading(slice, lines[first].end - from),
-      autoLineSpacingPct: auto ? flowSpacing(lines.slice(first, end), runs[0].fontSizePt ?? 10) : undefined,
+      autoLineSpacingPct: auto ? flowSpacing(lines.slice(first, end)) : undefined,
     };
   }
 }
