@@ -162,11 +162,19 @@ function referenceHeight(boxes: CanvasCellLineBox[]) {
  * baseline when the tallest item changes, without adding a hard break. */
 function* lineSpans(runs: CanvasTextRun[], mixed: boolean, boxes?: CanvasCellLineBox[]) {
   const base = mixed ? 20 : 0;
+  // Measured single automatic lines in Viewer lift the glyphs by about
+  // 15% of the image height. Compact spacing already lowers them relative
+  // to the image. Convert the remaining shift to each font's own units.
+  const auto = mixed && runs.find(r => r.lineHeightRule === "auto");
+  const picturePt = auto ? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0) : 0;
+  const compact = auto ? Math.max(0, 120 - (auto.lineHeightPct ?? 120)) : 0;
   const reference = boxes && referenceHeight(boxes);
   let position = 0, line = 0;
   for (const run of scriptFontRuns(runs)) {
     if (!boxes?.length || !reference || run.inlinePicture || !run.text) {
-      yield { run, offset: run.inlinePicture ? 0 : base };
+      const shift = Math.round(15 * picturePt / (run.fontSizePt || 10) - compact);
+      const offset = auto ? Math.max(0, Math.min(100, shift)) : base;
+      yield { run, offset: run.inlinePicture ? 0 : offset };
       position += run.text.length + (run.inlinePicture ? 1 : 0);
       continue;
     }
@@ -1343,8 +1351,9 @@ ${paraPrEntries}
       const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&
         elem.bounds.height <= spacingRun.lineHeightPt + 0.01 && elem.firstLineLeadingPt !== undefined;
       const wrappedLeading = fixedLine ? undefined : wrappedPictureLeading(elem.textRuns, elem.firstLineLeadingPt, spacingRun);
+      const measuredAuto = spacingRun?.lineHeightRule === "auto" && elem.autoLineSpacingPct !== undefined;
       const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture,
-        fixedLine || wrappedLeading !== undefined);
+        fixedLine || wrappedLeading !== undefined || measuredAuto);
 
       const lineWrap = fixedLine && elem.singleLine && parasXml.length === 1 ? "SQUEEZE" : "BREAK";
       const drawName = escapeXml(elem.name || elem.id || "");
@@ -1879,7 +1888,7 @@ ${paraPrEntries}
     const lines: string[][] = [[]];
     const breakStyles: number[] = [];
     // Word puts the bottom of the image on the text baseline. In Hancom,
-    // lower the text by the descent (one fifth of an em) on a measured line.
+    // use the measured line type to lower the text without shifting the image.
     const lowerText = alignToPicture && para.some(r => r.inlinePicture);
     for (const { run, offset } of lineSpans(para, lowerText, boxes)) {
       const charId = getCharPrId(run, offset);

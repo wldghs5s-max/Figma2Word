@@ -192,7 +192,7 @@ it("leaves the insets of decorated, padded and taller textboxes alone", async ()
   expect(result[1].innerPaddingPt?.top).toBe(2);
 });
 
-it("keeps unshifted and shifted copies of an identical character style and leaves automatic spacing alone", async () => {
+it("keeps separate offsets for identical text on fixed, plain and automatic picture lines", async () => {
   const pkg = await JSZip.loadAsync(await makeInlineReport());
   const body = await pkg.file("word/document.xml")!.async("string");
   const first = body.match(/<w:p>[\s\S]*?<\/w:p>/)![0];
@@ -200,7 +200,7 @@ it("keeps unshifted and shifted copies of an identical character style and leave
   const auto = first.replace('w:lineRule="exact"', 'w:lineRule="auto"');
   pkg.file("word/document.xml", body.replace(first, first + plain + auto));
   const spans = await offsets(await pkg.generateAsync({ type: "nodebuffer" }));
-  expect(spans.filter(r => r.text === "Invoice 1048").map(r => r.offset)).toEqual([[20, 20], [0, 0], [0, 0], [20, 20], [20, 20]]);
+  expect(spans.filter(r => r.text === "Invoice 1048").map(r => r.offset)).toEqual([[20, 20], [0, 0], [18, 18], [20, 20], [20, 20]]);
 });
 
 it("preserves measured zero leading for a tall inline picture through the DOCX textbox", async () => {
@@ -256,4 +256,163 @@ it.each([
 ])("retains ordinary HWPX line breaks for %s", async (_, shape) => {
   const box = await convertedLabel(shape);
   expect(box).toMatch(/<hp:subList\b[^>]*lineWrap="BREAK"/);
+});
+
+it.each([10, 16])("keeps an auto-spaced %ipt label with its picture and differently sized suffix", async size => {
+  const input = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await input.file("word/document.xml")!.async("string");
+  // The run after the picture keeps its original 10, 12, 13 or 16pt size.
+  input.file("word/document.xml", xml.replaceAll('w:line="480" w:lineRule="exact"', 'w:line="240" w:lineRule="auto"')
+    .replace(/<w:r>[\s\S]*?<\/w:r>/g, run => run.includes('w:color w:val="1F54AB"')
+      ? run.replace(/(<w:sz(?:Cs)? w:val=")\d+"/g, (_, prefix) => prefix + size * 2 + '"') : run));
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(await input.generateAsync({ type: "nodebuffer" }));
+  const runs = direct.canvasDocument.pages.flatMap(p => p.elements.flatMap(e => e.textRuns ?? []));
+  expect(runs.filter(r => r.color === "#1F54AB" && r.fontSizePt === size && r.lineHeightRule === "auto")).toHaveLength(12);
+  expect(runs.filter(r => r.text === " End").slice(0, 4).map(r => r.fontSizePt)).toEqual([10, 12, 13, 16]);
+  const output = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const word = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(12);
+  expect(word.match(/<w:txbxContent>/g)).toHaveLength(12);
+  for (const result of [direct, await pipe.convertDocxToHwpx(output)]) {
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    const boxes = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
+    expect(boxes).toHaveLength(12);
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(12);
+    for (const box of boxes) {
+      expect(box.match(/<hp:p\b/g)).toHaveLength(1);
+      expect(box).toMatch(/<hp:t>[^<]+<\/hp:t>[\s\S]*?<hp:pic\b[\s\S]*?treatAsChar="1"[\s\S]*?<hp:t> End<\/hp:t>/);
+    }
+  }
+});
+
+async function pictureRows(face: string, size: number, picture: number, spacing: number, table = false) {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  let count = 0;
+  const body = xml.replace(/<w:p>[\s\S]*?<\/w:p>/g, p => {
+    if (++count > 3) return "";
+    const row = p.replaceAll("Arial", face)
+      .replace(/w:line="480" w:lineRule="exact"/, 'w:line="' + spacing + '" w:lineRule="auto"')
+      .replace(/(<w:sz(?:Cs)? w:val=")\d+"/g, (_, prefix) => prefix + size * 2 + '"')
+      .replaceAll('cy="152400"', 'cy="' + picture * 12700 + '"');
+    return table ? '<w:tr><w:tc><w:tcPr><w:tcW w:w="7200" w:type="dxa"/></w:tcPr>' + row + '</w:tc></w:tr>' : row;
+  });
+  zip.file("word/document.xml", table ? body.replace("<w:body>",
+    '<w:body><w:tbl><w:tblPr><w:tblW w:w="7200" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid>')
+    .replace("<w:sectPr>", "</w:tbl><w:sectPr>") : body);
+  return zip.generateAsync({ type: "nodebuffer" });
+}
+
+it.each([
+  ["맑은 고딕", 14, 12, 240, 18.03, 24.21],
+  ["나눔고딕", 12, 12, 320, 13.11, 23.92],
+  ["Arial", 12, 24, 320, 24, 31.14],
+  ["Times New Roman", 12, 20, 240, 20, 22.60],
+] as const)("places %s inline pictures at the text baseline for %ipt type and a %ipt image", async (font, pt, pic, line, baseline, height) => {
+  const { direct, via, word } = await roundtrip(await pictureRows(font, pt, pic, line));
+  const [text, image, , next] = direct.pages[0].elements;
+  expect(text.bounds.y).toBe(30);
+  expect(image.bounds.y + pic).toBeCloseTo(30 + baseline, 1);
+  expect(next.bounds.y).toBeCloseTo(30 + height + 8, 1);
+  expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(height, 1);
+  const leading = Math.max(0, baseline - Math.max(pt, pic));
+  expect(text.inlineRow?.firstLineLeadingPt).toBeCloseTo(leading, 1);
+  expect(via.pages[0].elements[0].firstLineLeadingPt).toBeCloseTo(leading, 1);
+  expect(word.match(new RegExp('w:line="' + line + '" w:lineRule="auto"', "g"))).toHaveLength(3);
+});
+
+it.each([
+  ["맑은 고딕", 12, 24.21],
+  ["Arial", 24, 26.97],
+] as const)("includes %s inline ascent and descent in automatic table rows", async (font, pic, height) => {
+  const { direct, via } = await roundtrip(await pictureRows(font, 14, pic, 240, true));
+  for (const page of [direct.pages[0], via.pages[0]]) {
+    const table = page.elements[0].tableData!;
+    expect(table.rowHeightsPt).toHaveLength(3);
+    expect(table.rowHeightsPt?.[0]).toBeCloseTo(height + 8, 1);
+    expect(table.cells[0][0].paragraphLayouts![0].autoLines?.metrics?.totalHeightPt).toBeCloseTo(height, 1);
+  }
+});
+
+it.each([
+  [90, [2, 1]],
+  [94, [3]],
+] as const)("fits the last picture without requiring the expanded gap below it on a %ipt page", async (space, counts) => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 12, 12, 320));
+  const body = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", body.replace('w:bottom="600"', 'w:bottom="' + (460 - space) * 20 + '"'));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(direct.pages.map(p => p.elements.filter(e => e.type === "image").length)).toEqual(counts);
+  expect(via.pages.map(p => p.elements.flatMap(e => e.textRuns ?? []).filter(r => r.inlinePicture).length)).toEqual(counts);
+});
+
+it("keeps an entire drawing inside a compressed line box", async () => {
+  const { direct, via } = await roundtrip(await pictureRows("Arial", 12, 24, 180));
+  const [first, image, , second] = direct.pages[0].elements;
+  expect(image.bounds.height).toBe(24);
+  expect(image.bounds.y + 24).toBeLessThanOrEqual(first.bounds.y + first.bounds.height);
+  expect(second.bounds.y).toBeGreaterThanOrEqual(image.bounds.y + 24 + 8);
+  expect(via.pages[0].elements[0].bounds.height).toBeGreaterThanOrEqual(24);
+});
+
+it("keeps the measured descent below a Courier New picture", async () => {
+  const { direct, via } = await roundtrip(await pictureRows("Courier New", 12, 16, 240));
+  expect(direct.pages[0].elements[3].bounds.y).toBeCloseTo(30 + 16 + 3.6 + 8, 1);
+  expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(19.6, 1);
+});
+
+it("does not estimate picture offsets for unknown fonts or soft wraps", async () => {
+  const input = await pictureRows("Unknown typeface", 12, 16, 240);
+  const { via } = await roundtrip(input);
+  expect(via.pages[0].elements[0].firstLineLeadingPt).toBeUndefined();
+  const pkg = await JSZip.loadAsync(await makeInlineWrapReport());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  pkg.file("word/document.xml", xml.replaceAll('w:line="440" w:lineRule="exact"', 'w:line="240" w:lineRule="auto"'));
+  const wrapped = await pkg.generateAsync({ type: "nodebuffer" });
+  const output = await roundtrip(wrapped);
+  expect(output.word.match(/<wp:inline\b/g)).toHaveLength(6);
+  expect(output.section.match(/<hp:pic\b/g)).toHaveLength(6);
+  expect((await offsets(input)).every(r => r.offset?.every(v => v === 0))).toBe(true);
+  const spans = await offsets(wrapped);
+  for (const prefix of ["The registration", "Before sending", "check the list"]) {
+    expect(spans.find(s => s.text.startsWith(prefix))?.offset).toEqual([0, 0]);
+  }
+  // One short paragraph in the same document still fits beside its icon.
+  expect(spans.find(s => s.text.startsWith("Fill in the list"))?.offset).toEqual([15, 15]);
+});
+
+it.each([
+  ["Calibri", 27.22],
+  ["Helvetica", 26.76],
+] as const)("keeps the %s descent below a tall picture", async (face, pitch) => {
+  const { direct, via } = await roundtrip(await pictureRows(face, 12, 24, 240));
+  expect(direct.pages[0].elements[3].bounds.y).toBeCloseTo(30 + pitch + 8, 1);
+  expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(pitch, 1);
+});
+
+it("retains the independent boxes for a taller suffix when the typeface cannot be measured", async () => {
+  const zip = await JSZip.loadAsync(await pictureRows("Missing font", 12, 16, 240));
+  const body = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", body.replace(/(<w:color w:val="B71212"\/><w:sz w:val=")24"/, (_, prefix) => prefix + '32"'));
+  const { direct, word } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(direct.pages[0].elements[2].textRuns![0].fontSizePt).toBe(16);
+  expect(direct.pages[0].elements[0].inlineRow).toBeUndefined();
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(2);
+  expect(word.match(/<v:imagedata\b/g)).toHaveLength(1);
+});
+
+it("aligns both pictures on a shared baseline and keeps the intervening space", async () => {
+  const zip = await JSZip.loadAsync(await pictureRows("맑은 고딕", 14, 12, 240));
+  const body = await zip.file("word/document.xml")!.async("string");
+  const space = '<w:r><w:rPr><w:rFonts w:ascii="맑은 고딕"/><w:sz w:val="28"/></w:rPr>' +
+    '<w:t xml:space="preserve"> </w:t></w:r>';
+  zip.file("word/document.xml", body.replace(/<w:r><w:drawing>[\s\S]*?<\/w:drawing><\/w:r>/,
+    icon => icon + space + icon.replace('id="1"', 'id="99"').replaceAll('cy="152400"', 'cy="304800"')));
+  const { direct, via, section } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const [first, second] = direct.pages[0].elements.filter(e => e.type === "image");
+  expect(first.bounds.y + 12).toBe(second.bounds.y + 24);
+  expect(via.pages[0].elements[0].textRuns!.map(r => r.inlinePicture?.heightPt ?? r.text)).toEqual(["Invoice 1048", 12, " ", 24, " End"]);
+  expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(24 + 14 * (495 + 0.15 * 2724) / 2048, 1);
+  expect(section.match(/<hp:pic\b/g)).toHaveLength(4);
 });

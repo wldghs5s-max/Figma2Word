@@ -290,7 +290,10 @@ it("reserves first, last and image-only lines and keeps auto spacing in mixed bo
   const body = result.canvasDocument.pages[0].elements.filter(e => !/^(header|footer)_/.test(e.id));
   expect(body.map(e => e.textRuns?.[0].text ?? "picture"))
     .toEqual(["Start", "picture", "Next", "Body", "One ", "picture", "Two ", "picture"]);
-  expect(body.map(e => e.bounds.y)).toEqual([104, 135.2, 152, 200, 224, 224, 238.4, 238.4]);
+  // The 12pt icon extends above the Arial ascent. Its bottom is the
+  // baseline, so Word still reserves the font descent on this line.
+  const next = 224 + 12 + 12 * 434 / 2048;
+  expect(body.map(e => e.bounds.y)).toEqual([104, 135.2, 152, 200, 224, 224, next, next]);
   expect(body[4].inlineRow!.id).not.toBe(body[6].inlineRow!.id);
 });
 

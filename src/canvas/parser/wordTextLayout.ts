@@ -124,6 +124,11 @@ function flowSpacing(lines: TextLine[]) {
 // but the descents differ. Include their gaps on the ascent side.
 const arialLine = lineMetrics(2355 / 2048, 434 / 2048);
 const timesLine = lineMetrics(2355 / 2048, 443 / 2048);
+const courierLine = lineMetrics(2320 / 2048, 615 / 2048);
+const calibriLine = lineMetrics(2500 / 2048, 550 / 2048);
+// Mac Word uses a taller pitch than the system Helvetica horizontal header.
+// Keep the measured single spacing and the face's original descent.
+const helveticaLine = lineMetrics(1.21, 471 / 2048);
 const hangulFallback = lineMetrics(1.3, 0.3, 0.2);
 
 function lineMetrics(pitch: number, descent: number, leading = (pitch - 1) / 2) {
@@ -134,6 +139,9 @@ function latinLine(face?: string) {
   switch (face?.trim().toLowerCase()) {
     case "arial": return arialLine;
     case "times new roman": return timesLine;
+    case "courier new": return courierLine;
+    case "calibri": return calibriLine;
+    case "helvetica": return helveticaLine;
   }
 }
 
@@ -141,7 +149,8 @@ function runLineMetrics(run: CanvasTextRun, empty: boolean, useLatin: boolean) {
   const face = run.eastAsiaFontFamily ?? run.fontFamily;
   const hangul = !empty && /\p{Script=Hangul}/u.test(run.text);
   const east = hangul ? wordFontMetrics(face) : undefined;
-  const west = empty || /[\p{Script=Latin}0-9]/u.test(run.text) ? wordFontMetrics(run.fontFamily) : undefined;
+  const western = empty || /^\s+$/u.test(run.text) || /[\p{Script=Latin}0-9]/u.test(run.text);
+  const west = western ? wordFontMetrics(run.fontFamily) : undefined;
   const font = !east || (west && west.lineEm > east.lineEm) ? west : east;
   if (font) {
     // The measured pitch is consistent with half the extra 30% on each side.
@@ -173,7 +182,31 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
     pitch = Math.max(pitch, pt * metrics.pitch);
   }
   const natural = mixed ? Math.max(ascent + descent, unmeasured) : pitch || unmeasured;
-  return { size, natural, leading, measured: pitch > 0 };
+  return { size, natural, leading, measured: pitch > 0, ascent, descent, unmeasured };
+}
+
+/** An inline drawing sits on the text baseline. A Word line multiple
+ * scales the text pitch, but not the part of the drawing above the font.
+ * Keep this measurement local to a single visual line. */
+export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: number) {
+  const text = scriptFontRuns(runs.filter(r => !r.inlinePicture && r.text));
+  if (!text.length || !picturePt) return;
+  const { size, ascent, descent, unmeasured } = autoLineBox(text, false, "flow");
+  if (!ascent || unmeasured) return;
+  const pitch = ascent + descent;
+  const extra = pitch * (pct / 120 - 1);
+  // Compact spacing can consume the entire descent. Keep the unscaled
+  // drawing within the editable box even when Word clips the top.
+  const natural = Math.max(ascent, picturePt) + descent;
+  const heightPt = Math.max(picturePt, natural + extra);
+  const baseline = Math.max(picturePt, ascent + Math.min(0, extra) * 0.8);
+  const tallest = Math.max(picturePt, size);
+  const firstLeadingPt = Math.max(0, baseline - tallest);
+  const metrics = {
+    spacingPct: [Math.max(1, Math.round(heightPt * 100 / tallest))],
+    totalHeightPt: heightPt, firstLeadingPt, lastTrailingPt: heightPt - firstLeadingPt - tallest,
+  };
+  return { baseline, extraAfterPt: Math.max(0, extra), autoLines: { count: 1, heightPt, metrics } };
 }
 
 /** In Word the measured Korean faces use approximately 1.30 times their
@@ -183,7 +216,12 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
 export function measureWordAutoLines(
   runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow"
 ): CanvasCellParagraph["autoLines"] {
-  if (!runs.length || runs.some(r => r.inlinePicture)) return;
+  if (!runs.length) return;
+  if (runs.some(r => r.inlinePicture)) {
+    if (lines.length !== 1) return;
+    const picture = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
+    return wordPictureLine(runs, picture, pct)?.autoLines;
+  }
   const uniform = runs.every(r => r.fontSizePt === runs[0].fontSizePt) &&
     lines.every(line => line.height === lines[0].height);
   const fallback = uniform && pct > 120 ? { count: lines.length, heightPt: lines[0].height } : undefined;

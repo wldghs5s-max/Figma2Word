@@ -649,3 +649,18 @@ it("retains Word default language slots while leaving the existing Figma export 
   const figma = await (await JSZip.loadAsync(fromFigma.docxBuffer!)).file("word/styles.xml")!.async("string");
   expect(figma).toContain('<w:lang w:val="ko-KR" w:eastAsia="ko-KR" w:bidi="ar-SA"/>');
 });
+
+it.each([
+  ["Courier New", 1.1328, 151],
+  ["Calibri", 1.2207, 163],
+  ["Helvetica", 1.21, 161],
+] as const)("keeps the measured %s pitch for automatic lines without pictures", async (face, pitch, pct) => {
+  const initial = await convert(await automaticBody(["Plan", "Note"], face, 320));
+  const word = await new DocxCanvasRenderer().renderToBuffer(initial.doc);
+  for (const { pages, header } of [initial, await convert(word)]) {
+    const body = pages[0].elements[0];
+    expect(body.bounds.height).toBeCloseTo(26 * pitch * 320 / 240, 1);
+    expect(body.textRuns![0].fontFamily).toBe(face);
+    expect(header).toContain('<hh:lineSpacing type="PERCENT" value="' + pct + '"');
+  }
+});

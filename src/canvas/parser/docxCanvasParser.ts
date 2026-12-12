@@ -31,8 +31,8 @@ import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, word
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  measureWordAutoLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordRunSlicer,
-  wordTextHeight, wordTextLines, wordTextPages, wordTextWidth,
+  measureWordAutoLines, wordFirstLineLeading, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight,
+  wordPictureLine, wordRunSlicer, wordTextHeight, wordTextLines, wordTextPages, wordTextWidth,
 } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
@@ -434,7 +434,7 @@ function* measureInlineRows(
     const id = !wrapped && i > 0 && layout.id ? layout.id + "_line_" + i : layout.id;
     const lineWidth = i ? box.followingWidth : box.firstWidth;
     const x = box.x + (box.width - lineWidth);
-    const height = layoutInlineRow(elements, x, lineWidth, style, id, layout.manual || !!wrapped);
+    const advance = layoutInlineRow(elements, x, lineWidth, style, id, layout.manual || !!wrapped, rows.length === 1);
     // Objects use physical coordinates. The editable paragraph needs one common box across soft wraps.
     for (const element of elements) {
       if (!id || (!element.inlineRow && !wrapped)) continue;
@@ -444,21 +444,21 @@ function* measureInlineRows(
       };
       element.paragraphIndent = i ? continuedIndent(indent) : indent;
     }
-    yield { elements, height };
+    yield { elements, ...advance };
   }
 }
 
 function layoutInlineRow(
   row: CanvasElement[], left: number, width: number, style: PartialParagraphStyle,
-  lineId: string | undefined, splitLines: boolean
-): number {
+  lineId: string | undefined, splitLines: boolean, singleRow: boolean
+) {
   const first = row[0];
   if (splitLines && row.length === 1 && first.type === "text" && first.textRuns) {
     const lines = wordTextLines(first.textRuns, width);
     first.bounds = { x: left, y: 0, width, height: wordTextHeight(lines) };
     first.firstLineLeadingPt = wordFirstLineLeading(first.textRuns, lines[0].end);
     first.paragraphAlign = style.align ?? "left";
-    return first.bounds.height;
+    return { height: first.bounds.height };
   }
 
   const free = Math.max(0, width - row.reduce((w, e) => w + e.bounds.width, 0));
@@ -470,30 +470,51 @@ function layoutInlineRow(
   if (splitLines && style.lineHeightRule === "exact" && style.lineHeightPt && row.every(e => e.type === "image")) {
     const baseline = wordInlineBaseline(style.lineHeightPt, Math.max(...row.map(e => e.bounds.height)));
     for (const image of row) image.bounds.y = baseline - image.bounds.height;
-    return Math.max(baseline, style.lineHeightPt);
+    return { height: Math.max(baseline, style.lineHeightPt) };
   }
-  return positionInlineRow(row, lineId ? { id: lineId, leftPt: left, widthPt: width, align: style.align } : undefined);
+  const line = lineId ? { id: lineId, leftPt: left, widthPt: width, align: style.align } : undefined;
+  return positionInlineRow(row, line, singleRow);
 }
 
 /** A Word inline picture rests on the text baseline. Text also needs room for descenders. */
-function positionInlineRow(row: CanvasElement[], line?: CanvasElement["inlineRow"]): number {
+function positionInlineRow(row: CanvasElement[], line: CanvasElement["inlineRow"], singleRow: boolean) {
   const text = row.find(e => e.type === "text")?.textRuns?.[0];
-  const mixed = text && row.some(e => e.type === "image") && row.every(e =>
+  const auto = singleRow && text?.lineHeightRule === "auto";
+  const picture = row.reduce((h, e) => e.type === "image" ? Math.max(h, e.bounds.height) : h, 0);
+  // Each fragment must occupy one line. A larger suffix after an image
+  // can still fit even when it exceeds the first fragment's font height.
+  const mixed = text && picture > 0 && row.every(e =>
     e.type === "image" ? !!e.imageRef && !e.rotation && e.imageScaleMode !== "FIT" :
     e.type === "text" && e.textRuns?.every(r => !/[\r\n]/.test(r.text)) &&
-      e.bounds.height <= wordLineHeight(text));
+      e.bounds.height <= (auto ? e.textRuns.reduce((h, r) => Math.max(h, wordLineHeight(r)), 0) : wordLineHeight(text)));
   if (line && mixed && row.reduce((w, e) => w + e.bounds.width, 0) <= line.widthPt) {
     const exact = text.lineHeightRule === "exact" ? text.lineHeightPt : undefined;
-    const tallest = row.reduce((size, e) => e.type === "image" ? Math.max(size, e.bounds.height) :
-      e.textRuns!.reduce((n, r) => Math.max(n, r.fontSizePt ?? 10), size), 0);
-    if (!exact || tallest <= exact) {
+    const runs = row.flatMap(e => e.textRuns ?? []);
+    const measured = auto && wordPictureLine(runs, picture, text.lineHeightPct ?? 120);
+    if (measured) {
+      const { heightPt, metrics } = measured.autoLines;
+      line.firstLineLeadingPt = metrics.firstLeadingPt;
+      for (const e of row) {
+        e.inlineRow = line;
+        if (e.type === "image") e.bounds.y = measured.baseline - e.bounds.height;
+        else {
+          e.bounds.height = heightPt;
+          e.autoLineSpacingPct = metrics.spacingPct;
+        }
+      }
+      return { height: heightPt, extraAfterPt: measured.extraAfterPt };
+    }
+    // Without reliable font metrics keep the original single-height limit.
+    const tallest = runs.reduce((h, r) => Math.max(h, r.fontSizePt ?? 10), picture);
+    const fitsFirst = !auto || row.every(e => e.type === "image" || e.bounds.height <= wordLineHeight(text));
+    if (fitsFirst && (!exact || tallest <= exact)) {
       for (const element of row) element.inlineRow = line;
       if (exact) {
         // The image rests on the baseline within the fixed line, without increasing its advance.
         const baseline = wordInlineBaseline(exact, tallest);
         line.firstLineLeadingPt = baseline - tallest;
         for (const e of row) if (e.type === "image") e.bounds.y = baseline - e.bounds.height;
-        return exact;
+        return { height: exact };
       }
     }
   }
@@ -510,7 +531,7 @@ function positionInlineRow(row: CanvasElement[], line?: CanvasElement["inlineRow
     element.bounds.y = baseline - baselines[i];
     bottom = Math.max(bottom, element.bounds.y + element.bounds.height);
   }
-  return bottom;
+  return { height: bottom };
 }
 
 interface WordStyleSheet {
@@ -1031,7 +1052,7 @@ export class DocxCanvasParser {
           const fits = !hasInlineVml && fitsInlineLines(pStr, pStyle);
           const splitLines = fits && hasManualLines(pStr);
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
-          const pending: { elements: CanvasElement[]; height: number }[] | undefined =
+          const pending: { elements: CanvasElement[]; height: number; extraAfterPt?: number }[] | undefined =
             fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
           let indent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
           const appendRow = (elements: CanvasElement[], height: number) => {
