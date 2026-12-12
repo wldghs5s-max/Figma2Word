@@ -4,7 +4,7 @@ import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
 import {
-  makeInlineAlignmentReport, makeInlinePageReport, makeInlineReport, makeMixedIndentReport, makeScriptFontsReport,
+  makeInlineAlignmentReport, makeInlinePageReport, makeInlineReport, makeInlineWrapReport, makeMixedIndentReport, makeScriptFontsReport,
 } from "./fixtures/generalization/wordFlowReport.js";
 
 async function roundtrip(input: Buffer) {
@@ -72,11 +72,14 @@ it("retains first-line and hanging indents when reimporting mixed paragraphs", a
 });
 
 it("does not merge a soft-wrapped paragraph across pages", async () => {
-  const { direct, via, word } = await roundtrip(await makeInlinePageReport());
+  const { direct, via, word, section } = await roundtrip(await makeInlinePageReport());
   const content = (pages: typeof via.pages) => pages.map(p => p.elements.flatMap(e => e.textRuns ?? []).map(r => r.text).join(""));
   expect(via.pages.map(p => p.elements.flatMap(e => e.textRuns ?? []).filter(r => r.inlinePicture).length)).toEqual([4, 3, 1]);
   expect(content(via.pages)).toEqual(content(direct.pages));
   expect(word.match(/<wp:inline\b/g)).toHaveLength(8);
+  const boxes = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!.filter(b => b.includes("<hp:pic "));
+  expect(boxes.map(b => b.match(/<hp:pic\b/g)?.length)).toEqual([4, 3, 1]);
+  for (const box of boxes) expect(box).toMatch(/<hp:textMargin [^>]*top="560"/);
 });
 
 it("preserves the crop and leaves oversized objects outside the paragraph", async () => {
@@ -116,13 +119,67 @@ async function offsets(input: Buffer) {
     .map(m => ({ text: m[2] ?? "picture", offset: styles.get(m[1]) }));
 }
 
-it("aligns fixed-line text with the picture baseline without shifting the picture or a wrapped paragraph", async () => {
+it("aligns fixed-line text with the picture baseline without shifting the picture", async () => {
   const spans = await offsets(await makeInlineAlignmentReport());
   expect(spans.filter(r => r.text === "Invoice ").map(r => r.offset)).toEqual([[20, 20], [20, 20], [20, 20]]);
-  expect(spans.find(r => r.text.startsWith("The registration"))?.offset).toEqual([0, 0]);
+  expect(spans.find(r => r.text.startsWith("The registration"))?.offset).toEqual([20, 20]);
   const pictures = spans.filter(r => r.text === "picture");
   expect(pictures).toHaveLength(21);
   expect(pictures.every(r => r.offset?.every(v => v === 0))).toBe(true);
+});
+
+it("keeps the same baseline on soft wraps whether the picture comes first or later", async () => {
+  const input = await makeInlineWrapReport();
+  const { via, section } = await roundtrip(input);
+  const boxes = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
+  expect(boxes).toHaveLength(7);
+  for (const box of boxes.slice(0, 6)) {
+    expect(box.match(/<hp:p\b/g)).toHaveLength(1);
+    expect(box.match(/<hp:pic\b/g)).toHaveLength(1);
+    expect(box).toMatch(/<hp:textMargin [^>]*top="560"/);
+  }
+  expect(via.pages[0].elements[5].firstLineLeadingPt).toBe(8);
+  const spans = await offsets(input);
+  for (const prefix of ["The registration", "open the document", "Before sending", "check the list"]) {
+    expect(spans.find(s => s.text.startsWith(prefix))?.offset).toEqual([20, 20]);
+  }
+  expect(spans.find(s => s.text === "End of report")?.offset).toEqual([0, 0]);
+});
+
+it("preserves the next plain line's own leading in DOCX and keeps wrapped cell text aligned", async () => {
+  const input = await makeMixedIndentReport();
+  const { direct, via, section } = await roundtrip(input);
+  const continuations = (doc: typeof via) => doc.pages[0].elements
+    .filter(e => e.textRuns?.[0].text === "Continuation").map(e => e.firstLineLeadingPt);
+  expect(continuations(direct)).toEqual([6.4, 6.4, 6.4, 6.4]);
+  expect(continuations(via)).toEqual(continuations(direct));
+  const spans = await offsets(input);
+  expect(spans.filter(s => s.text === "Continuation").map(s => s.offset))
+    .toEqual([[0, 0], [0, 0], [0, 0], [0, 0], [20, 20], [20, 20]]);
+  const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+  expect(cells.map(c => c.match(/<hp:p\b/g)?.length)).toEqual([2, 2]);
+});
+
+it("does not derive a uniform offset from a wrapped paragraph with mixed font sizes", async () => {
+  const pkg = await JSZip.loadAsync(await makeInlineWrapReport());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  pkg.file("word/document.xml", body.replace('<w:sz w:val="24"/>', '<w:sz w:val="20"/>'));
+  const spans = await offsets(await pkg.generateAsync({ type: "nodebuffer" }));
+  expect(spans.find(r => r.text.startsWith("The registration"))?.offset).toEqual([0, 0]);
+});
+
+it("leaves the insets of decorated, padded and taller textboxes alone", async () => {
+  const { direct } = await roundtrip(await makeMixedIndentReport());
+  const boxes = direct.pages[0].elements.filter(e => e.textRuns?.[0].text === "Continuation");
+  expect(boxes).toHaveLength(4);
+  boxes[0].bounds.height += 12;
+  boxes[1].innerPaddingPt = { left: 0, top: 2, right: 0, bottom: 0 };
+  boxes[2].style = { ...boxes[2].style, fillColor: "#CCEEFF" };
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct);
+  const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(docx);
+  const result = canvasDocument.pages[0].elements.filter(e => e.textRuns?.[0].text === "Continuation");
+  expect(result.map(e => e.firstLineLeadingPt)).toEqual([undefined, undefined, undefined, 6.4]);
+  expect(result[1].innerPaddingPt?.top).toBe(2);
 });
 
 it("keeps unshifted and shifted copies of an identical character style and leaves automatic spacing alone", async () => {

@@ -123,6 +123,29 @@ function linearBrushXml(gradient: CanvasGradient | undefined, alpha: number): st
 
 type CharacterId = (run: CanvasTextRun, offsetPct?: number) => number;
 
+/** Hancom steps every fixed line from the first one. Reserve the same
+ * descent for the whole paragraph, even when its first picture wraps
+ * onto a later line. A uniform font size keeps plain lines in place. */
+function wrappedPictureLeading(
+  runs: CanvasTextRun[], leading: number | undefined,
+  spacing: Pick<CanvasTextRun, "lineHeightRule" | "lineHeightPt"> | undefined
+) {
+  const height = spacing?.lineHeightPt;
+  if (leading === undefined || !height || spacing.lineHeightRule !== "exact") return;
+  let size = 0, picture = false;
+  for (const run of runs) {
+    if (run.inlinePicture) {
+      if (run.inlinePicture.heightPt > height) return;
+      picture = true;
+    } else if (run.text.trim()) {
+      const em = run.fontSizePt ?? 10;
+      if (size && em !== size) return;
+      size = em;
+    }
+  }
+  if (picture && size && size <= height * 0.8) return Math.min(leading, height * 0.8 - size);
+}
+
 interface CharPrKey {
   offsetPct: number;
   fontId: number;
@@ -1251,7 +1274,9 @@ ${paraPrEntries}
 
       const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&
         elem.bounds.height <= spacingRun.lineHeightPt + 0.01 && elem.firstLineLeadingPt !== undefined;
-      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture, fixedLine);
+      const wrappedLeading = fixedLine ? undefined : wrappedPictureLeading(elem.textRuns, elem.firstLineLeadingPt, spacingRun);
+      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture,
+        fixedLine || wrappedLeading !== undefined);
 
       const drawName = escapeXml(elem.name || elem.id || "");
       const cornerRadiusPt = elem.style?.cornerRadius || 0;
@@ -1268,7 +1293,7 @@ ${paraPrEntries}
       // Native Word line boxes include their own leading. Absolute canvas text retains its supplied insets.
       const marginL = elem.innerPaddingPt?.left ? ptToHwpu(elem.innerPaddingPt.left) : 0;
       const marginR = elem.innerPaddingPt?.right ? ptToHwpu(elem.innerPaddingPt.right) : 0;
-      const marginT = ptToHwpu((elem.innerPaddingPt?.top ?? 0) + (elem.firstLineLeadingPt ?? 0));
+      const marginT = ptToHwpu((elem.innerPaddingPt?.top ?? 0) + (wrappedLeading ?? elem.firstLineLeadingPt ?? 0));
       const marginB = elem.innerPaddingPt?.bottom ? ptToHwpu(elem.innerPaddingPt.bottom) : 0;
 
       // Hancom keeps shape text upright. Vertical writing turns Latin glyphs clockwise.
@@ -1780,12 +1805,12 @@ ${paraPrEntries}
     para: CanvasTextRun[], paraId: number | ((index: number, count: number) => number),
     startId: number, getCharPrId: CharacterId,
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string,
-    fixedLine: boolean
+    alignToPicture: boolean
   ): string[] {
     const lines: string[][] = [[]];
     // Word puts the bottom of the image on the text baseline. In Hancom,
     // lower the text by the descent (one fifth of an em) on a measured line.
-    const lowerText = fixedLine && para.some(r => r.inlinePicture) && !para.some(r => /[\r\n]/.test(r.text));
+    const lowerText = alignToPicture && para.some(r => r.inlinePicture);
     for (const run of scriptFontRuns(para)) {
       const charId = getCharPrId(run, lowerText && !run.inlinePicture ? 20 : 0);
       if (run.inlinePicture) {
@@ -1920,6 +1945,9 @@ ${paraPrEntries}
 
         const parasXml: string[] = [];
         const paragraphs = cell.paragraphs?.length ? cell.paragraphs : [cell.textRuns];
+        const firstLayout = cell.paragraphLayouts?.[0];
+        const wrappedLeading = paragraphs.length === 1 && firstLayout?.singleLineOffsetPt === undefined
+          ? wrappedPictureLeading(paragraphs[0], cell.firstLineLeadingPt, firstLayout) : undefined;
         for (const [index, para] of paragraphs.entries()) {
           const layout = cell.paragraphLayouts?.[index];
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
@@ -1930,7 +1958,7 @@ ${paraPrEntries}
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture,
-            layout?.singleLineOffsetPt !== undefined));
+            layout?.singleLineOffsetPt !== undefined || wrappedLeading !== undefined));
         }
 
         const vertAlignAttr =
@@ -1939,7 +1967,7 @@ ${paraPrEntries}
         const isHeader = r < (td.headerRowCount ?? 1) ? "1" : "0";
         // Leading belongs inside the first line. Do not add it to row height or repeat it on hard breaks.
         const pad = cell.innerPaddingPt ?? {};
-        const top = (pad.top ?? 0) + (cell.firstLineLeadingPt ?? 0);
+        const top = (pad.top ?? 0) + (wrappedLeading ?? cell.firstLineLeadingPt ?? 0);
         const bottom = (pad.bottom ?? 0) + cellTrailingSpace(cell, cellHHwpu / 100);
         const hasPadding = cell.innerPaddingPt !== undefined || top > 0 || bottom > 0;
         const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(top)}" bottom="${ptToHwpu(bottom)}"/>` : "";

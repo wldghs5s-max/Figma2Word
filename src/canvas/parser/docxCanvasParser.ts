@@ -1540,13 +1540,18 @@ export class DocxCanvasParser {
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, false);
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, width, relsMap);
       if (pRuns.length === 0) continue;
-      if (parasToProcess.length === 1 && pRuns.some(r => r.inlinePicture)) {
-        // A Word textbox positions the line, not the ink. Rebuild the first
-        // baseline for Hancom after reading the inline drawing back from DOCX.
+      const hasPicture = pRuns.some(r => r.inlinePicture);
+      const plainLineBox = tag === "rect" && !filled && !stroked && verticalAlign === "top" &&
+        pStyle.lineHeightRule === "exact" && !innerPaddingPt?.top && !innerPaddingPt?.bottom;
+      if (parasToProcess.length === 1 && (hasPicture || plainLineBox)) {
+        // A hard break may leave a separate text-only box after an inline
+        // drawing. Restore its leading only when the box fits the exact lines.
         const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
         const layout = measurePictureParagraph(pRuns, pStyle, innerWidth, wordIndent(pStyle, undefined, innerWidth));
-        paragraphIndent = layout.paragraphIndent;
-        firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt;
+        if (hasPicture || Math.abs(layout.height - height) < 0.05) {
+          paragraphIndent = layout.paragraphIndent;
+          firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt;
+        }
       }
       if (textRuns.length > 0) {
         const lastRun = textRuns[textRuns.length - 1];
