@@ -79,13 +79,18 @@ const red = (side: string) => edge(side, "A81522", "double", 16);
 const frame = edge("top", "1847B1", "double", 16) + edge("bottom", "247930", "double", 16);
 
 async function pageGrids(props: string, cellRules: (row: number, col: number) => string, {
-  height = 430, count = 18, columns = 1, repeat = false, fixed = false,
+  height = 430, count = 18, columns = 1, repeat = false, fixed = false, longLabel = false,
 } = {}) {
+  const makeCell = (r: number, c: number) => {
+    const rules = cellRules(r, c);
+    const extra = longLabel && rules.includes("restart") ? "</w:t><w:br/><w:t>Second line" : "";
+    return cell(rules).replace("<w:p>", '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="400"/></w:pPr>')
+      .replace(">A<", ">Row " + r + extra + "<");
+  };
   const rows = Array.from({ length: count }, (_, r) => row(
     "<w:trPr>" + (repeat && !r ? "<w:tblHeader/>" : "") +
     (fixed ? '<w:trHeight w:hRule="exact" w:val="520"/>' : "") + "</w:trPr>",
-    ...Array.from({ length: columns }, (_, c) => cell(cellRules(r, c)).replace("<w:p>",
-      '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="400"/></w:pPr>').replace(">A<", ">Row " + r + "<"))
+    ...Array.from({ length: columns }, (_, c) => makeCell(r, c))
   )).join("");
   const body = "<w:document><w:body><w:tbl><w:tblPr>" + grid(props) + "</w:tblPr>" + rows +
     '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="' + (height + 60) * 20 + '"/>' +
@@ -150,18 +155,45 @@ it("includes the original top stroke in exact heights even when a page break rem
   }
 });
 
-it("keeps frame and inner rules distinct when a vertical merge moves as a group", async () => {
+it("uses a blank continuation with the page frame when a short merged label fits above the break", async () => {
+  const routes = await pageGrids(frame + red("insideH"), (r, c) =>
+    c || r < 15 || r > 16 ? "" : r === 15 ? '<w:vMerge w:val="restart"/><w:shd w:fill="FDEABE"/>' : '<w:vMerge/>',
+    { columns: 2 });
+  for (const tables of routes) {
+    expect(tables.map(t => t.rowCount)).toEqual([16, 2]);
+    expect(tables[0].cells[15][0].textRuns[0].text).toBe("Row 15");
+    const merged = tables[1].cells[0][0];
+    expect(merged.textRuns.map(r => r.text).join("")).toBe("");
+    expect(merged.backgroundColor).toBe("#FDEABE");
+    expect(merged.heightPt).toBe(26);
+    expect(merged.borders!.top.color).toBe("#1847B1");
+    expect(merged.borders!.bottom.color).toBe("#A81522");
+    expect(tables[0].cells.at(-1)![0].borders!.bottom.color).toBe("#247930");
+  }
+});
+
+it("clips a long vertical merge to each page and never repeats its label with the headers", async () => {
+  const routes = await pageGrids(frame + red("insideH"), (r, c) =>
+    c || r < 12 || r > 33 ? "" : r === 12 ? '<w:vMerge w:val="restart"/>' : '<w:vMerge/>',
+    { columns: 2, repeat: true, count: 36 });
+  for (const tables of routes) {
+    expect(tables.map(t => t.rowCount)).toEqual([16, 16, 6]);
+    expect(tables.map((t, i) => t.cells[i ? 1 : 12][0].rowSpan)).toEqual([4, 15, 3]);
+    expect(tables.map(t => t.cells[0][1].textRuns[0].text)).toEqual(["Row 0", "Row 0", "Row 0"]);
+    expect(tables.flatMap(t => t.cells.flat()).flatMap(c => c.textRuns).filter(r => r.text === "Row 12")).toHaveLength(2);
+    expect(tables[2].cells[1][0].borders!.bottom.color).toBe("#A81522");
+  }
+});
+
+it("keeps a multi-line label together if its content exceeds the first row", async () => {
   const routes = await pageGrids(frame + red("insideH"), (r, c) =>
     c || r < 15 || r > 16 ? "" : r === 15 ? '<w:vMerge w:val="restart"/>' : '<w:vMerge/>',
-    { columns: 2 });
+    { columns: 2, longLabel: true });
   for (const tables of routes) {
     expect(tables.map(t => t.rowCount)).toEqual([15, 3]);
     const merged = tables[1].cells[0][0];
     expect(merged.rowSpan).toBe(2);
-    expect(merged.heightPt).toBe(52);
-    expect(merged.borders!.top.color).toBe("#1847B1");
-    expect(merged.borders!.bottom.color).toBe("#A81522");
-    expect(tables[0].cells.at(-1)![0].borders!.bottom.color).toBe("#247930");
+    expect(merged.textRuns.map(r => r.text).join("")).toContain("Second line");
   }
 });
 

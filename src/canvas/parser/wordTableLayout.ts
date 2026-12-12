@@ -1,4 +1,4 @@
-import type { CanvasTableCell, CanvasTableData } from "../types.js";
+import type { CanvasCellBorders, CanvasTableCell, CanvasTableData } from "../types.js";
 import type { wordBorderGrid } from "./wordTableBorders.js";
 
 export interface WordTableSource {
@@ -10,28 +10,61 @@ export interface WordTableSource {
   rowHeightsPt: number[];
   fixedRows: Set<number>;
   borders: ReturnType<typeof wordBorderGrid>;
+  mergeBorders: Map<CanvasTableCell, CanvasCellBorders[]>;
 }
 
-/** No page boundary can cross a vertical merge, including overlapping merges in other columns. */
+/** Keep headers and labels that require several rows together. A shorter label
+ * can stay in the first fragment, with blank cells continuing on later pages. */
 function rowGroups(table: WordTableSource) {
   const groups = [];
+  const continuations = new Map<number, CanvasTableCell[]>();
   for (let start = 0; start < table.cells.length;) {
     let end = start + 1;
     let minimum = 0;
     for (let r = start; r < end; r++) {
       minimum += table.rowHeightsPt[r];
-      for (const cell of table.cells[r]) end = Math.max(end, r + (cell.rowSpan ?? 1));
+      for (const cell of table.cells[r]) {
+        if (!cell.rowSpan) continue;
+        if (r < table.headerRowCount || cell.heightPt > table.rowHeightsPt[r]) {
+          end = Math.max(end, r + cell.rowSpan);
+          continue;
+        }
+        for (let next = r + 1; next < r + cell.rowSpan; next++) {
+          const row = continuations.get(next) ?? [];
+          row.push(cell);
+          continuations.set(next, row);
+        }
+      }
     }
-    groups.push({ start, end, minimum });
+    groups.push({ start, end, minimum, continued: continuations.get(start) });
     start = end;
   }
   return groups;
 }
 
-function measure(table: WordTableSource, start: number, end: number, repeat: number) {
+function measure(table: WordTableSource, start: number, end: number, repeat: number, continued?: CanvasTableCell[]) {
   const select = <T>(rows: T[]) => [...rows.slice(0, repeat), ...rows.slice(start, end)];
-  const cells = select(table.cells).map((row, r) => row.map(cell =>
-    ({ ...cell, row: r, borders: { ...cell.borders! } })));
+  const rows = select(table.cells);
+  if (continued) rows[repeat] = [...rows[repeat], ...continued].sort((a, b) => a.col - b.col);
+  const cells = rows.map((row, r) => row.map(cell => {
+    const copy = { ...cell, row: r, borders: { ...cell.borders! } };
+    const parts = table.mergeBorders.get(cell);
+    if (!parts || r < repeat) return copy;
+    const from = Math.max(0, start - cell.row);
+    const to = Math.min(parts.length, end - cell.row);
+    // Use the actual sides at the cut, including any per-row border overrides.
+    copy.rowSpan = to - from > 1 ? to - from : undefined;
+    copy.borders = { ...parts[from], bottom: parts[to - 1].bottom };
+    if (from) {
+      // Preserve geometry and fill, without copying the label or inline images.
+      copy.textRuns = [];
+      copy.paragraphs = undefined;
+      copy.paragraphLayouts = undefined;
+      copy.firstLineLeadingPt = undefined;
+      copy.heightPt = 0;
+    }
+    return copy;
+  }));
   const heights = select(table.rowHeightsPt);
   const fixed = (r: number) => table.fixedRows.has(r < repeat ? r : start + r - repeat);
   table.borders.finish(cells);
@@ -95,7 +128,7 @@ export function* wordTableFragments(table: WordTableSource, remaining = Infinity
     let newPage = first > 0;
     let space = newPage ? page : remaining;
     let repeat = body > 0 && first >= body ? header : 0;
-    const candidate = (last: number) => measure(table, start, groups[last].end, repeat);
+    const candidate = (last: number) => measure(table, start, groups[last].end, repeat, groups[first].continued);
     // Keep headers with the first body group if they fit together on an empty page.
     let low = !first && body > 0 ? body : first;
     let best = candidate(low);

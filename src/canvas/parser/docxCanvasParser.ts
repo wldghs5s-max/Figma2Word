@@ -7,6 +7,7 @@ import {
   CanvasElement,
   CanvasElementType,
   CanvasTextRun,
+  CanvasCellBorders,
   CanvasTableCell,
   CanvasBorder,
   CanvasCellParagraph,
@@ -2191,6 +2192,7 @@ export class DocxCanvasParser {
     }
 
     const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
+    const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
     const fixedRows = new Set<number>();
@@ -2219,6 +2221,9 @@ export class DocxCanvasParser {
         if (isVMergeContinue && activeVMerge[colCursor]?.col === colCursor &&
           (activeVMerge[colCursor]?.colSpan ?? 1) === colSpan) {
           const anchor = activeVMerge[colCursor]!;
+          const parts = mergeBorders.get(anchor) ?? [{ ...anchor.borders! }];
+          parts.push(edges);
+          mergeBorders.set(anchor, parts);
           anchor.rowSpan = (anchor.rowSpan || 1) + 1;
           anchor.borders!.bottom = edges.bottom;
           colCursor += colSpan;
@@ -2290,7 +2295,7 @@ export class DocxCanvasParser {
     return {
       x: tableX, width: tableTotalW,
       headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
-      colWidthsPt, rowHeightsPt, cells, fixedRows, borders,
+      colWidthsPt, rowHeightsPt, cells, fixedRows, borders, mergeBorders,
     };
   }
 
