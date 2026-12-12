@@ -17,7 +17,7 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
-import { WordTableStyles, wordCellFill } from "./wordTableStyles.js";
+import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
@@ -67,6 +67,9 @@ interface PartialParagraphStyle {
   align?: "left" | "center" | "right" | "justify";
   spaceBeforePt?: number;
   spaceAfterPt?: number;
+  paragraphStyleId?: string;
+  contextualSpacing?: boolean;
+  pageBreakBefore?: boolean;
   keepLines?: boolean;
   widowControl?: boolean;
   lineHeightPt?: number;
@@ -94,23 +97,24 @@ function resolveWordAlign(pXml: string): "left" | "center" | "right" | "justify"
   return undefined;
 }
 
-function paragraphBreakProperties(pPr: string): Pick<PartialParagraphStyle, "keepLines" | "widowControl"> {
-  const keepLines = isWordToggleEnabled(pPr, "w:keepLines");
-  const widowControl = isWordToggleEnabled(pPr, "w:widowControl");
-  return { ...(keepLines !== undefined && { keepLines }), ...(widowControl !== undefined && { widowControl }) };
+/** A paragraph contributes its own side of the gap unless it suppresses that side for a like style. */
+function paragraphGap(previous: PartialParagraphStyle | undefined, current: PartialParagraphStyle): number {
+  const same = previous && previous.paragraphStyleId === current.paragraphStyleId;
+  const after = same && previous.contextualSpacing ? 0 : previous?.spaceAfterPt ?? 0;
+  const before = same && current.contextualSpacing ? 0 : current.spaceBeforePt ?? 0;
+  return Math.max(0, before, after);
 }
 
-function wordCellMargins(xml: string, rtl: boolean): CanvasPadding {
-  const result: CanvasPadding = {};
-  for (const [tag, side] of xml.matchAll(/<w:(top|bottom|left|right|start|end)\b[^>]*>/g)) {
-    const attrs = parseXmlAttributes(tag);
-    const value = attrs["w:type"] === "nil" ? 0 : Number(attrs["w:w"]) / 20;
-    if (attrs["w:type"] && !["nil", "dxa"].includes(attrs["w:type"])) continue;
-    if (!Number.isFinite(value) || value < 0) continue;
-    const edge = side === "start" ? (rtl ? "right" : "left") : side === "end" ? (rtl ? "left" : "right") : side;
-    result[edge as keyof CanvasPadding] = value;
-  }
-  return result;
+function paragraphBreakProperties(pPr: string): PartialParagraphStyle {
+  const contextualSpacing = isWordToggleEnabled(pPr, "w:contextualSpacing");
+  const pageBreakBefore = isWordToggleEnabled(pPr, "w:pageBreakBefore");
+  const keepLines = isWordToggleEnabled(pPr, "w:keepLines");
+  const widowControl = isWordToggleEnabled(pPr, "w:widowControl");
+  return {
+    ...(contextualSpacing !== undefined && { contextualSpacing }),
+    ...(pageBreakBefore !== undefined && { pageBreakBefore }),
+    ...(keepLines !== undefined && { keepLines }), ...(widowControl !== undefined && { widowControl }),
+  };
 }
 
 function parseParagraphSpacing(
@@ -256,7 +260,7 @@ function positionInlineRow(row: CanvasElement[]): number {
 interface WordStyleSheet {
   defaults: PartialParagraphStyle;
   styles: Map<string, PartialParagraphStyle>;
-  tables: WordTableStyles<PartialParagraphStyle & WordBorderProperties & { backgroundColor?: string | null }>;
+  tables: WordTableStyles<PartialParagraphStyle & WordBorderProperties & WordCellLayout & { backgroundColor?: string | null }>;
   theme: WordThemeColors;
   defaultParagraphId?: string;
 }
@@ -322,6 +326,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors): WordStyleShe
     if (attrs["w:type"] === "table") {
       tables.add(styleId, body, /^(1|true|on)$/i.test(attrs["w:default"] ?? ""), xml => ({
         ...extractStyleProps(xml),
+        ...wordCellLayout(xml),
         tableBorders: readWordBorders(xml, "tblBorders", theme),
         cellBorders: readWordBorders(xml, "tcBorders", theme),
         ...wordCellFill(xml.match(/<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>/)?.[0] ?? "", theme),
@@ -668,6 +673,8 @@ export class DocxCanvasParser {
     let currentElements: CanvasElement[] = [];
     let currentBgColor: string | undefined;
     let flowCursorY = section.margin.top;
+    // Keep the cursor at the content bottom until we know the next block and its page.
+    let previousParagraph: PartialParagraphStyle | undefined;
     let nextFlowZ = 10;
     let firstSectionOnPage = 0;
     const pageSections: { first: number; last: number; blank: boolean }[] = [];
@@ -688,6 +695,7 @@ export class DocxCanvasParser {
         currentElements = [];
         currentBgColor = undefined;
         flowCursorY = section.margin.top;
+        previousParagraph = undefined;
         nextFlowZ = 10;
         pageNumber++;
       }
@@ -698,7 +706,9 @@ export class DocxCanvasParser {
       const maxBottom = Math.max(spec.margin.top + 40, spec.height - spec.margin.bottom);
       if (currentElements.length > 0 && flowCursorY + blockHeightPt > maxBottom) {
         flushPage();
+        return true;
       }
+      return false;
     };
 
     const isInlineVmlShape = (shapeXml: string): boolean => {
@@ -726,6 +736,8 @@ export class DocxCanvasParser {
           bIdx
         );
         if (!tblElem?.tableData) continue;
+        flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
+        previousParagraph = undefined;
         const table = tblElem.tableData;
         const pageBottom = spec.height - spec.margin.bottom;
         if (flowCursorY + tblElem.bounds.height <= pageBottom) {
@@ -791,12 +803,8 @@ export class DocxCanvasParser {
         .replace(/<v:textbox\b[\s\S]*?<\/v:textbox>/g, "")
         .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, "");
 
-      const hasPageBreakBefore = isWordToggleEnabled(rawTop, "w:pageBreakBefore");
-      if (hasPageBreakBefore && bIdx > 0 && currentElements.length > 0) {
-        flushPage();
-      }
-
       const paragraphStyle = this.resolveParagraphStyle(rawTop, styleSheet);
+      if (paragraphStyle.pageBreakBefore && currentElements.length > 0) flushPage();
       const listLabel = numbering.next(paragraphStyle);
       const pSegments = splitParagraphAtPageBreaks(rawParagraph);
       for (let segIdx = 0; segIdx < pSegments.length; segIdx++) {
@@ -805,6 +813,7 @@ export class DocxCanvasParser {
         }
 
         const pStr = pSegments[segIdx];
+        let before = segIdx === 0 ? paragraphGap(previousParagraph, paragraphStyle) : 0;
         const shapeRegex =
           /<v:(rect|roundrect|shape|line|oval|polyline)\b[^>]*\/>|<v:(rect|roundrect|shape|line|oval|polyline)\b[\s\S]*?<\/v:\2>/g;
         const shapes = Array.from(pStr.matchAll(shapeRegex)).map((m) => m[0]);
@@ -817,14 +826,15 @@ export class DocxCanvasParser {
           const pStyle = paragraphStyle;
           const row: CanvasElement[] = [];
           let rowWidth = 0;
-          let before = pStyle.spaceBeforePt ?? 0;
+          let placedInline = false;
           let partIdx = 0;
           const nextPartId = () => `inline_${bIdx}_${segIdx}_${partIdx++}`;
 
           const placeRow = () => {
             if (!row.length) return;
             const height = positionInlineRow(row);
-            ensureVerticalSpace(before + height);
+            if (ensureVerticalSpace(before + height)) before = 0;
+            placedInline = true;
             const freeWidth = Math.max(0, contentW - rowWidth);
             let x = spec.margin.left;
             if (pStyle.align === "right") x += freeWidth;
@@ -886,7 +896,7 @@ export class DocxCanvasParser {
             }
           }
           placeRow();
-          flowCursorY += pStyle.spaceAfterPt ?? 0;
+          if (placedInline) previousParagraph = pStyle;
         } else {
           // 3a. Absolute VML shapes (<w:pict>)
           for (const sStr of shapes) {
@@ -918,6 +928,7 @@ export class DocxCanvasParser {
           const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
           const parsedFlow = this.parseFlowParagraph(
             pFlowOnly,
+            paragraphStyle,
             spec.margin.left,
             contentW,
             flowCursorY,
@@ -931,20 +942,19 @@ export class DocxCanvasParser {
             const element = parsedFlow.element;
             const bottom = spec.height - spec.margin.bottom;
             const printable = bottom - spec.margin.top;
-            const before = parsedFlow.spaceBeforePt;
-            const required = before + element.bounds.height;
+            const height = element.bounds.height;
             const widowControl = paragraphStyle.widowControl ?? true;
             const lines = parsedFlow.lines;
             // A two- or three-line paragraph cannot split into two lines on both pages.
             const minLines = widowControl ? (lines.length <= 3 ? lines.length : 2) : 1;
-            const minimum = paragraphStyle.keepLines && required <= printable
-              ? required : before + wordTextHeight(lines.slice(0, minLines));
-            ensureVerticalSpace(minimum);
-            if (flowCursorY + required <= bottom || lines.length === 1) {
+            const minimum = paragraphStyle.keepLines && height <= printable
+              ? height : wordTextHeight(lines.slice(0, minLines));
+            if (ensureVerticalSpace(before + minimum)) before = 0;
+            if (flowCursorY + before + height <= bottom || lines.length === 1) {
               element.bounds.y = flowCursorY + before;
               element.zIndex = nextFlowZ++;
               currentElements.push(element);
-              flowCursorY += required;
+              flowCursorY += before + height;
             } else {
               flowCursorY += before;
               let index = 0;
@@ -959,7 +969,7 @@ export class DocxCanvasParser {
                 index++;
               }
             }
-            flowCursorY += parsedFlow.spaceAfterPt;
+            previousParagraph = paragraphStyle;
           } else if (
             shapes.length === 0 &&
             !pStr.includes("<w:drawing") &&
@@ -968,7 +978,9 @@ export class DocxCanvasParser {
             bIdx < bodyBlocks.length - 1 &&
             parsedFlow.emptyAdvancePt > 0
           ) {
-            flowCursorY += parsedFlow.emptyAdvancePt;
+            if (ensureVerticalSpace(before + parsedFlow.emptyAdvancePt)) before = 0;
+            flowCursorY += before + parsedFlow.emptyAdvancePt;
+            previousParagraph = paragraphStyle;
           }
         }
       }
@@ -1488,7 +1500,8 @@ export class DocxCanvasParser {
     const jc = resolveWordAlign(pPrXml);
     if (jc) base.align = jc;
     const spacing = parseParagraphSpacing(pPrXml);
-    const style = { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml) };
+    const style = { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml),
+      paragraphStyleId: styleId || styleSheet.defaultParagraphId };
     if (nativeFlow && !style.lineHeightRule && style.lineHeightPt === undefined) {
       style.lineHeightRule = "auto";
       style.lineHeightPct = 120;
@@ -1506,9 +1519,12 @@ export class DocxCanvasParser {
     const spec = { width: page.bounds.width, height: page.bounds.height, margin };
     const fixed = new Set<CanvasElement>();
     let cursor = 0;
+    let previous: PartialParagraphStyle | undefined;
     let bottom = 0;
     for (const [i, block] of blocks.entries()) {
       if (block.kind === "tbl") {
+        cursor += previous?.spaceAfterPt ?? 0;
+        previous = undefined;
         const table = this.parseNativeWordTable(block.xml, margin.left, width, cursor, 0, styles, numbering, images, i);
         if (table) {
           elements.push(table);
@@ -1521,14 +1537,17 @@ export class DocxCanvasParser {
       const style = this.resolveParagraphStyle(paragraph, styles);
       const label = numbering.next(style);
       const inline = block.xml.includes("<wp:inline");
+      const top = cursor + paragraphGap(previous, style);
       if (!inline) {
-        const flow = this.parseFlowParagraph(paragraph, margin.left, width, cursor, 0, styles, page.pageNumber, i, label);
+        const flow = this.parseFlowParagraph(paragraph, style, margin.left, width, top, 0, styles, page.pageNumber, i, label);
         if (flow.element) {
           elements.push(flow.element);
           bottom = flow.element.bounds.y + flow.element.bounds.height;
-          cursor = bottom + flow.spaceAfterPt;
+          cursor = bottom;
+          previous = style;
         } else if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) {
-          cursor += flow.emptyAdvancePt;
+          cursor = top + flow.emptyAdvancePt;
+          previous = style;
           bottom = cursor;
         }
       }
@@ -1556,7 +1575,6 @@ export class DocxCanvasParser {
       if (row.length) {
         const remaining = Math.max(0, width - row.reduce((w, e) => w + e.bounds.width, 0));
         let x = margin.left + (style.align === "right" ? remaining : style.align === "center" ? remaining / 2 : 0);
-        const top = cursor + (style.spaceBeforePt ?? 0);
         const rowHeight = positionInlineRow(row);
         for (const element of row) {
           element.bounds.x = x;
@@ -1565,7 +1583,8 @@ export class DocxCanvasParser {
         }
         elements.push(...row);
         bottom = top + rowHeight;
-        cursor = bottom + (style.spaceAfterPt ?? 0);
+        cursor = bottom;
+        previous = style;
       }
     }
     const offset = kind === "header" ? running.headerPt : page.bounds.height - running.footerPt - bottom;
@@ -1578,6 +1597,7 @@ export class DocxCanvasParser {
 
   private parseFlowParagraph(
     pXml: string,
+    style: PartialParagraphStyle,
     marginLeftPt: number,
     contentWidthPt: number,
     cursorY: number,
@@ -1589,23 +1609,16 @@ export class DocxCanvasParser {
   ): {
     element: CanvasElement | null;
     lines: ReturnType<typeof wordTextLines>;
-    spaceBeforePt: number;
-    spaceAfterPt: number;
     emptyAdvancePt: number;
   } {
-    const style = this.resolveParagraphStyle(pXml, styleSheet);
     const runs = this.extractRunsFromParagraphXml(pXml, style, styleSheet);
     prependListLabel(runs, listLabel);
-    const spaceBeforePt = style.spaceBeforePt ?? 0;
-    const spaceAfterPt = style.spaceAfterPt ?? 0;
 
     if (runs.length === 0) {
       return {
         element: null,
         lines: [],
-        spaceBeforePt: 0,
-        spaceAfterPt: 0,
-        emptyAdvancePt: (style.fontSizePt || 10) * 1.1 + spaceAfterPt,
+        emptyAdvancePt: wordLineHeight({ ...style, text: "" }),
       };
     }
 
@@ -1625,7 +1638,7 @@ export class DocxCanvasParser {
         id: `flow_p_${pageNumber}_${blockIdx}`,
         name: `Flow Paragraph ${blockIdx}`,
         type: "text",
-        bounds: { x: marginLeftPt + indentLeftPt, y: cursorY + spaceBeforePt, width: boxW, height: estH },
+        bounds: { x: marginLeftPt + indentLeftPt, y: cursorY, width: boxW, height: estH },
         zIndex,
         style: {},
         textRuns: runs,
@@ -1633,8 +1646,6 @@ export class DocxCanvasParser {
         verticalAlign: "top",
         textAutoResize: "HEIGHT",
       },
-      spaceBeforePt,
-      spaceAfterPt,
       emptyAdvancePt: 0,
     };
   }
@@ -1755,8 +1766,7 @@ export class DocxCanvasParser {
     const tblPrXml = properties.match(/<w:tblPr\b[\s\S]*?<\/w:tblPr>/)?.[0] || "";
     const tblGridXml = properties.match(/<w:tblGrid\b[\s\S]*?<\/w:tblGrid>/)?.[0] || "";
     const rtl = isWordToggleEnabled(tblPrXml, "w:bidiVisual") ?? false;
-    const tableMargins = tblPrXml.match(/<w:tblCellMar\b[^>]*>[\s\S]*?<\/w:tblCellMar>/)?.[0] ?? "";
-    const padding = { left: 5.4, right: 5.4, top: 0, bottom: 0, ...wordCellMargins(tableMargins, rtl) };
+    const tableMargins = wordCellMargins(tblPrXml, "tblCellMar", rtl);
 
     const rawColWidthsPt = Array.from(tblGridXml.matchAll(/<w:gridCol\b[\s\S]*?>/g))
       .map((m) => Number(parseXmlAttributes(m[0])["w:w"] ?? 0) / 20);
@@ -1802,6 +1812,7 @@ export class DocxCanvasParser {
 
     for (const [r, row] of rows.entries()) {
       const trPrXml = row.trPr;
+      const rowMargins = wordCellMargins(trPrXml, "tblCellMar", rtl);
       const trHMatch = trPrXml.match(/<w:trHeight\b[\s\S]*?>/);
       const explicitRowHPt = trHMatch
         ? Math.max(0, parseInt(parseXmlAttributes(trHMatch[0])["w:val"] || "0", 10) / 20)
@@ -1833,22 +1844,17 @@ export class DocxCanvasParser {
           spannedW += colWidthsPt[colCursor + dc];
         }
 
-        const { backgroundColor, tableBorders, cellBorders, ...tableTextStyle } =
+        const { backgroundColor, tableBorders, cellBorders, marginRules, verticalAlign: styledAlign, ...tableTextStyle } =
           { ...inherited, ...wordCellFill(tcPrXml, styleSheet.theme) };
 
-        const vAlignMatch = tcPrXml.match(/<w:vAlign\b[\s\S]*?>/);
-        let verticalAlign: "top" | "center" | "bottom" = "top";
-        if (vAlignMatch) {
-          const va = parseXmlAttributes(vAlignMatch[0])["w:val"];
-          if (va === "top" || va === "bottom" || va === "center") verticalAlign = va;
-        }
-
-        const cellMargins = tcPrXml.match(/<w:tcMar\b[^>]*>[\s\S]*?<\/w:tcMar>/)?.[0] ?? "";
-        const insets = { ...padding, ...wordCellMargins(cellMargins, rtl) };
+        const verticalAlign = wordCellAlign(tcPrXml) ?? styledAlign ?? "top";
+        const insets = { left: 5.4, right: 5.4, top: 0, bottom: 0 };
+        for (const rule of marginRules ?? []) Object.assign(insets, rtl ? rule.rtl : rule.ltr);
+        Object.assign(insets, tableMargins, rowMargins, wordCellMargins(tcPrXml, "tcMar", rtl));
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const cellParagraphs: CanvasTextRun[][] = [];
         const paragraphLayouts: CanvasCellParagraph[] = [];
-        let previousAfter = 0;
+        let previous: PartialParagraphStyle | undefined;
         const flatRuns: CanvasTextRun[] = [];
         let cellAlign: "left" | "center" | "right" | "justify" = "left";
         let estCellTextH = 0;
@@ -1857,10 +1863,9 @@ export class DocxCanvasParser {
           const pXml = tcParaXmls[pIdx];
           const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, tableTextStyle);
           if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
-          // Word collapses adjacent before/after spacing. Apply the gap only once.
-          const spaceBeforePt = Math.max(0, previousAfter, pStyle.spaceBeforePt ?? 0);
-          previousAfter = Math.max(0, pStyle.spaceAfterPt ?? 0);
-          const spaceAfterPt = pIdx === tcParaXmls.length - 1 ? previousAfter : 0;
+          const spaceBeforePt = paragraphGap(previous, pStyle);
+          previous = pStyle;
+          const spaceAfterPt = pIdx === tcParaXmls.length - 1 ? Math.max(0, pStyle.spaceAfterPt ?? 0) : 0;
           paragraphLayouts.push({
             align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
             lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,

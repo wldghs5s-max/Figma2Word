@@ -1854,7 +1854,7 @@ ${paraPrEntries}
         const cellId = p.nextId();
         const isHeader = r < (td.headerRowCount ?? 1) ? "1" : "0";
         const pad = cell.innerPaddingPt;
-        const hasPadding = pad && (pad.left || pad.right || pad.top || pad.bottom);
+        const hasPadding = pad !== undefined;
         const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(pad.top ?? 0)}" bottom="${ptToHwpu(pad.bottom ?? 0)}"/>` : "";
 
         trCells.push(`    <hp:tc id="${cellId}" name="" header="${isHeader}" hasMargin="${hasPadding ? 1 : 0}" protect="0" editable="1" dirty="0" borderFillIDRef="${cellBorderFillId}">

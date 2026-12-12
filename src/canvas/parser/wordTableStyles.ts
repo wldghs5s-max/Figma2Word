@@ -1,6 +1,43 @@
+import type { CanvasPadding, CanvasTableCell } from "../types.js";
 import { parseXmlAttributes } from "./wordXml.js";
 import { WordThemeColors } from "./wordThemeColors.js";
 import type { WordBorderProperties } from "./wordTableBorders.js";
+
+export function wordCellMargins(properties: string, group: "tblCellMar" | "tcMar", rtl: boolean): CanvasPadding {
+  const xml = properties.match(new RegExp("<w:" + group + "\\b[^>]*?/>|<w:" + group + "\\b[^>]*>[\\s\\S]*?</w:" + group + ">"))?.[0] ?? "";
+  const result: CanvasPadding = {};
+  for (const [tag, side] of xml.matchAll(/<w:(top|bottom|left|right|start|end)\b[^>]*>/g)) {
+    const attrs = parseXmlAttributes(tag);
+    const value = attrs["w:type"] === "nil" ? 0 : Number(attrs["w:w"]) / 20;
+    if (attrs["w:type"] && !["nil", "dxa"].includes(attrs["w:type"])) continue;
+    if (!Number.isFinite(value) || value < 0) continue;
+    const edge = side === "start" ? (rtl ? "right" : "left") : side === "end" ? (rtl ? "left" : "right") : side;
+    result[edge as keyof CanvasPadding] = value;
+  }
+  return result;
+}
+
+export interface WordCellLayout {
+  verticalAlign?: CanvasTableCell["verticalAlign"];
+  marginRules?: { ltr: CanvasPadding; rtl: CanvasPadding }[];
+}
+
+export function wordCellAlign(xml: string): CanvasTableCell["verticalAlign"] {
+  const align = value(xml, "vAlign");
+  if (align === "top" || align === "center" || align === "bottom") return align;
+}
+
+/** Resolve logical sides independently at each level. A child left can replace an inherited start. */
+export function wordCellLayout(xml: string): WordCellLayout {
+  const layout: WordCellLayout = {};
+  const align = wordCellAlign(xml);
+  if (align) layout.verticalAlign = align;
+  for (const group of ["tblCellMar", "tcMar"] as const) {
+    if (!xml.includes("<w:" + group)) continue;
+    (layout.marginRules ??= []).push({ ltr: wordCellMargins(xml, group, false), rtl: wordCellMargins(xml, group, true) });
+  }
+  return layout;
+}
 
 export function wordCellFill(tcPr: string, theme: WordThemeColors): { backgroundColor?: string | null } {
   const shading = tcPr.match(/<w:shd\b[^>]*>/)?.[0];
@@ -30,14 +67,15 @@ interface Definition<T> {
   rules: Map<string, T>;
 }
 
-function merge<T extends WordBorderProperties>(base: T, override?: Partial<T>): T {
+function merge<T extends WordBorderProperties & WordCellLayout>(base: T, override?: Partial<T>): T {
   if (!override) return base;
   return { ...base, ...override,
+    marginRules: [...(base.marginRules ?? []), ...(override.marginRules ?? [])],
     tableBorders: { ...base.tableBorders, ...override.tableBorders },
     cellBorders: { ...base.cellBorders, ...override.cellBorders } };
 }
 
-export class WordTableStyles<T extends WordBorderProperties> {
+export class WordTableStyles<T extends WordBorderProperties & WordCellLayout> {
   private definitions = new Map<string, Definition<T>>();
   private defaultId?: string;
 
