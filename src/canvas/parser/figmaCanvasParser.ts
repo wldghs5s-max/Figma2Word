@@ -17,6 +17,7 @@ import {
 } from "../../parser/types.js";
 import { isA4Ratio } from "../../pipeline/index.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
+import { clipLine } from "../geometry/lineGeometry.js";
 import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
@@ -1171,8 +1172,7 @@ export class FigmaCanvasParser {
             child.type === "FRAME" ||
             child.type === "VECTOR" ||
             child.type === "INSTANCE" ||
-            child.type === "IMAGE" ||
-            child.type === "LINE"
+            child.type === "IMAGE"
           ) {
             if (xPt < activeClip.x) {
               wPt = Math.max(1, wPt + (xPt - activeClip.x));
@@ -1462,31 +1462,27 @@ export class FigmaCanvasParser {
             geometryProvenance: "PRIMITIVE_SHAPE",
           });
         } else if (child.type === "LINE") {
-          let lineW = wPt;
-          let lineH = hPt;
-          const rawRot = (child as any).rotation;
-          if (typeof rawRot === "number" && lineW > 0 && lineH === 0) {
-            const absRot = Math.abs(rawRot);
-            if (
-              Math.abs(absRot - Math.PI / 2) < 0.1 ||
-              Math.abs(absRot - 90) < 5
-            ) {
-              lineH = lineW;
-              lineW = 0;
-            }
+          // The absolute box already includes rotation. Only use the angle to select corners.
+          const rawRot = child.rotation ?? 0;
+          const angle = Math.abs(rawRot) <= Math.PI * 2 + 0.01 ? -rawRot : rawRot * Math.PI / 180;
+          const reverseX = Math.cos(angle) < -1e-8, reverseY = Math.sin(angle) < -1e-8;
+          let lineW = origWPt, lineH = origHPt;
+          // Legacy inputs can supply an unrotated horizontal box for a vertical divider.
+          if (lineW > 0 && !lineH && Math.abs(Math.cos(angle)) < 1e-8) {
+            lineH = lineW;
+            lineW = 0;
           }
+          const geometry = clipLine(
+            origXPt + (reverseX ? lineW : 0), origYPt + (reverseY ? lineH : 0),
+            origXPt + (reverseX ? 0 : lineW), origYPt + (reverseY ? 0 : lineH), activeClip,
+          );
+          if (!geometry) continue;
           pushElement({
             id: child.id,
             name: child.name,
             type: "line",
-            bounds: {
-              x: xPt,
-              y: yPt,
-              width: lineW,
-              height: lineW === 0 && lineH > 0 ? lineH : Math.max(lineH, 1),
-            },
+            ...geometry,
             zIndex: currentZIndex++,
-            rotation: rawRot,
             opacity: finalElemOpacity,
             style: this.extractStyle(child, scaleX),
             sourceNodeId: child.id,

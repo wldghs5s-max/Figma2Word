@@ -293,6 +293,8 @@ export interface CanvasElement {
   zIndex: number;
   rotation?: number; // clockwise degrees
   rotationUnit?: "deg"; // absent in older Figma IR, which stored radians
+  /** For lines, bounds span the two endpoints. A reversed axis starts at its maximum. */
+  lineDirection?: { reverseX: boolean; reverseY: boolean };
   opacity?: number; // 0.0 ~ 1.0
   style: CanvasStyle;
   

@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { lineFromEndpoints } from "../geometry/lineGeometry.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -17,7 +18,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellFill } from "./wordTableStyles.js";
 import { WordThemeColors } from "./wordThemeColors.js";
-import { selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
+import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import { wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
@@ -1085,13 +1086,12 @@ export class DocxCanvasParser {
 
     // 1. Line shape (<v:line from="..." to="..."/>)
     if (tag === "line") {
-      const [x1, y1] = parseCoordPair(attrs["from"]);
-      const [x2, y2] = parseCoordPair(attrs["to"]);
-
-      const x = Math.min(x1, x2);
-      const y = Math.min(y1, y2);
-      const width = Math.abs(x2 - x1);
-      const height = Math.abs(y2 - y1);
+      let [x1, y1] = parseCoordPair(attrs["from"]);
+      let [x2, y2] = parseCoordPair(attrs["to"]);
+      // Word may sort each axis independently on save and encode its direction in style.
+      const flip = (styleMap.flip ?? "").toLowerCase();
+      if (flip.includes("x")) [x1, x2] = [x2, x1];
+      if (flip.includes("y")) [y1, y2] = [y2, y1];
 
       const strokeColor = attrs["strokecolor"] ? attrs["strokecolor"] : undefined;
       const strokeWidth = attrs["strokeweight"] ? parsePt(attrs["strokeweight"]) : 1;
@@ -1100,7 +1100,7 @@ export class DocxCanvasParser {
         id: elementId,
         name: elementName || "Line",
         type: "line",
-        bounds: { x, y, width, height },
+        ...lineFromEndpoints(x1, y1, x2, y2),
         zIndex,
         style: {
           strokeColor,
@@ -1663,8 +1663,9 @@ export class DocxCanvasParser {
         const extAttrs = parseXmlAttributes(extMatch[0]);
         const cx = parseInt(extAttrs["cx"] || "0", 10);
         const cy = parseInt(extAttrs["cy"] || "0", 10);
-        if (cx > 0) widthPt = Math.round((cx / 12700) * 100) / 100;
-        if (cy > 0) heightPt = Math.round((cy / 12700) * 100) / 100;
+        const line = isWordLine(dXml);
+        if (cx > 0 || (line && cx === 0)) widthPt = Math.round((cx / 12700) * 100) / 100;
+        if (cy > 0 || (line && cy === 0)) heightPt = Math.round((cy / 12700) * 100) / 100;
       }
 
       const anchorTag = dXml.match(/<wp:anchor\b[^>]*>/)?.[0];
@@ -1714,7 +1715,7 @@ export class DocxCanvasParser {
         }
         const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
         elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx), name: info.name,
-          bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign });
+          bounds: shape.bounds ?? bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign });
         continue;
       }
       if (!resId) continue;

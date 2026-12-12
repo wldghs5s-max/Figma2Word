@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import {
   CanvasDocument,
@@ -933,16 +934,15 @@ export class DocxCanvasRenderer {
     if (elem.type === "line") {
       const strokeColor = cleanHex(elem.style.strokeColor, "000000");
       const strokeW = elem.style.strokeWidth ? elem.style.strokeWidth.toFixed(2) : "1.00";
-      const lineSpanX = width < 1 && height > 1 ? 0 : width;
-      const lineSpanY = height <= 1 && width > 1 ? 0 : height;
+      const { x1, y1, x2, y2 } = lineEndpoints(elem);
       const dashChild = elem.style.strokeDashed ? '<v:stroke dashstyle="dash"/>' : "";
       return `<w:r>
   <w:pict>
     <v:line id="${shapeId}"
             ${altAttr}
             ${titleAttr}
-            from="${x.toFixed(3)}pt,${y.toFixed(3)}pt"
-            to="${(x + lineSpanX).toFixed(3)}pt,${(y + lineSpanY).toFixed(3)}pt"
+            from="${(x + x1).toFixed(3)}pt,${(y + y1).toFixed(3)}pt"
+            to="${(x + x2).toFixed(3)}pt,${(y + y2).toFixed(3)}pt"
             style="position:absolute;z-index:${z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page"
             strokecolor="#${strokeColor}"
             strokeweight="${strokeW}pt">${dashChild}</v:line>

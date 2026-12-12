@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import {
   CanvasDocument,
@@ -1119,8 +1120,9 @@ ${paraPrEntries}
 
     // 2. Line (Canonical representation: thin filled rect for H/V dividers matching authentic Hancom, or native hp:line)
     if (elem.type === "line") {
-      const isHorizontal = elem.bounds.height <= 4 || elem.bounds.width >= elem.bounds.height * 2;
-      const isVertical = elem.bounds.width <= 4 || elem.bounds.height >= elem.bounds.width * 2;
+      const { x1, y1, x2, y2 } = lineEndpoints(elem);
+      const isHorizontal = y1 === y2;
+      const isVertical = x1 === x2;
       const isSolid = !elem.style.strokeDashed;
 
       // Authentic Hancom standard: 100% of horizontal/vertical dividers are serialized as thin filled rectangles
@@ -1155,8 +1157,8 @@ ${paraPrEntries}
       const strokeColor = cleanHex(elem.style.strokeColor, "000000");
       const strokeW = String(Math.max(1, ptToHwpu(elem.style.strokeWidth || 1)));
       const strokeStyle = elem.style.strokeDashed ? "DASH" : "SOLID";
-      const lineShapeW = Math.max(1, wHwpu);
-      const lineShapeH = Math.max(0, hHwpu);
+      const lineShapeW = Math.max(1, ptToHwpu(Math.abs(x2 - x1)));
+      const lineShapeH = Math.max(1, ptToHwpu(Math.abs(y2 - y1)));
       return [
         this.renderLineXml({
           id: lineId,
@@ -1165,8 +1167,8 @@ ${paraPrEntries}
           y: yHwpu,
           w: lineShapeW,
           h: lineShapeH,
-          startPt: { x: 0, y: 0 },
-          endPt: { x: lineShapeW, y: lineShapeH },
+          startPt: { x: ptToHwpu(x1), y: ptToHwpu(y1) },
+          endPt: { x: ptToHwpu(x2), y: ptToHwpu(y2) },
           colorHex: strokeColor,
           width: strokeW,
           style: strokeStyle,
