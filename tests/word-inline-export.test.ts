@@ -104,3 +104,46 @@ it("anchors the footer below its final paragraph spacing, including a text-only 
   expect(y("Footer line")).toBe(490 - 20 - 14 - 22);
   expect(y("Footer ")).toBe(y("Footer line") - 10 - 22);
 });
+
+async function offsets(input: Buffer) {
+  const result = await new CanvasPipeline().convertDocxToHwpx(input);
+  const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+  const section = await pkg.file("Contents/section0.xml")!.async("string");
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  const styles = new Map([...header.matchAll(/<hh:charPr id="(\d+)"[^>]*>[\s\S]*?<hh:offset hangul="(-?\d+)" latin="(-?\d+)"/g)]
+    .map(m => [m[1], [+m[2], +m[3]]]));
+  return [...section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:(?:t>([^<]*)|pic\b)/g)]
+    .map(m => ({ text: m[2] ?? "picture", offset: styles.get(m[1]) }));
+}
+
+it("aligns fixed-line text with the picture baseline without shifting the picture or a wrapped paragraph", async () => {
+  const spans = await offsets(await makeInlineAlignmentReport());
+  expect(spans.filter(r => r.text === "Invoice ").map(r => r.offset)).toEqual([[20, 20], [20, 20], [20, 20]]);
+  expect(spans.find(r => r.text.startsWith("The registration"))?.offset).toEqual([0, 0]);
+  const pictures = spans.filter(r => r.text === "picture");
+  expect(pictures).toHaveLength(21);
+  expect(pictures.every(r => r.offset?.every(v => v === 0))).toBe(true);
+});
+
+it("keeps unshifted and shifted copies of an identical character style and leaves automatic spacing alone", async () => {
+  const pkg = await JSZip.loadAsync(await makeInlineReport());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  const first = body.match(/<w:p>[\s\S]*?<\/w:p>/)![0];
+  const plain = first.replace(/<w:drawing>[\s\S]*?<\/w:drawing>/, "");
+  const auto = first.replace('w:lineRule="exact"', 'w:lineRule="auto"');
+  pkg.file("word/document.xml", body.replace(first, first + plain + auto));
+  const spans = await offsets(await pkg.generateAsync({ type: "nodebuffer" }));
+  expect(spans.filter(r => r.text === "Invoice 1048").map(r => r.offset)).toEqual([[20, 20], [0, 0], [0, 0], [20, 20], [20, 20]]);
+});
+
+it("preserves measured zero leading for a tall inline picture through the DOCX textbox", async () => {
+  const pkg = await JSZip.loadAsync(await makeInlineReport());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  pkg.file("word/document.xml", body.replaceAll('cy="152400"', 'cy="266700"'));
+  const input = await pkg.generateAsync({ type: "nodebuffer" });
+  const { direct, via } = await roundtrip(input);
+  expect(direct.pages[0].elements[0].inlineRow?.firstLineLeadingPt).toBe(0);
+  expect(via.pages[0].elements[0].firstLineLeadingPt).toBe(0);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct);
+  expect(await offsets(docx)).toEqual(await offsets(input));
+});

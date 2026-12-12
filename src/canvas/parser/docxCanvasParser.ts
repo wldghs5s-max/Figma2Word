@@ -280,10 +280,11 @@ function measurePictureParagraph(
   const inset = indent.leftPt || indent.rightPt || indent.firstLinePt ? indent : undefined;
   const fixed = style.lineHeightRule === "exact" && lines.length === 1 ? style.lineHeightPt : undefined;
   const tallest = fixed ? runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10), 0) : 0;
+  const firstLineLeadingPt = runs.length ? wordFirstLineLeading(measured, lines[0].end) : undefined;
   return {
     paragraphIndent: measuredIndent(inset, lines),
-    singleLineOffsetPt: fixed && tallest && tallest <= fixed ? wordInlineBaseline(fixed, tallest) - tallest : undefined,
-    firstLineLeadingPt: runs.length ? wordFirstLineLeading(measured, lines[0].end) : undefined,
+    singleLineOffsetPt: fixed && tallest && tallest <= fixed ? firstLineLeadingPt ?? 0 : undefined,
+    firstLineLeadingPt,
     height: wordTextHeight(lines),
   };
 }
@@ -1537,7 +1538,7 @@ export class DocxCanvasParser {
         const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
         const layout = measurePictureParagraph(pRuns, pStyle, innerWidth, wordIndent(pStyle, undefined, innerWidth));
         paragraphIndent = layout.paragraphIndent;
-        firstLineLeadingPt = layout.firstLineLeadingPt;
+        firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt;
       }
       if (textRuns.length > 0) {
         const lastRun = textRuns[textRuns.length - 1];

@@ -101,7 +101,10 @@ function linearBrushXml(gradient: CanvasGradient | undefined, alpha: number): st
   return `<hc:fillBrush><hc:gradation type="LINEAR" angle="${angle}" centerX="${centerX}" centerY="${centerY}" step="50" colorNum="2" stepCenter="50" alpha="${alpha}"><hc:color value="#${cleanHex(start.color)}"/><hc:color value="#${cleanHex(end.color)}"/></hc:gradation></hc:fillBrush>`;
 }
 
+type CharacterId = (run: CanvasTextRun, offsetPct?: number) => number;
+
 interface CharPrKey {
+  offsetPct: number;
   fontId: number;
   eastAsiaId: number;
   highAnsiId: number;
@@ -477,7 +480,7 @@ export class HwpxCanvasRenderer {
       fontRegistry.set(face, id);
       return id;
     };
-    const getCharPrId = (run: CanvasTextRun): number => {
+    const getCharPrId: CharacterId = (run, offsetPct = 0) => {
       const font = run.fontFamily?.trim() || "맑은 고딕";
       const fontId = registerFont(font);
       const eastAsiaId = registerFont(run.eastAsiaFontFamily?.trim() || font);
@@ -488,6 +491,7 @@ export class HwpxCanvasRenderer {
           ? Math.max(-50, Math.min(50, Math.round((run.letterSpacingPt / fontSizePt) * 100)))
           : 0;
       const key: CharPrKey = {
+        offsetPct,
         fontId, eastAsiaId, highAnsiId,
         fontSizePt,
         colorHex: cleanHex(run.color, "000000"),
@@ -497,7 +501,7 @@ export class HwpxCanvasRenderer {
         strike: !!run.strike,
         letterSpacingPct,
       };
-      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}`;
+      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}_${key.offsetPct}`;
       if (charPrRegistry.has(serialized)) {
         return charPrRegistry.get(serialized)!;
       }
@@ -748,6 +752,7 @@ ${items}
       const heightHwpu = Math.round(key.fontSizePt * 100);
       const emphasisXml = (key.italic ? "<hh:italic/>" : "") + (key.bold ? "<hh:bold/>" : "");
       const ls = key.letterSpacingPct || 0;
+      const offset = key.offsetPct;
       const underlineXml = key.underline
         ? `\n      <hh:underline type="BOTTOM" shape="SOLID" color="#${key.colorHex}"/>`
         : "";
@@ -759,7 +764,7 @@ ${items}
       <hh:ratio hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
       <hh:spacing hangul="${ls}" latin="${ls}" hanja="${ls}" japanese="${ls}" other="${ls}" symbol="${ls}" user="${ls}"/>
       <hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
-      <hh:offset hangul="0" latin="0" hanja="0" japanese="0" other="0" symbol="0" user="0"/>${emphasisXml}${underlineXml}${strikeXml}
+      <hh:offset hangul="${offset}" latin="${offset}" hanja="${offset}" japanese="${offset}" other="${offset}" symbol="${offset}" user="${offset}"/>${emphasisXml}${underlineXml}${strikeXml}
     </hh:charPr>`;
     }
 
@@ -832,7 +837,7 @@ ${paraPrEntries}
     doc: CanvasDocument,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     gradientBrush: GradientBrush,
-    getCharPrId: (run: CanvasTextRun) => number,
+    getCharPrId: CharacterId,
     getParaPrId: ParagraphId,
     getBorderFillId: (params: BorderFillParams) => number
   ): string {
@@ -958,7 +963,7 @@ ${paraPrEntries}
     elem: CanvasElement,
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     gradientBrush: GradientBrush,
-    getCharPrId: (run: CanvasTextRun) => number,
+    getCharPrId: CharacterId,
     getParaPrId: ParagraphId,
     getBorderFillId: (params: BorderFillParams) => number,
     resources?: Record<string, CanvasResource>
@@ -1224,7 +1229,9 @@ ${paraPrEntries}
         maxFs, 0, 0, elem.paragraphIndent, line > 0
       );
 
-      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture);
+      const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&
+        elem.bounds.height <= spacingRun.lineHeightPt + 0.01 && elem.firstLineLeadingPt !== undefined;
+      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture, fixedLine);
 
       const drawName = escapeXml(elem.name || elem.id || "");
       const cornerRadiusPt = elem.style?.cornerRadius || 0;
@@ -1751,12 +1758,16 @@ ${paraPrEntries}
 
   private renderRunParagraphs(
     para: CanvasTextRun[], paraId: number | ((index: number, count: number) => number),
-    startId: number, getCharPrId: (run: CanvasTextRun) => number,
-    renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string
+    startId: number, getCharPrId: CharacterId,
+    renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string,
+    fixedLine: boolean
   ): string[] {
     const lines: string[][] = [[]];
+    // Word puts the bottom of the image on the text baseline. In Hancom,
+    // lower the text by the descent (one fifth of an em) on a measured line.
+    const lowerText = fixedLine && para.some(r => r.inlinePicture) && !para.some(r => /[\r\n]/.test(r.text));
     for (const run of scriptFontRuns(para)) {
-      const charId = getCharPrId(run);
+      const charId = getCharPrId(run, lowerText && !run.inlinePicture ? 20 : 0);
       if (run.inlinePicture) {
         const pic = renderPicture(run.inlinePicture);
         if (pic) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}">${pic}</hp:run>`);
@@ -1792,7 +1803,7 @@ ${paraPrEntries}
     tableData: CanvasTableData;
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string;
     nextId: () => number;
-    getCharPrId: (run: CanvasTextRun) => number;
+    getCharPrId: CharacterId;
     getParaPrId: ParagraphId;
     getBorderFillId: (params: BorderFillParams) => number;
   }): string {
@@ -1898,7 +1909,8 @@ ${paraPrEntries}
             layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0);
-          parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture));
+          parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture,
+            layout?.singleLineOffsetPt !== undefined));
         }
 
         const vertAlignAttr =

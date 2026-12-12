@@ -37,6 +37,19 @@ it("retains the first-line baseline independently of source cell insets", async 
   expect([...section.matchAll(/<hp:cellMargin [^>]*top="(\d+)"/g)].map(m => +m[1])).toEqual([560, 880, 720, 400]);
 });
 
+it("distinguishes text leading from picture baseline offsets on alternating fixed lines", async () => {
+  const pkg = await JSZip.loadAsync(await makeCellAlignmentReport());
+  const body = await pkg.file("word/document.xml")!.async("string");
+  pkg.file("word/document.xml", body.replace(/<w:drawing>[\s\S]*?<\/w:drawing>/, ""));
+  const { source, target } = await tableRoundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+  for (const table of [source, target]) {
+    const layouts = table.cells[0][0].paragraphLayouts!;
+    expect(layouts[0].singleLineOffsetPt).toBeCloseTo(8);
+    expect(layouts[1].singleLineOffsetPt).toBeCloseTo(10.4);
+    expect(layouts[2].singleLineOffsetPt).toBeCloseTo(4);
+  }
+});
+
 it("distinguishes a manual line break from a new paragraph and measures the hanging indent again", async () => {
   const { source, target, word } = await tableRoundtrip(await makeMixedIndentReport());
   const indents = (cell: CanvasTableCell) => cell.paragraphLayouts?.[0].paragraphIndent;
