@@ -381,6 +381,52 @@ function savedBoxes(...shapes: string[]) {
     "</w:p></w:body></w:document>").generateAsync({ type: "nodebuffer" });
 }
 
+it.each([0, 2])("preserves %i repeating rows on each page through positioned Word cells", async count => {
+  const rows = Array.from({ length: 5 }, (_, i) => "<w:tr><w:trPr>" +
+    (i < count ? "<w:tblHeader/>" : "") + '<w:trHeight w:val="440" w:hRule="exact"/></w:trPr>' +
+    "<w:tc><w:p><w:r><w:t>Row " + i + "</w:t></w:r></w:p></w:tc></w:tr>").join("");
+  const xml = "<w:document><w:body><w:tbl>" + rows + '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="3200"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>';
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(input);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  const via = await pipe.convertDocxToHwpx(docx);
+  for (const result of [direct, via]) {
+    const tables = result.canvasDocument.pages.map(p => p.elements[0].tableData!);
+    expect(tables.map(t => t.headerRowCount)).toEqual([count, count]);
+    expect(tables[1].cells.map(row => row[0].textRuns[0].text)).toEqual(count ? ["Row 0", "Row 1", "Row 4"] : ["Row 4"]);
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect([...section.matchAll(/<hp:tbl\b[^>]*repeatHeader="(\d)"/g)].map(m => m[1])).toEqual(count ? ["1", "1"] : ["0", "0"]);
+    expect([...section.matchAll(/<hp:tc\b[^>]*header="(\d)"/g)].map(m => m[1]).join("")).toBe(count ? "1100110" : "00000");
+  }
+  expect([...word.matchAll(/<v:rect\b[^>]*\bid="[^"]*_hdr(\d+)"/g)].map(m => +m[1])).toEqual([count, count]);
+});
+
+it("reads header and inset markers together on a single cell saved by Word", async () => {
+  const { source, target, word, section } = await tableRoundtrip(await savedBoxes(
+    savedRect(0, "top", "", 'inset="5.4pt,0,4.8pt,0"', "s_2_0_inset14_hdr0")));
+  for (const table of [source, target]) {
+    expect(table.headerRowCount).toBe(0);
+    expect(table.cells[0][0].innerPaddingPt?.right).toBe(5.5);
+  }
+  expect(word).toMatch(/<v:rect\b[^>]*\bid="s_\d+_\d+_inset14_hdr0"/);
+  expect(section).toMatch(/<hp:tbl\b[^>]*repeatHeader="0"/);
+  expect(section).toMatch(/<hp:tc\b[^>]*header="0"/);
+});
+
+it.each([["", ""], ["_hdr3", ""], ["_hdr0", "_hdr2"]])(
+  "keeps legacy header defaults for missing or inconsistent cell markers (%s, %s)", async (first, second) => {
+    const { source, target, word, section } = await tableRoundtrip(await savedBoxes(
+      savedRect(0, "top", "", "", "s_2_0" + first), savedRect(1, "top", "", "", "s_2_1" + second)));
+    expect(source.headerRowCount).toBeUndefined();
+    expect(target.headerRowCount).toBeUndefined();
+    expect(word).not.toContain("_hdr");
+    expect(section).toMatch(/<hp:tbl\b[^>]*repeatHeader="1"/);
+    expect([...section.matchAll(/<hp:tc\b[^>]*header="(\d)"/g)].map(m => m[1])).toEqual(["1", "0"]);
+  });
+
 it("reads resaved shape anchors and gives explicit textbox alignment precedence", async () => {
   const { source, target, section } = await tableRoundtrip(await savedBoxes(
     savedRect(0, "top"), savedRect(1, "middle"), savedRect(2, "bottom"),

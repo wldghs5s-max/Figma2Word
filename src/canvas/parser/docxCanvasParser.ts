@@ -73,7 +73,11 @@ function parsePt(valStr?: string): number {
 
 const cellIdPattern = /^(.+)_c_(\d+)_(\d+)$/;
 type WordCellContent = Pick<CanvasTableCell, "textRuns" | "paragraphs" | "paragraphLayouts" | "align" | "firstLineLeadingPt">;
-type VmlElement = CanvasElement & { cellContent?: WordCellContent; gridBorder?: CanvasBorder };
+type VmlElement = CanvasElement & {
+  cellContent?: WordCellContent;
+  gridBorder?: CanvasBorder;
+  tableHeaderRows?: number;
+};
 
 function readGridBorder(xml: string, color: string, widthPt: number): CanvasBorder {
   const stroke = parseXmlAttributes(xml.match(/<v:stroke\b[^>]*>/)?.[0] ?? "");
@@ -1492,7 +1496,8 @@ export class DocxCanvasParser {
     // A cell-like suffix alone isn't enough to promote an isolated label.
     const savedRect = tag === "rect" && !!attrs["o:spid"];
     const cellShape = tag === "rect" && cellIdPattern.test(altText ?? "")
-      ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?$/) : undefined;
+      ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+))?$/) : undefined;
+    const header = cellShape?.[2] === undefined ? {} : { tableHeaderRows: Number(cellShape[2]) };
     const savedCell = savedRect && cellShape && altText.match(cellIdPattern);
     const elementName = titleText || attrs["name"] ||
       (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
@@ -1720,7 +1725,7 @@ export class DocxCanvasParser {
       return {
         id: elementId, name: elementName, type: "text", bounds: { x, y, width, height }, zIndex,
         rotation, style, innerPaddingPt, verticalAlign, textRuns: content.textRuns,
-        paragraphAlign: content.align, cellContent: content,
+        paragraphAlign: content.align, cellContent: content, ...header,
       };
     }
     const parasToProcess = paragraphs.length > 0 ? paragraphs : [shapeXml];
@@ -1823,6 +1828,7 @@ export class DocxCanvasParser {
     return {
       id: elementId,
       name: elementName,
+      ...header,
       type,
       bounds: { x, y, width, height },
       zIndex,
@@ -2686,6 +2692,10 @@ export class DocxCanvasParser {
         row.sort((a, b) => a.col - b.col);
       }
 
+      // Legacy exports and Figma tables can have no explicit header count.
+      // Keep that distinction from zero and ignore ambiguous or out-of-range markers.
+      const marked = members.filter(({ elem }) => elem.tableHeaderRows !== undefined);
+      const count = marked.length === 1 ? marked[0].elem.tableHeaderRows : undefined;
       tableElements.push({
         id: tableId,
         name: fallbackName,
@@ -2701,6 +2711,7 @@ export class DocxCanvasParser {
         tableData: {
           rowCount,
           colCount,
+          ...(count !== undefined && count <= rowCount && { headerRowCount: count }),
           colWidthsPt,
           rowHeightsPt,
           cells: rowsBucket,

@@ -784,7 +784,8 @@ export class DocxCanvasRenderer {
     imageRelMap: Map<string, string>,
     nextDrawingId: () => number,
     resources?: Record<string, CanvasResource>,
-    tableCell?: CanvasTableCell
+    tableCell?: CanvasTableCell,
+    headerRowCount?: number
   ): string {
     const isTableCell = !!tableCell;
     const layouts = tableCell?.paragraphLayouts;
@@ -962,7 +963,11 @@ export class DocxCanvasRenderer {
             paragraphAlign: cell.align,
             verticalAlign: cell.verticalAlign || (r === 0 ? "center" : "top"),
           };
-          renderedCells.push(this.renderElement(pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, nextDrawingId, resources, cell));
+          // A positioned table has no w:tblHeader. Mark just the first cell of each fragment.
+          renderedCells.push(this.renderElement(
+            pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, nextDrawingId, resources, cell,
+            subIdx === 0 ? td.headerRowCount : undefined
+          ));
           if (borders) {
             const edges = tableEdges(elem.id, cell, cellElem.bounds);
             for (const side of Object.keys(edges) as Array<keyof typeof edges>) {
@@ -1593,9 +1598,11 @@ export class DocxCanvasRenderer {
         }/>`
       : "";
 
-    // Word retains the shape id through editing. Record only the adjustment,
-    // so subsequent margin edits survive reimport, including on narrow cells.
-    const rectId = insetCorrection ? `${shapeId}_inset${insetCorrection}` : shapeId;
+    // Word retains the shape id through editing. Store the inset adjustment
+    // separately from the header count so that margin edits survive reimport.
+    const inset = insetCorrection ? `_inset${insetCorrection}` : "";
+    const header = headerRowCount !== undefined && headerRowCount >= 0 && Number.isSafeInteger(headerRowCount) ? `_hdr${headerRowCount}` : "";
+    const rectId = shapeId + inset + header;
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"
