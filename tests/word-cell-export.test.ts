@@ -272,6 +272,32 @@ it("reads resaved shape anchors and gives explicit textbox alignment precedence"
   expect(section).toContain('vertAlign="BOTTOM"');
 });
 
+it("keeps the usable Word grid width when a VML outline consumes both inner edges", async () => {
+  const cell = (size: number, left = 108, right = 108) =>
+    '<w:tc><w:tcPr><w:tcBorders><w:top w:val="' + (size ? 'single' : 'nil') + '" w:sz="' + size +
+    '"/></w:tcBorders><w:tcMar><w:left w:type="dxa" w:w="' + left + '"/><w:right w:type="dxa" w:w="' +
+    right + '"/></w:tcMar></w:tcPr><w:p><w:r><w:t>Volume 24</w:t></w:r></w:p></w:tc>';
+  const row = [cell(2), cell(4), cell(6), cell(8), cell(0), cell(4, 108, 0), cell(4, 3, 3), cell(4, 0, 0)];
+  const body = '<w:document><w:body><w:tbl><w:tr>' + row.join("") + '</w:tr></w:tbl></w:body></w:document>';
+  const input = await new JSZip().file("word/document.xml", body).generateAsync({ type: "nodebuffer" });
+  const { source, target, word } = await tableRoundtrip(input);
+  const insets = [...word.matchAll(/<v:textbox [^>]*inset="([^"]+)"/g)].map(m => m[1].split(",").map(parseFloat));
+  expect(insets.map(s => s[2])).toEqual([5.2, 4.9, 4.7, 4.4, 5.4, -0.5, -0.15, 0]);
+  expect(insets.map(s => s[0])).toEqual([5.4, 5.4, 5.4, 5.4, 5.4, 5.4, 0.15, 0]);
+  expect(target.cells[0].map(c => c.innerPaddingPt)).toEqual(source.cells[0].map(c => c.innerPaddingPt));
+  expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+});
+
+it("recovers the adjusted inset once after Word saves a cell, retaining later margin edits", async () => {
+  const { source, target, word } = await tableRoundtrip(await savedBoxes(
+    savedRect(0, "top", "", 'inset="5.4pt,0,4.8pt,0"', "s_2_0_inset14")));
+  for (const table of [source, target]) {
+    expect(table.cells[0][0].innerPaddingPt).toEqual({ left: 5.4, right: 5.5, top: 0, bottom: 0 });
+    expect(table.cells[0][0].textRuns[0].text).toBe("Edited");
+  }
+  expect(word).toContain('inset="5.40pt,0.00pt,4.80pt,0.00pt"');
+});
+
 it("restores omitted VML inset defaults without adding padding to explicit zeros", async () => {
   const { source, target } = await tableRoundtrip(await savedBoxes(
     savedRect(0, "top"), savedRect(1, "top", "", 'inset="0,0,0,0"'),

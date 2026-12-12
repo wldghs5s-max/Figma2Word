@@ -13,6 +13,7 @@ import {
   CanvasBounds,
   canvasRotationDegrees,
   ptToTwip,
+  twipToPt,
 } from "../types.js";
 
 export interface DocxCanvasRendererOptions {
@@ -1386,12 +1387,21 @@ export class DocxCanvasRenderer {
     )}pt;z-index:${z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page;${wrapStyle}${rotStyle}`;
 
     let textboxContentXml = "";
+    let insetCorrection = 0;
     if (isText && elem.textRuns) {
       const pad = elem.innerPaddingPt || {};
       const padTop = pad.top ?? 0;
-      const padRight = pad.right ?? 0;
+      let padRight = pad.right ?? 0;
       const padBottom = pad.bottom ?? 0;
       const padLeft = pad.left ?? 0;
+      if (layouts?.length && hasStroke) {
+        // Word subtracts a whole number of twips at each inner edge of a VML
+        // outline. Native cells already include that space in their margins.
+        // Keep the text origin fixed and never reclaim more than both margins.
+        const halfStroke = Math.floor(ptToTwip(style.strokeWidth!) / 2);
+        insetCorrection = Math.min(2 * halfStroke, Math.max(0, ptToTwip(padLeft + padRight)));
+        padRight -= twipToPt(insetCorrection);
+      }
       const insetAttr = `inset="${padLeft.toFixed(2)}pt,${padTop.toFixed(2)}pt,${padRight.toFixed(2)}pt,${padBottom.toFixed(2)}pt"`;
 
       const firstLineHeight = elem.textRuns.find((r) => r.lineHeightPt)?.lineHeightPt;
@@ -1560,9 +1570,12 @@ export class DocxCanvasRenderer {
         }/>`
       : "";
 
+    // Word retains the shape id through editing. Record only the adjustment,
+    // so subsequent margin edits survive reimport, including on narrow cells.
+    const rectId = insetCorrection ? `${shapeId}_inset${insetCorrection}` : shapeId;
     return `<w:r>
   <w:pict>
-    <${tag} id="${shapeId}"
+    <${tag} id="${rectId}"
             ${altAttr}
             ${titleAttr}
             style="${shapeStyle}"

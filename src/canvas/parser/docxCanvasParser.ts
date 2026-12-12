@@ -14,6 +14,7 @@ import {
   CanvasStyle,
   CanvasPadding,
   CanvasBounds,
+  twipToPt,
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
 
@@ -1339,7 +1340,9 @@ export class DocxCanvasParser {
     // Word keeps the exported shape id and alt text but drops o:title on save.
     // A cell-like suffix alone isn't enough to promote an isolated label.
     const savedRect = tag === "rect" && !!attrs["o:spid"];
-    const savedCell = savedRect && /^s_\d+_\d+$/.test(attrs.id ?? "") && altText?.match(cellIdPattern);
+    const cellShape = tag === "rect" && cellIdPattern.test(altText ?? "")
+      ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?$/) : undefined;
+    const savedCell = savedRect && cellShape && altText.match(cellIdPattern);
     const elementName = titleText || attrs["name"] ||
       (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
 
@@ -1531,6 +1534,14 @@ export class DocxCanvasParser {
       } else if (savedRect) {
         // The omitted VML textbox inset is 0.1in horizontally and 0.05in vertically.
         innerPaddingPt = { left: 7.2, top: 3.6, right: 7.2, bottom: 3.6 };
+      }
+      // Restore the Word grid margin before measuring soft wraps. Older
+      // exports use unadjusted insets and have no correction in their id.
+      if (innerPaddingPt && cellShape?.[1]) {
+        const correction = twipToPt(Number(cellShape[1]));
+        if (correction <= width) {
+          innerPaddingPt.right = Math.round(((innerPaddingPt.right ?? 0) + correction) * 100) / 100;
+        }
       }
       const tbStyle = parseVmlStyle(tbAttrs.style ?? "");
       const anchor = (tbStyle["v-text-anchor"] ?? styleMap["v-text-anchor"])?.toLowerCase();
