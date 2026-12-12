@@ -237,6 +237,17 @@ export interface CanvasBorder {
 
 export type CanvasCellBorders = Record<"left" | "right" | "top" | "bottom", CanvasBorder>;
 
+/** Per-paragraph cell layout. Gaps are resolved once when importing the source. */
+export interface CanvasCellParagraph {
+  align: "left" | "center" | "right" | "justify";
+  spaceBeforePt: number;
+  spaceAfterPt: number;
+  lineHeightPt?: number;
+  lineHeightRule?: CanvasTextRun["lineHeightRule"];
+  lineHeightPct?: number;
+  fontSizePt?: number;
+}
+
 export interface CanvasTableCell {
   row: number;
   col: number;
@@ -252,6 +263,7 @@ export interface CanvasTableCell {
   borders?: CanvasCellBorders;
   textRuns: CanvasTextRun[];
   paragraphs?: CanvasTextRun[][];
+  paragraphLayouts?: CanvasCellParagraph[];
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
   singleLine?: boolean;
   align?: "left" | "center" | "right" | "justify";

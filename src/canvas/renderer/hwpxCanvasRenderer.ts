@@ -119,7 +119,14 @@ function tableEdge(edge: CanvasCellBorders["top"]) {
     width: (Number.isInteger(width) ? width.toFixed(1) : String(width)) + " mm" };
 }
 
+type ParagraphId = (
+  align?: CanvasTableCell["align"], lineHeightPt?: number, lineHeightRule?: CanvasTextRun["lineHeightRule"],
+  lineHeightPct?: number, fontSizePt?: number, beforePt?: number, afterPt?: number
+) => number;
+
 interface ParaPrEntry {
+  before?: number;
+  after?: number;
   id: number;
   horizontal: "LEFT" | "CENTER" | "RIGHT" | "JUSTIFY";
   spacingType: "PERCENT" | "FIXED";
@@ -478,75 +485,32 @@ export class HwpxCanvasRenderer {
       ["JUSTIFY_PERCENT_160", 3],
     ]);
 
-    const getParaPrId = (
-      align?: "left" | "center" | "right" | "justify",
-      lineHeightPt?: number,
-      lineHeightRule?: "exact" | "atLeast" | "auto",
-      lineHeightPct?: number,
-      fontSizePt = 10
-    ): number => {
-      const horizontal: "LEFT" | "CENTER" | "RIGHT" | "JUSTIFY" =
-        align === "center"
-          ? "CENTER"
-          : align === "right"
-          ? "RIGHT"
-          : align === "justify"
-          ? "JUSTIFY"
-          : "LEFT";
+    const getParaPrId: ParagraphId = (align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0) => {
+      const horizontal = align === "center" ? "CENTER" : align === "right" ? "RIGHT" : align === "justify" ? "JUSTIFY" : "LEFT";
+      // Viewer 13 reads paragraph space and FIXED line height in half-HWPUNITs.
+      // Use even values to avoid baseline jumps with fractional point sizes.
+      const before = Math.max(0, ptToHwpu(beforePt) * 2);
+      const after = Math.max(0, ptToHwpu(afterPt) * 2);
+      let spacingType: ParaPrEntry["spacingType"] = "PERCENT";
+      let spacingValue = 160;
       if (lineHeightRule === "auto") {
-        const pct = lineHeightPct && lineHeightPct > 0 ? Math.max(100, Math.round(lineHeightPct)) : 160;
-        const key = `${horizontal}_PERCENT_${pct}`;
-        if (paraPrRegistry.has(key)) {
-          return paraPrRegistry.get(key)!;
+        if (lineHeightPct && lineHeightPct > 0) spacingValue = Math.max(100, Math.round(lineHeightPct));
+      } else if (lineHeightPt && lineHeightPt > 0) {
+        if (lineHeightRule === "atLeast") {
+          spacingValue = Math.max(120, Math.round(lineHeightPt / Math.max(1, fontSizePt) * 100));
+        } else {
+          spacingType = "FIXED";
+          spacingValue = Math.max(200, ptToHwpu(lineHeightPt) * 2);
         }
-        const newId = paraPrList.length;
-        paraPrRegistry.set(key, newId);
-        paraPrList.push({
-          id: newId,
-          horizontal,
-          spacingType: "PERCENT",
-          spacingValue: pct,
-          spacingUnit: "PERCENT",
-        });
-        return newId;
       }
-      if (!lineHeightPt || lineHeightPt <= 0) {
-        return paraPrRegistry.get(`${horizontal}_PERCENT_160`) ?? 0;
-      }
-      if (lineHeightRule === "atLeast") {
-        const pct = Math.max(120, Math.round((lineHeightPt / Math.max(1, fontSizePt)) * 100));
-        const key = `${horizontal}_PERCENT_${pct}`;
-        if (paraPrRegistry.has(key)) {
-          return paraPrRegistry.get(key)!;
-        }
-        const newId = paraPrList.length;
-        paraPrRegistry.set(key, newId);
-        paraPrList.push({
-          id: newId,
-          horizontal,
-          spacingType: "PERCENT",
-          spacingValue: pct,
-          spacingUnit: "PERCENT",
-        });
-        return newId;
-      }
-      // Hancom Office OWPML (<hh:lineSpacing type="FIXED" unit="HWPUNIT">) interprets FIXED value in 1/200 pt (2x HWPUNIT),
-      // and Hancom Viewer 13.0 requires an EVEN value (round(pt * 100) * 2); odd values (e.g., 1575, 3149) trigger severe baseline jumps.
-      const spacingValue = Math.max(200, Math.round(lineHeightPt * 100) * 2);
-      const key = `${horizontal}_FIXED_${spacingValue}`;
-      if (paraPrRegistry.has(key)) {
-        return paraPrRegistry.get(key)!;
-      }
-      const newId = paraPrList.length;
-      paraPrRegistry.set(key, newId);
-      paraPrList.push({
-        id: newId,
-        horizontal,
-        spacingType: "FIXED",
-        spacingValue,
-        spacingUnit: "HWPUNIT",
-      });
-      return newId;
+      const key = `${horizontal}_${spacingType}_${spacingValue}` + (before || after ? `_${before}_${after}` : "");
+      const prior = paraPrRegistry.get(key);
+      if (prior !== undefined) return prior;
+      const id = paraPrList.length;
+      paraPrRegistry.set(key, id);
+      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after,
+        spacingUnit: spacingType === "PERCENT" ? "PERCENT" : "HWPUNIT" });
+      return id;
     };
 
     // Dynamic borderFill registry
@@ -775,7 +739,7 @@ ${items}
         <hh:heading type="NONE" idRef="0" level="0"/>
         <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="BREAK_WORD" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
         <hh:autoSpacing eAsianEng="0" eAsianNum="0"/>
-        <hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="0" unit="HWPUNIT"/><hc:next value="0" unit="HWPUNIT"/></hh:margin>
+        <hh:margin><hc:intent value="0" unit="HWPUNIT"/><hc:left value="0" unit="HWPUNIT"/><hc:right value="0" unit="HWPUNIT"/><hc:prev value="${p.before ?? 0}" unit="HWPUNIT"/><hc:next value="${p.after ?? 0}" unit="HWPUNIT"/></hh:margin>
         <hh:lineSpacing type="${p.spacingType}" value="${p.spacingValue}" unit="${p.spacingUnit}"/>
         <hh:border borderFillIDRef="1" offsetLeft="0" offsetRight="0" offsetTop="0" offsetBottom="0" connect="0" ignoreMargin="0"/>
       </hh:paraPr>`
@@ -823,13 +787,7 @@ ${paraPrEntries}
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     gradientBrush: GradientBrush,
     getCharPrId: (run: CanvasTextRun) => number,
-    getParaPrId: (
-      align?: "left" | "center" | "right" | "justify",
-      lineHeightPt?: number,
-      lineHeightRule?: "exact" | "atLeast" | "auto",
-      lineHeightPct?: number,
-      fontSizePt?: number
-    ) => number,
+    getParaPrId: ParagraphId,
     getBorderFillId: (params: BorderFillParams) => number
   ): string {
     const pageParas: string[] = [];
@@ -955,13 +913,7 @@ ${paraPrEntries}
     imageBinMap: Map<string, { binId: string; ext: string; mimeType: string }>,
     gradientBrush: GradientBrush,
     getCharPrId: (run: CanvasTextRun) => number,
-    getParaPrId: (
-      align?: "left" | "center" | "right" | "justify",
-      lineHeightPt?: number,
-      lineHeightRule?: "exact" | "atLeast" | "auto",
-      lineHeightPct?: number,
-      fontSizePt?: number
-    ) => number,
+    getParaPrId: ParagraphId,
     getBorderFillId: (params: BorderFillParams) => number,
     resources?: Record<string, CanvasResource>
   ): string[] {
@@ -1752,7 +1704,8 @@ ${paraPrEntries}
   }
 
   private renderRunParagraphs(
-    para: CanvasTextRun[], paraId: number, startId: number, getCharPrId: (run: CanvasTextRun) => number,
+    para: CanvasTextRun[], paraId: number | ((index: number, count: number) => number),
+    startId: number, getCharPrId: (run: CanvasTextRun) => number,
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string
   ): string[] {
     const lines: string[][] = [[]];
@@ -1770,7 +1723,8 @@ ${paraPrEntries}
     }
     return lines.map((line, i) => {
       const content = line.join("") || '<hp:run charPrIDRef="0"><hp:t/></hp:run>';
-      return `<hp:p id="${startId + i}" paraPrIDRef="${paraId}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${content}</hp:p>`;
+      const id = typeof paraId === "number" ? paraId : paraId(i, lines.length);
+      return `<hp:p id="${startId + i}" paraPrIDRef="${id}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${content}</hp:p>`;
     });
   }
 
@@ -1788,13 +1742,7 @@ ${paraPrEntries}
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string;
     nextId: () => number;
     getCharPrId: (run: CanvasTextRun) => number;
-    getParaPrId: (
-      align?: "left" | "center" | "right" | "justify",
-      lineHeightPt?: number,
-      lineHeightRule?: "exact" | "atLeast" | "auto",
-      lineHeightPct?: number,
-      fontSizePt?: number
-    ) => number;
+    getParaPrId: ParagraphId;
     getBorderFillId: (params: BorderFillParams) => number;
   }): string {
     const td = p.tableData;
@@ -1889,10 +1837,15 @@ ${paraPrEntries}
         });
 
         const parasXml: string[] = [];
-        for (const para of cell.paragraphs?.length ? cell.paragraphs : [cell.textRuns]) {
-          const spacing = para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
+        const paragraphs = cell.paragraphs?.length ? cell.paragraphs : [cell.textRuns];
+        for (const [index, para] of paragraphs.entries()) {
+          const layout = cell.paragraphLayouts?.[index];
+          const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
           const maxFs = para.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 10);
-          const paraId = p.getParaPrId(cell.align ?? "left", spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct, maxFs);
+          const paraId = (line: number, count: number) => p.getParaPrId(
+            layout?.align ?? cell.align ?? "left", spacing?.lineHeightPt, spacing?.lineHeightRule, spacing?.lineHeightPct,
+            para.length ? maxFs : layout?.fontSizePt, line === 0 ? layout?.spaceBeforePt : 0,
+            line === count - 1 ? layout?.spaceAfterPt : 0);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.getCharPrId, p.renderPicture));
         }
 

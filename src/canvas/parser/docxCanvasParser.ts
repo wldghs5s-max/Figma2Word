@@ -8,6 +8,7 @@ import {
   CanvasTextRun,
   CanvasTableData,
   CanvasTableCell,
+  CanvasCellParagraph,
   CanvasResource,
   CanvasStyle,
   CanvasPadding,
@@ -1846,6 +1847,8 @@ export class DocxCanvasParser {
         const insets = { ...padding, ...wordCellMargins(cellMargins, rtl) };
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const cellParagraphs: CanvasTextRun[][] = [];
+        const paragraphLayouts: CanvasCellParagraph[] = [];
+        let previousAfter = 0;
         const flatRuns: CanvasTextRun[] = [];
         let cellAlign: "left" | "center" | "right" | "justify" = "left";
         let estCellTextH = 0;
@@ -1854,6 +1857,15 @@ export class DocxCanvasParser {
           const pXml = tcParaXmls[pIdx];
           const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, tableTextStyle);
           if (pIdx === 0 && pStyle.align) cellAlign = pStyle.align;
+          // Word collapses adjacent before/after spacing. Apply the gap only once.
+          const spaceBeforePt = Math.max(0, previousAfter, pStyle.spaceBeforePt ?? 0);
+          previousAfter = Math.max(0, pStyle.spaceAfterPt ?? 0);
+          const spaceAfterPt = pIdx === tcParaXmls.length - 1 ? previousAfter : 0;
+          paragraphLayouts.push({
+            align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
+            lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
+            lineHeightPct: pStyle.lineHeightPct, fontSizePt: pStyle.fontSizePt,
+          });
           const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
           const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, innerWidth, images);
           prependListLabel(pRuns, numbering.next(pStyle));
@@ -1866,7 +1878,7 @@ export class DocxCanvasParser {
           const measuredRuns = pRuns.length ? pRuns.map(run => run.inlinePicture
             ? { ...pStyle, ...run, text: "\uFFFC" + run.text } : run)
             : [{ ...pStyle, text: " " }];
-          estCellTextH += (pStyle.spaceBeforePt ?? 0) + wordTextHeight(wordTextLines(measuredRuns, innerWidth)) + (pStyle.spaceAfterPt ?? 0);
+          estCellTextH += spaceBeforePt + wordTextHeight(wordTextLines(measuredRuns, innerWidth)) + spaceAfterPt;
         }
 
         const neededCellH = Math.max(1, estCellTextH + insets.top + insets.bottom);
@@ -1886,6 +1898,7 @@ export class DocxCanvasParser {
           borders: edges,
           textRuns: flatRuns,
           paragraphs: cellParagraphs.length > 1 ? cellParagraphs : undefined,
+          paragraphLayouts,
           align: cellAlign,
           verticalAlign,
         };
