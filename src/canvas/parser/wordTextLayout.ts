@@ -90,7 +90,7 @@ export function wordLineHeight(run: CanvasTextRun): number {
   if (run.lineHeightPt && run.lineHeightRule !== "auto") {
     return run.lineHeightRule === "atLeast" ? Math.max(size * 1.2, run.lineHeightPt) : run.lineHeightPt;
   }
-  return size * Math.max(100, run.lineHeightPct ?? 120) / 100;
+  return size * (run.lineHeightPct && run.lineHeightPct > 0 ? run.lineHeightPct : 120) / 100;
 }
 
 // A soft wrap stays editable as one paragraph. If the script changes
@@ -105,7 +105,7 @@ function flowSpacing(lines: TextLine[], size: number) {
       mixed ||= lines[last].auto!.spacingPct !== first.spacingPct;
     }
     distance += lines[last].auto!.leadingPt - first.leadingPt;
-    percentages.push(mixed ? Math.round(100 * distance / ((last - i) * size)) : first.spacingPct);
+    percentages.push(mixed ? Math.max(1, Math.round(100 * distance / ((last - i) * size))) : first.spacingPct);
     i = last + 1;
   }
   return percentages;
@@ -158,7 +158,7 @@ export function measureWordAutoLines(
     }
     // Arial and Times New Roman have the same hhea height in em.
     const single = em ? 1.3 * em : fallbackHangul ? 1.3 : latinOnly ? 2355 / 2048 : 1.2;
-    const percent = Math.round(pct * single / 1.2);
+    const percent = Math.max(1, Math.round(pct * (single / 1.2)));
     // A soft wrap must still be editable as one paragraph with one line rule.
     const hardStart = !start || /[\r\n]/.test(text[start - 1]);
     if (target === "cell") {
@@ -167,9 +167,12 @@ export function measureWordAutoLines(
     }
     // In the measured fallback line Word puts about 0.2em above the
     // visible text and 0.1em below. A taller named face takes precedence.
-    const leading = em || latinOnly ? size * (single - 1) / 2 : fallbackHangul ? size * 0.2 : 0;
-    if (!start) firstLeadingPt = leading;
+    const naturalLeading = em || latinOnly ? size * (single - 1) / 2 : fallbackHangul ? size * 0.2 : 0;
     heightPt = size * single * pct / 120;
+    // Compact Word lines move the baseline up with the reduced ascent.
+    // Expanded lines keep the original baseline and add space below.
+    const leading = Math.max(0, naturalLeading - 0.8 * Math.max(0, size * single - heightPt));
+    if (!start) firstLeadingPt = leading;
     if (target === "flow") measurements.push({
       height: heightPt, auto: { spacingPct: percent, leadingPt: leading, hardStart },
       extraAfterPt: Math.max(0, heightPt - size * single),

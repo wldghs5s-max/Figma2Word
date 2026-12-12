@@ -60,6 +60,69 @@ it("keeps Word's automatic line multiple for plain text without inline drawings"
   }
 });
 
+it("keeps fractional percentages until emission and preserves compact Word line multiples", async () => {
+  for (const [line, pct] of [[180, 86], [201, 96], [253, 121], [277, 133]]) {
+    const direct = await convert(await automaticBody(["Plan", "Note"], "Arial", line));
+    const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+    const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+    expect(word).toContain('w:line="' + line + '" w:lineRule="auto"');
+    for (const { pages, header } of [direct, await convert(docx)]) {
+      const [body, next] = pages[0].elements;
+      expect(body.textRuns![0].lineHeightPct).toBe(line / 2);
+      expect(body.bounds.height).toBeCloseTo(26 * (2355 / 2048) * line / 240, 1);
+      expect(next.bounds.y - body.bounds.y).toBeCloseTo(body.bounds.height, 1);
+      expect(header).toContain('<hh:lineSpacing type="PERCENT" value="' + pct + '"');
+    }
+  }
+});
+
+it("does not expand two compact wrapped lines into a single wider Word box", async () => {
+  const text = "W".repeat(29) + " i";
+  const direct = await convert(await automaticBody([text], "Arial", 180));
+  const round = await convert(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+  for (const { pages, header } of [direct, round]) {
+    const body = pages[0].elements[0];
+    expect(body.bounds.width).toBe(360);
+    expect(body.bounds.height).toBeCloseTo(22.42);
+    expect(body.textRuns![0].text).toBe(text);
+    expect(body.autoLineSpacingPct).toEqual([86]);
+    expect(header).toContain('<hh:lineSpacing type="PERCENT" value="86"');
+  }
+});
+
+it("emits a positive HWPX percentage when the Word multiple rounds below one percent", async () => {
+  const direct = await convert(await automaticBody(["Memo", "Memo"], "Arial", 1));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(word).toContain('w:line="1" w:lineRule="auto"');
+  for (const { header } of [direct, await convert(docx)]) {
+    expect(header).toContain('<hh:lineSpacing type="PERCENT" value="1"');
+  }
+});
+
+it("preserves narrow and odd automatic multiples in table paragraphs, including unmeasured fonts", async () => {
+  const pkg = await JSZip.loadAsync(await automaticTable());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g)!;
+  const narrow = rows[0].replace('w:line="240"', 'w:line="180"');
+  const odd = rows[0].replace('w:line="240"', 'w:line="253"');
+  const plain = narrow.replaceAll("Apple SD Gothic Neo", "Unknown Face").replaceAll("보고", "Plan");
+  pkg.file("word/document.xml", xml.replace(rows.join(""), narrow + odd + plain));
+  const direct = await convert(await pkg.generateAsync({ type: "nodebuffer" }));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(word.match(/w:line="180" w:lineRule="auto"/g)).toHaveLength(2);
+  expect(word).toContain('w:line="253" w:lineRule="auto"');
+  for (const { pages, header } of [direct, await convert(docx)]) {
+    const grid = pages[0].elements[0].tableData!;
+    expect(grid.cells.map(row => row[0].paragraphLayouts![0].lineHeightPct)).toEqual([90, 126.5, 90]);
+    expect(grid.rowHeightsPt![0]).toBeCloseTo(30.42);
+    expect(grid.rowHeightsPt![1]).toBeCloseTo(42.757, 1);
+    expect(grid.rowHeightsPt![2]).toBeCloseTo(23.4);
+    for (const pct of [117, 164, 90]) expect(header).toContain('<hh:lineSpacing type="PERCENT" value="' + pct + '"');
+  }
+});
+
 it("measures automatic Latin text using the Latin font height on both routes", async () => {
   for (const family of ["Arial", "Times New Roman"]) {
     const direct = await convert(await automaticBody(["Memo", "Note"], family, 360));

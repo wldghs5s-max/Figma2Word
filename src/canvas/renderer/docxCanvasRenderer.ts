@@ -822,6 +822,7 @@ export class DocxCanvasRenderer {
         const totalChars = elem.textRuns!.reduce((sum, r) => sum + (r.text?.length || 0), 0);
 
         const isMultiLineBox =
+          (elem.singleLine === false && elem.textRuns!.some(run => run.lineHeightRule === "auto")) ||
           estimatedLines >= 1.45 ||
           hasHardNewline ||
           (totalChars >= 80 && elem.textAutoResize === "HEIGHT");

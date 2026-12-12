@@ -212,9 +212,10 @@ function parseParagraphSpacing(
         res.lineHeightPt = v / 20;
         res.lineHeightRule = "atLeast";
       } else {
-        // OOXML auto spacing uses 240ths of a single line (~120% in OWPML PERCENT scale).
+        // Auto spacing is in 240ths of a single line. Keep half-percent
+        // steps in Canvas so a Word round trip can recover the exact value.
         res.lineHeightRule = "auto";
-        res.lineHeightPct = Math.max(110, Math.round((v / 240) * 120));
+        res.lineHeightPct = v / 2;
       }
     }
   }
@@ -1990,6 +1991,7 @@ export class DocxCanvasParser {
         textRuns: runs,
         firstLineLeadingPt: auto?.firstLeadingPt ?? wordFirstLineLeading(runs, lines[0].end),
         autoLineSpacingPct: auto?.spacingPct,
+        singleLine: style.lineHeightRule === "auto" && lines.length > 1 ? false : undefined,
         paragraphAlign: style.align || "left",
         verticalAlign: "top",
         textAutoResize: "HEIGHT",

@@ -644,7 +644,7 @@ export class HwpxCanvasRenderer {
       let spacingType: ParaPrEntry["spacingType"] = "PERCENT";
       let spacingValue = 160;
       if (lineHeightRule === "auto") {
-        if (lineHeightPct && lineHeightPct > 0) spacingValue = Math.max(100, Math.round(lineHeightPct));
+        if (lineHeightPct && lineHeightPct > 0) spacingValue = Math.max(1, Math.round(lineHeightPct));
       } else if (lineHeightPt && lineHeightPt > 0) {
         if (lineHeightRule === "atLeast") {
           spacingValue = Math.max(120, Math.round(lineHeightPt / Math.max(1, fontSizePt) * 100));
