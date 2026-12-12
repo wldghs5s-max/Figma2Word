@@ -23,7 +23,9 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { WordNumbering, WordListLabel, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
-import { wordFirstLineLeading, wordLineHeight, wordTextHeight, wordTextLines, wordTextPages } from "./wordTextLayout.js";
+import {
+  wordFirstLineLeading, wordLineHeight, wordLinePages, wordMinimumHeight, wordTextHeight, wordTextLines, wordTextPages,
+} from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
 
@@ -216,11 +218,24 @@ function* paragraphParts(xml: string) {
       const runBody = chunk.slice(lastRun.index + lastRun[0].length);
       runPrefix = lastRun[0] + (runBody.match(/^\s*<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/)?.[0] ?? "");
     }
-    yield { kind: "text", xml: open ? chunk + "</w:r>" : chunk };
-    yield { kind: object[1], xml: object[0] };
+    yield { kind: "text" as const, xml: open ? chunk + "</w:r>" : chunk };
+    yield { kind: object[1] as "pict" | "drawing", xml: object[0] };
     cursor = object.index + object[0].length;
   }
-  yield { kind: "text", xml: runPrefix + xml.slice(cursor) };
+  yield { kind: "text" as const, xml: runPrefix + xml.slice(cursor) };
+}
+
+/** Oversized fixed-line drawings need the independent boxes used for VML and floating objects. */
+function canSplitInlineLines(xml: string, style: PartialParagraphStyle): boolean {
+  if (!/<w:(?:br|cr)\b|<w:t\b[^>]*>[^<]*[\r\n]/.test(xml)) return false;
+  if (style.lineHeightRule === "exact" && style.lineHeightPt) {
+    for (const [inline] of xml.matchAll(/<wp:inline\b[^>]*>[\s\S]*?<\/wp:inline>/g)) {
+      const extent = inline.match(/<wp:extent\b[^>]*>/)?.[0];
+      const height = extent && Number(parseXmlAttributes(extent).cy);
+      if (!height || height > style.lineHeightPt * 12700) return false;
+    }
+  }
+  return true;
 }
 
 function estimateSingleLineRunWidthPt(runs: CanvasTextRun[]): number {
@@ -238,6 +253,33 @@ function estimateSingleLineRunWidthPt(runs: CanvasTextRun[]): number {
     }
   }
   return w;
+}
+
+function layoutInlineRow(
+  row: CanvasElement[], left: number, width: number, style: PartialParagraphStyle,
+  lineId: string | undefined, splitLines: boolean
+): number {
+  const first = row[0];
+  if (splitLines && row.length === 1 && first.type === "text" && first.textRuns) {
+    const lines = wordTextLines(first.textRuns, width);
+    first.bounds = { x: left, y: 0, width, height: wordTextHeight(lines) };
+    first.firstLineLeadingPt = wordFirstLineLeading(first.textRuns, lines[0].end);
+    first.paragraphAlign = style.align ?? "left";
+    return first.bounds.height;
+  }
+
+  const free = Math.max(0, width - row.reduce((w, e) => w + e.bounds.width, 0));
+  let x = left + (style.align === "right" ? free : style.align === "center" ? free / 2 : 0);
+  for (const element of row) {
+    element.bounds.x = x;
+    x += element.bounds.width;
+  }
+  if (splitLines && style.lineHeightRule === "exact" && style.lineHeightPt && row.every(e => e.type === "image")) {
+    const baseline = Math.max(style.lineHeightPt * 0.8, ...row.map(e => e.bounds.height));
+    for (const image of row) image.bounds.y = baseline - image.bounds.height;
+    return Math.max(baseline, style.lineHeightPt);
+  }
+  return positionInlineRow(row, lineId ? { id: lineId, leftPt: left, widthPt: width, align: style.align } : undefined);
 }
 
 /** A Word inline picture rests on the text baseline. Text also needs room for descenders. */
@@ -845,53 +887,50 @@ export class DocxCanvasParser {
           const spec = getActivePageSpec();
           const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
           const pStyle = paragraphStyle;
-          const row: CanvasElement[] = [];
+          let row: CanvasElement[] = [];
           let rowWidth = 0;
           let placedInline = false;
           let partIdx = 0;
           const nextPartId = () => `inline_${bIdx}_${segIdx}_${partIdx++}`;
 
-          const placeRow = () => {
-            if (!row.length) return;
-            const height = positionInlineRow(row, hasInlineVml ? undefined : {
-              id: row[0].id, leftPt: spec.margin.left, widthPt: contentW, align: pStyle.align,
-            });
-            if (ensureVerticalSpace(before + height)) before = 0;
-            placedInline = true;
-            const freeWidth = Math.max(0, contentW - rowWidth);
-            let x = spec.margin.left;
-            if (pStyle.align === "right") x += freeWidth;
-            if (pStyle.align === "center") x += freeWidth / 2;
-            for (const element of row) {
-              element.bounds.x = x;
+          const splitLines = !hasInlineVml && canSplitInlineLines(pStr, pStyle);
+          // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
+          const pending: { elements: CanvasElement[]; height: number }[] | undefined =
+            splitLines && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
+          const appendRow = (elements: CanvasElement[], height: number) => {
+            for (const element of elements) {
               element.bounds.y += flowCursorY + before;
               element.zIndex = nextFlowZ++;
               currentElements.push(element);
-              x += element.bounds.width;
             }
             flowCursorY += before + height;
             before = 0;
-            row.length = 0;
+            placedInline = true;
+          };
+          const finishRow = (emptyHeight = 0) => {
+            if (!row.length && !emptyHeight) return;
+            const height = row.length ? layoutInlineRow(row, spec.margin.left, contentW, pStyle,
+              hasInlineVml ? undefined : row[0].id, splitLines) : emptyHeight;
+            if (pending) pending.push({ elements: row, height });
+            else {
+              if (ensureVerticalSpace(before + height)) before = 0;
+              appendRow(row, height);
+            }
+            row = [];
             rowWidth = 0;
           };
           const addInline = (element: CanvasElement) => {
-            if (rowWidth + element.bounds.width > contentW) placeRow();
+            if (rowWidth + element.bounds.width > contentW) finishRow();
             row.push(element);
             rowWidth += element.bounds.width;
           };
-          let pendingLabel = segIdx === 0 ? listLabel : undefined;
-          for (const part of paragraphParts(pStr)) {
-            if (part.kind === "text") {
-              const runs = this.extractRunsFromParagraphXml(part.xml, pStyle, styleSheet);
-              prependListLabel(runs, pendingLabel);
-              pendingLabel = undefined;
-              if (!runs.length) continue;
-              const width = Math.min(contentW, Math.max(1, estimateSingleLineRunWidthPt(runs) + 4));
-              addInline({
-                id: nextPartId(), type: "text", style: {}, zIndex: 0,
-                bounds: { x: 0, y: 0, width, height: wordTextHeight(wordTextLines(runs, width)) },
-                textRuns: runs, verticalAlign: "top", textAutoResize: "HEIGHT",
-              });
+          const label = segIdx === 0 ? listLabel : undefined;
+          for (const part of this.inlineParts(pStr, pStyle, styleSheet, label, contentW, splitLines)) {
+            if (part.kind === "break") {
+              finishRow(part.height);
+            } else if (part.kind === "text") {
+              part.element.id = nextPartId();
+              addInline(part.element);
             } else if (part.kind === "drawing") {
               const elements = this.parseDrawingElements(
                 part.xml, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet
@@ -918,7 +957,17 @@ export class DocxCanvasParser {
               }
             }
           }
-          placeRow();
+          finishRow();
+          if (pending?.length) {
+            const bottom = spec.height - spec.margin.bottom;
+            const printable = bottom - spec.margin.top;
+            if (ensureVerticalSpace(before + wordMinimumHeight(pending, printable, pStyle))) before = 0;
+            const available = bottom - flowCursorY - before;
+            for (const { first, end } of wordLinePages(pending, available, printable, pStyle.widowControl ?? true)) {
+              if (first > 0) flushPage(true);
+              for (let i = first; i < end; i++) appendRow(pending[i].elements, pending[i].height);
+            }
+          }
           if (placedInline) previousParagraph = pStyle;
         } else {
           // 3a. Absolute VML shapes (<w:pict>)
@@ -968,10 +1017,7 @@ export class DocxCanvasParser {
             const height = element.bounds.height;
             const widowControl = paragraphStyle.widowControl ?? true;
             const lines = parsedFlow.lines;
-            // A two- or three-line paragraph cannot split into two lines on both pages.
-            const minLines = widowControl ? (lines.length <= 3 ? lines.length : 2) : 1;
-            const minimum = paragraphStyle.keepLines && height <= printable
-              ? height : wordTextHeight(lines.slice(0, minLines));
+            const minimum = wordMinimumHeight(lines, printable, paragraphStyle);
             if (ensureVerticalSpace(before + minimum)) before = 0;
             if (flowCursorY + before + height <= bottom || lines.length === 1) {
               element.bounds.y = flowCursorY + before;
@@ -1395,6 +1441,56 @@ export class DocxCanvasParser {
     };
   }
 
+  /** Keep paragraph spacing outside manual lines, including the empty line after a final break. */
+  private *inlineParts(
+    xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, label: WordListLabel | undefined,
+    width: number, splitLines: boolean
+  ) {
+    const textPart = (runs: CanvasTextRun[]) => {
+      const w = Math.min(width, Math.max(1, estimateSingleLineRunWidthPt(runs) + 4));
+      const element: CanvasElement = {
+        id: "", type: "text", style: {}, zIndex: 0,
+        bounds: { x: 0, y: 0, width: w, height: wordTextHeight(wordTextLines(runs, w)) },
+        textRuns: runs, verticalAlign: "top", textAutoResize: "HEIGHT",
+      };
+      return { kind: "text" as const, element };
+    };
+    let trailingBreak = 0;
+    for (const part of paragraphParts(xml)) {
+      if (part.kind !== "text") {
+        if (part.xml.includes("<wp:inline")) trailingBreak = 0;
+        yield part;
+        continue;
+      }
+      const runs = this.extractRunsFromParagraphXml(part.xml, style, sheet);
+      prependListLabel(runs, label);
+      label = undefined;
+      if (!runs.length) continue;
+      if (!splitLines) {
+        yield textPart(runs);
+        continue;
+      }
+      let line: CanvasTextRun[] = [];
+      for (const run of runs) {
+        const pieces = run.text.split(/\r\n?|\n/);
+        for (const [index, text] of pieces.entries()) {
+          if (index) {
+            if (line.length) yield textPart(line);
+            line = [];
+            trailingBreak = wordLineHeight(run);
+            yield { kind: "break" as const, height: trailingBreak };
+          }
+          if (text) {
+            line.push(pieces.length === 1 ? run : { ...run, text });
+            trailingBreak = 0;
+          }
+        }
+      }
+      if (line.length) yield textPart(line);
+    }
+    if (trailingBreak) yield { kind: "break" as const, height: trailingBreak };
+  }
+
   private paragraphRunsWithPictures(
     xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>
   ): CanvasTextRun[] {
@@ -1576,8 +1672,23 @@ export class DocxCanvasParser {
       }
       if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
       const row: CanvasElement[] = [];
-      let pendingLabel = label;
-      for (const part of paragraphParts(block.xml)) {
+      const splitLines = inline && canSplitInlineLines(block.xml, style);
+      let y = top;
+      let line = 0;
+      const placeRow = (emptyHeight = 0) => {
+        if (!row.length && !emptyHeight) return;
+        const height = row.length
+          ? layoutInlineRow(row, margin.left, width, style, `${kind}_${i}_${line++}`, splitLines)
+          : emptyHeight;
+        for (const element of row) element.bounds.y += y;
+        elements.push(...row);
+        row.length = 0;
+        y += height;
+        cursor = y;
+        bottom = y;
+        previous = style;
+      };
+      for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines)) {
         if (part.kind === "drawing") {
           const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles);
           if (part.xml.includes("<wp:inline")) row.push(...pictures);
@@ -1586,31 +1697,12 @@ export class DocxCanvasParser {
             if (/<wp:positionV\b[^>]*relativeFrom=["'](?:page|margin|topMargin|bottomMargin)["']/.test(part.xml)) fixed.add(picture);
           }
         } else if (inline && part.kind === "text") {
-          const runs = this.extractRunsFromParagraphXml(part.xml, style, styles);
-          prependListLabel(runs, pendingLabel);
-          pendingLabel = undefined;
-          if (!runs.length) continue;
-          const w = Math.min(width, estimateSingleLineRunWidthPt(runs) + 4);
-          row.push({ id: "", type: "text", zIndex: 0, style: {}, textRuns: runs,
-            bounds: { x: 0, y: 0, width: w, height: wordTextHeight(wordTextLines(runs, w)) } });
+          row.push(part.element);
+        } else if (part.kind === "break") {
+          placeRow(part.height);
         }
       }
-      if (row.length) {
-        const remaining = Math.max(0, width - row.reduce((w, e) => w + e.bounds.width, 0));
-        let x = margin.left + (style.align === "right" ? remaining : style.align === "center" ? remaining / 2 : 0);
-        const rowHeight = positionInlineRow(row, {
-          id: kind + "_" + i, leftPt: margin.left, widthPt: width, align: style.align,
-        });
-        for (const element of row) {
-          element.bounds.x = x;
-          element.bounds.y += top;
-          x += element.bounds.width;
-        }
-        elements.push(...row);
-        bottom = top + rowHeight;
-        cursor = bottom;
-        previous = style;
-      }
+      placeRow();
     }
     const offset = kind === "header" ? running.headerPt : page.bounds.height - running.footerPt - bottom;
     for (const [index, element] of elements.entries()) {

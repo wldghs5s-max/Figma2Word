@@ -99,15 +99,25 @@ export function wordTextLines(runs: CanvasTextRun[], width: number): TextLine[] 
   return lines;
 }
 
-export function wordTextHeight(lines: TextLine[]): number {
+export function wordTextHeight(lines: { height: number }[]): number {
   return lines.reduce((total, line) => total + line.height, 0);
 }
 
-/** Slices retain the source run formatting. A page boundary consumes any hard break at that boundary. */
-export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
+/** A two- or three-line paragraph cannot leave two lines on both pages. */
+export function wordMinimumHeight(
+  lines: { height: number }[], fullHeight: number, style: { keepLines?: boolean; widowControl?: boolean }
+) {
+  if (style.keepLines) {
+    const height = wordTextHeight(lines);
+    if (height <= fullHeight) return height;
+  }
+  const count = style.widowControl === false ? 1 : lines.length <= 3 ? lines.length : 2;
+  return wordTextHeight(lines.slice(0, count));
+}
+
+/** Paginate measured rows before deciding how to represent their content. */
+export function* wordLinePages(lines: { height: number }[], firstHeight: number, fullHeight: number, widowControl: boolean) {
   let first = 0;
-  let runIndex = 0;
-  let runStart = 0;
   while (first < lines.length) {
     const available = first === 0 ? firstHeight : fullHeight;
     let end = first;
@@ -119,6 +129,16 @@ export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHe
         lines[end - 1].height + lines[end].height <= fullHeight) {
       height -= lines[--end].height;
     }
+    yield { first, end, height };
+    first = end;
+  }
+}
+
+/** Slices retain the source run formatting. A page boundary consumes any hard break at that boundary. */
+export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
+  let runIndex = 0;
+  let runStart = 0;
+  for (const { first, end, height } of wordLinePages(lines, firstHeight, fullHeight, widowControl)) {
     const from = lines[first].start;
     const to = lines[end - 1].end;
     const slice: CanvasTextRun[] = [];
@@ -131,6 +151,5 @@ export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHe
       runIndex++;
     }
     yield { runs: slice, height, firstLineLeadingPt: wordFirstLineLeading(slice, lines[first].end - from) };
-    first = end;
   }
 }

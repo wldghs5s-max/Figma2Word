@@ -74,3 +74,42 @@ export function makeInlineReport() {
     size: { width: 8400, height: 9800 }, margin: { top: 600, bottom: 600, left: 600, right: 600 },
   } } }] }));
 }
+
+export function makeInlineBreakReport() {
+  const text = (label: string, breaks = 0, color = "1F54AB") =>
+    new TextRun({ text: label, break: breaks, font: "Arial", size: 24, color });
+  const icon = () => new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } });
+  const spacing = { line: 480, lineRule: LineRuleType.EXACT, before: 0, after: 160 };
+  const end = () => text(" End", 0, "B71212");
+  const children = (["left", "center", "right"] as const).map(alignment =>
+    new Paragraph({ alignment, spacing, children: [
+      text("Section"), text("Part A ", 1), icon(), end(),
+      text("Part B ", 1), icon(), end(), text("Last ", 2), icon(), end(),
+    ] }));
+  children.push(new Paragraph({ spacing, children: [text("Summary")] }));
+  return Packer.toBuffer(new Document({ sections: [{ children, properties: { page: {
+    size: { width: 8400, height: 9800 }, margin: { top: 600, bottom: 600, left: 600, right: 600 },
+  } } }] }));
+}
+
+export function makeInlineStoryReport() {
+  const text = (value: string, breaks = 0) =>
+    new TextRun({ text: value, break: breaks, font: "Arial", size: 24, color: "1F54AB" });
+  const icon = () => new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } });
+  const spacing = { line: 480, lineRule: LineRuleType.EXACT, before: 0, after: 0 };
+  const story = (name: string) => new Paragraph({ spacing, children: [
+    text(name + " A "), icon(), text(name + " B ", 1), icon(),
+  ] });
+  return Packer.toBuffer(new Document({ sections: [{
+    properties: { page: { size: { width: 8400, height: 9800 },
+      margin: { top: 1600, bottom: 1600, left: 600, right: 600, header: 400, footer: 400 } } },
+    headers: { default: new Header({ children: [story("Header")] }) },
+    footers: { default: new Footer({ children: [story("Footer")] }) },
+    children: [
+      new Paragraph({ spacing, children: [text("Start", 1), text("", 1), icon(), text("Next", 1), text("", 1)] }),
+      new Paragraph({ spacing, children: [text("Body")] }),
+      new Paragraph({ spacing: { ...spacing, line: 240, lineRule: LineRuleType.AUTO },
+        children: [text("One "), icon(), text("Two ", 1), icon()] }),
+    ],
+  }] }));
+}

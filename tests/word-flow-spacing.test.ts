@@ -1,4 +1,4 @@
-import { makeInlineReport, makeWordFlowReport } from "./fixtures/generalization/wordFlowReport.js";
+import { makeInlineBreakReport, makeInlineReport, makeInlineStoryReport, makeWordFlowReport } from "./fixtures/generalization/wordFlowReport.js";
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
@@ -236,4 +236,95 @@ it("keeps multi-line text and oversized pictures on the independent layout path"
   expect(picture.bounds.height).toBe(48);
   expect(picture.inlineRow).toBeUndefined();
   expect(text.inlineRow).toBeUndefined();
+});
+
+it("keeps hard breaks, blank lines and alignment around inline pictures without repeating paragraph gaps", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeInlineBreakReport());
+  const [page] = result.canvasDocument.pages;
+  const images = page.elements.filter(e => e.type === "image");
+  expect(new Set(images.map(e => e.inlineRow?.id)).size).toBe(9);
+  for (const [i, alignment] of ["left", "center", "right"].entries()) {
+    const lines = images.slice(i * 3, i * 3 + 3);
+    expect(lines.map(e => e.inlineRow?.align)).toEqual([alignment, alignment, alignment]);
+    expect(lines.map(e => page.elements.find(t => t.id === e.inlineRow!.id)!.bounds.y))
+      .toEqual([54, 78, 126].map(y => y + 128 * i));
+  }
+  const sections = page.elements.filter(e => e.textRuns?.[0].text === "Section");
+  expect(sections.map(e => [e.bounds.y, e.bounds.width, e.paragraphAlign]))
+    .toEqual([[30, 360, "left"], [158, 360, "center"], [286, 360, "right"]]);
+  expect(page.elements.at(-1)!.bounds.y).toBe(414);
+  const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  const boxes = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
+  expect(boxes).toHaveLength(13);
+  const mixed = boxes.filter(b => b.includes("<hp:pic "));
+  expect(mixed).toHaveLength(9);
+  for (const box of mixed) {
+    expect(box).toMatch(/<hp:t>(Part [AB]|Last) <\/hp:t>[\s\S]*?<hp:pic\b[\s\S]*?treatAsChar="1"[\s\S]*?<hp:t> End<\/hp:t>/);
+  }
+  expect(xml.match(/<hp:pic\b/g)).toHaveLength(9);
+});
+
+it("paginates a mixed paragraph at its manual line breaks and preserves every picture once", async () => {
+  const zip = await JSZip.loadAsync(await makeInlineBreakReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace('w:h="9800"', 'w:h="5360"').replaceAll("<w:br/>", "<w:cr/>"));
+  const { canvasDocument: { pages } } = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(pages.map(p => p.elements.filter(e => e.type === "image").length)).toEqual([5, 4]);
+  expect(pages[1].elements[0].bounds.y).toBe(54); // The second page starts with the blank line before Last.
+  expect(pages[1].elements.at(-1)!.bounds.y).toBe(214);
+  const ids = pages.flatMap(p => p.elements.map(e => e.id));
+  expect(new Set(ids).size).toBe(ids.length);
+});
+
+it("reserves first, last and image-only lines and keeps auto spacing in mixed body text", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeInlineStoryReport());
+  const body = result.canvasDocument.pages[0].elements.filter(e => !/^(header|footer)_/.test(e.id));
+  expect(body.map(e => e.textRuns?.[0].text ?? "picture"))
+    .toEqual(["Start", "picture", "Next", "Body", "One ", "picture", "Two ", "picture"]);
+  expect(body.map(e => e.bounds.y)).toEqual([104, 135.2, 152, 200, 224, 224, 238.4, 238.4]);
+  expect(body[4].inlineRow!.id).not.toBe(body[6].inlineRow!.id);
+});
+
+it("aligns separate picture lines to the top of the header and bottom of the footer", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeInlineStoryReport());
+  for (const kind of ["header", "footer"]) {
+    const elements = result.canvasDocument.pages[0].elements.filter(e => e.id.startsWith(kind));
+    const lines = elements.filter(e => e.type === "text");
+    expect(lines.map(e => e.bounds.y)).toEqual(kind === "header" ? [20, 44] : [422, 446]);
+    expect(new Set(lines.map(e => e.inlineRow?.id)).size).toBe(2);
+    for (const line of lines) {
+      expect(elements.filter(e => e.inlineRow?.id === line.inlineRow!.id).map(e => e.type)).toEqual(["text", "image"]);
+    }
+  }
+});
+
+it.each([
+  ["keepLines", 5360, [3, 3, 3], "Section", 30],
+  ["widowControl", 4400, [3, 3, 3], "Section", 30],
+  ["widowControl", 5840, [5, 4], "Last ", 54],
+  ['widowControl w:val="0"', 5840, [5, 4], "Last ", 30],
+] as const)("applies %s to mixed paragraphs on %i twip pages", async (setting, height, counts, next, y) => {
+  const zip = await JSZip.loadAsync(await makeInlineBreakReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace('w:h="9800"', 'w:h="' + height + '"')
+    .replaceAll("<w:pPr>", "<w:pPr><w:" + setting + "/>"));
+  const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const pages = result.canvasDocument.pages;
+  expect(pages.map(p => p.elements.filter(e => e.type === "image").length)).toEqual(counts);
+  expect(pages[1].elements[0].textRuns![0].text).toBe(next);
+  expect(pages[1].elements[0].bounds.y).toBe(y);
+});
+
+it("retains run formatting across breaks on both sides of a picture", async () => {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("Invoice 1048", "Invoice</w:t><w:br/><w:t>1048")
+    .replace(" End</w:t>", " End</w:t><w:cr/><w:t>Details</w:t>"));
+  const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const [start, left, image, right, end, next] = result.canvasDocument.pages[0].elements;
+  expect([start, left, right, end].map(e => [e.textRuns![0].text, e.textRuns![0].color])).toEqual([
+    ["Invoice", "#1F54AB"], ["1048", "#1F54AB"], [" End", "#B71212"], ["Details", "#B71212"],
+  ]);
+  expect([start, left, right, end, next].map(e => e.bounds.y)).toEqual([30, 54, 54, 78, 110]);
+  expect([left.inlineRow!.id, right.inlineRow!.id]).toEqual([image.inlineRow!.id, image.inlineRow!.id]);
 });
