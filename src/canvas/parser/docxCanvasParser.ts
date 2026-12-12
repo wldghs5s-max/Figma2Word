@@ -1491,6 +1491,7 @@ export class DocxCanvasParser {
     let innerPaddingPt: CanvasPadding | undefined;
     let verticalAlign: "top" | "center" | "bottom" | undefined;
     const textboxTagMatch = shapeXml.match(/<v:textbox\b[\s\S]*?>/);
+    let autoFit = false;
     if (textboxTagMatch) {
       const tbAttrs = parseXmlAttributes(textboxTagMatch[0]);
       if (tbAttrs["inset"]) {
@@ -1516,6 +1517,7 @@ export class DocxCanvasParser {
         }
       }
       const tbStyle = parseVmlStyle(tbAttrs.style ?? "");
+      autoFit = /^(?:t|true|1)$/i.test(tbStyle["mso-fit-shape-to-text"] ?? "");
       const anchor = (tbStyle["v-text-anchor"] ?? styleMap["v-text-anchor"])?.toLowerCase();
       if (anchor === "middle") verticalAlign = "center";
       else if (anchor === "bottom") verticalAlign = "bottom";
@@ -1544,6 +1546,7 @@ export class DocxCanvasParser {
     let paragraphIndent: CanvasParagraphIndent | undefined;
     let firstLineLeadingPt: number | undefined;
     let autoLineSpacingPct: number[] | undefined;
+    let singleLine: boolean | undefined;
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
@@ -1566,6 +1569,12 @@ export class DocxCanvasParser {
           paragraphIndent = layout.paragraphIndent;
           firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt ?? layout.autoLines?.metrics?.firstLeadingPt;
           autoLineSpacingPct = layout.autoLines?.metrics?.spacingPct;
+          // Word saves fitted labels at their actual text width. A viewer
+          // with slightly wider glyphs can wrap the last word out of the box.
+          if (savedRect && plainLineBox && !rotation && !hasPicture && autoFit && layout.singleLineOffsetPt !== undefined &&
+              styleMap["mso-wrap-style"]?.toLowerCase() === "none" && isWordToggleEnabled(pXml, "w:wordWrap") === false) {
+            singleLine = true;
+          }
         }
       }
       if (textRuns.length > 0) {
@@ -1634,6 +1643,7 @@ export class DocxCanvasParser {
       paragraphIndent,
       firstLineLeadingPt,
       autoLineSpacingPct,
+      singleLine,
       verticalAlign,
       vectorPath,
       originalBounds,

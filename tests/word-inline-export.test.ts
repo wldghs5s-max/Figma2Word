@@ -214,3 +214,46 @@ it("preserves measured zero leading for a tall inline picture through the DOCX t
   const docx = await new DocxCanvasRenderer().renderToBuffer(direct);
   expect(await offsets(docx)).toEqual(await offsets(input));
 });
+
+// Word saves an auto-fit label at its text width and moves the anchor to the shape.
+const savedLabel = '<v:rect id="label" o:spid="_x0000_s1028" filled="f" stroked="f" ' +
+  'style="position:absolute;margin-left:30pt;margin-top:60pt;width:110.75pt;height:22pt;mso-wrap-style:none;v-text-anchor:top">' +
+  '<v:textbox style="mso-fit-shape-to-text:t" inset="0,0,0,0"><w:txbxContent><w:p><w:pPr>' +
+  '<w:wordWrap w:val="0"/><w:spacing w:line="440" w:lineRule="exact"/></w:pPr>' +
+  '<w:r><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:sz w:val="24"/></w:rPr>' +
+  '<w:t>Nanum Myeongjo 31</w:t></w:r></w:p></w:txbxContent></v:textbox></v:rect>';
+
+async function convertedLabel(shape: string) {
+  const xml = "<w:document><w:body><w:p><w:r><w:pict>" + shape + "</w:pict></w:r></w:p></w:body></w:document>";
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const { hwpxBuffer } = await new CanvasPipeline().convertDocxToHwpx(input);
+  const section = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  const boxes = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
+  expect(boxes).toHaveLength(1);
+  return boxes[0];
+}
+
+it.each(["0", "false"])("keeps a Word-saved label on one line at its original width with wordWrap=%s", async value => {
+  const box = await convertedLabel(savedLabel.replace('w:val="0"', 'w:val="' + value + '"'));
+  expect(box).toContain('lastWidth="11075"');
+  expect(box).toMatch(/<hp:subList\b[^>]*lineWrap="SQUEEZE"/);
+  expect(box).toMatch(/<hp:textMargin\b[^>]*top="800"/);
+  expect(box).toContain("<hp:t>Nanum Myeongjo 31</hp:t>");
+});
+
+it.each([
+  ["unsaved VML", savedLabel.replace(' o:spid="_x0000_s1028"', "")],
+  ["rotated label", savedLabel.replace("position:absolute", "position:absolute;rotation:90")],
+  ["normal wrapping", savedLabel.replace("mso-wrap-style:none", "mso-wrap-style:square")],
+  ["fixed shape", savedLabel.replace("mso-fit-shape-to-text:t", "mso-fit-shape-to-text:f")],
+  ["implicit word wrapping", savedLabel.replace('<w:wordWrap w:val="0"/>', "")],
+  ["enabled word wrapping", savedLabel.replace('w:val="0"', 'w:val="1"')],
+  ["filled shape", savedLabel.replace('filled="f"', 'filled="t" fillcolor="#CCEEFF"')],
+  ["top inset", savedLabel.replace('inset="0,0,0,0"', 'inset="0,2pt,0,0"')],
+  ["extra height", savedLabel.replace("height:22pt", "height:44pt")],
+  ["soft wrap", savedLabel.replace("width:110.75pt;height:22pt", "width:90pt;height:44pt")],
+  ["manual break", savedLabel.replace("height:22pt", "height:44pt").replace(" 31", "</w:t><w:br/><w:t>31")],
+])("retains ordinary HWPX line breaks for %s", async (_, shape) => {
+  const box = await convertedLabel(shape);
+  expect(box).toMatch(/<hp:subList\b[^>]*lineWrap="BREAK"/);
+});

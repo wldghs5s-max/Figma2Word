@@ -1346,6 +1346,7 @@ ${paraPrEntries}
       const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, getCharPrId, renderPicture,
         fixedLine || wrappedLeading !== undefined);
 
+      const lineWrap = fixedLine && elem.singleLine && parasXml.length === 1 ? "SQUEEZE" : "BREAK";
       const drawName = escapeXml(elem.name || elem.id || "");
       const cornerRadiusPt = elem.style?.cornerRadius || 0;
       const isPillOrBadge =
@@ -1369,7 +1370,7 @@ ${paraPrEntries}
         elem.textRuns.every(run => !run.inlinePicture && /^[\x20-\x7e]*$/.test(run.text)) ? "VERTICAL" : "HORIZONTAL";
       drawTextPart = `
   <hp:drawText lastWidth="${shapeW}" name="${drawName}" editable="1">
-    <hp:subList id="" textDirection="${textDirection}" lineWrap="BREAK" vertAlign="${vertAlignAttr}" linkListIDRef="0" linkListNextIDRef="0" textWidth="${shapeW}" textHeight="0" hasTextRef="0" hasNumRef="0">
+    <hp:subList id="" textDirection="${textDirection}" lineWrap="${lineWrap}" vertAlign="${vertAlignAttr}" linkListIDRef="0" linkListNextIDRef="0" textWidth="${shapeW}" textHeight="0" hasTextRef="0" hasNumRef="0">
       ${parasXml.join("\n      ")}
     </hp:subList>
     <hp:textMargin left="${marginL}" right="${marginR}" top="${marginT}" bottom="${marginB}"/>
