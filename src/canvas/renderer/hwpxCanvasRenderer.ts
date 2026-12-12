@@ -20,6 +20,45 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { multiStopTexture } from "./gradientTexture.js";
 
+/** Keep text shaping and picture advances in the same Hancom paragraph. */
+function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasElement> {
+  for (let i = 0; i < elements.length;) {
+    const first = elements[i++];
+    const row = first.inlineRow;
+    if (!row) {
+      yield first;
+      continue;
+    }
+    const start = i - 1;
+    while (i < elements.length && elements[i].inlineRow?.id === row.id) i++;
+    const parts = elements.slice(start, i);
+    const text = parts.find(e => e.type === "text");
+    if (!text || !parts.some(e => e.type === "image") ||
+        parts.some(e => e.type !== "text" && !(e.type === "image" && e.imageRef))) {
+      yield* parts;
+      continue;
+    }
+    let top = first.bounds.y, bottom = top + first.bounds.height;
+    const runs: CanvasTextRun[] = [];
+    for (const part of parts) {
+      top = Math.min(top, part.bounds.y);
+      bottom = Math.max(bottom, part.bounds.y + part.bounds.height);
+      if (part.type === "text") {
+        for (const run of part.textRuns ?? []) runs.push(run);
+      } else {
+        runs.push({ ...text.textRuns?.[0], text: "", inlinePicture: {
+          imageRef: part.imageRef!, widthPt: part.bounds.width, heightPt: part.bounds.height, crop: part.imageCrop,
+        } });
+      }
+    }
+    yield {
+      ...text, bounds: { x: row.leftPt, y: top, width: row.widthPt, height: bottom - top },
+      zIndex: first.zIndex, textRuns: runs, paragraphAlign: row.align,
+      firstLineLeadingPt: row.firstLineLeadingPt,
+    };
+  }
+}
+
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
 
@@ -834,7 +873,7 @@ ${paraPrEntries}
       }
 
       // 2. Render all elements
-      for (const elem of page.elements) {
+      for (const elem of inlineParagraphs(page.elements)) {
         const rendered = this.renderElement(
           nextId,
           elem,

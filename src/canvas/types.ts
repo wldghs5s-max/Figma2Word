@@ -323,6 +323,14 @@ export interface CanvasElement {
   style: CanvasStyle;
   
   // Text details
+  /** Adjacent parts of a Word line, retained separately for absolute-layout consumers. */
+  inlineRow?: {
+    id: string;
+    leftPt: number;
+    widthPt: number;
+    align?: "left" | "center" | "right" | "justify";
+    firstLineLeadingPt?: number;
+  };
   textRuns?: CanvasTextRun[];
   paragraphAlign?: "left" | "center" | "right" | "justify";
   verticalAlign?: "top" | "center" | "bottom";

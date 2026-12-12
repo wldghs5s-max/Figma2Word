@@ -241,7 +241,28 @@ function estimateSingleLineRunWidthPt(runs: CanvasTextRun[]): number {
 }
 
 /** A Word inline picture rests on the text baseline. Text also needs room for descenders. */
-function positionInlineRow(row: CanvasElement[]): number {
+function positionInlineRow(row: CanvasElement[], line?: CanvasElement["inlineRow"]): number {
+  const text = row.find(e => e.type === "text")?.textRuns?.[0];
+  const mixed = text && row.some(e => e.type === "image") && row.every(e =>
+    e.type === "image" ? !!e.imageRef && !e.rotation && e.imageScaleMode !== "FIT" :
+    e.type === "text" && e.textRuns?.every(r => !/[\r\n]/.test(r.text)) &&
+      e.bounds.height <= wordLineHeight(text));
+  if (line && mixed && row.reduce((w, e) => w + e.bounds.width, 0) <= line.widthPt) {
+    const exact = text.lineHeightRule === "exact" ? text.lineHeightPt : undefined;
+    const tallest = row.reduce((size, e) => e.type === "image" ? Math.max(size, e.bounds.height) :
+      e.textRuns!.reduce((n, r) => Math.max(n, r.fontSizePt ?? 10), size), 0);
+    if (!exact || tallest <= exact) {
+      for (const element of row) element.inlineRow = line;
+      if (exact) {
+        // The image rests on the baseline within the fixed line, without increasing its advance.
+        const baseline = Math.max(tallest, exact * 0.8);
+        line.firstLineLeadingPt = baseline - tallest;
+        for (const e of row) if (e.type === "image") e.bounds.y = baseline - e.bounds.height;
+        return exact;
+      }
+    }
+  }
+
   const baselines = row.map(element => {
     const last = element.textRuns?.at(-1);
     if (element.type !== "text" || !last) return element.bounds.height;
@@ -832,7 +853,9 @@ export class DocxCanvasParser {
 
           const placeRow = () => {
             if (!row.length) return;
-            const height = positionInlineRow(row);
+            const height = positionInlineRow(row, hasInlineVml ? undefined : {
+              id: row[0].id, leftPt: spec.margin.left, widthPt: contentW, align: pStyle.align,
+            });
             if (ensureVerticalSpace(before + height)) before = 0;
             placedInline = true;
             const freeWidth = Math.max(0, contentW - rowWidth);
@@ -1575,7 +1598,9 @@ export class DocxCanvasParser {
       if (row.length) {
         const remaining = Math.max(0, width - row.reduce((w, e) => w + e.bounds.width, 0));
         let x = margin.left + (style.align === "right" ? remaining : style.align === "center" ? remaining / 2 : 0);
-        const rowHeight = positionInlineRow(row);
+        const rowHeight = positionInlineRow(row, {
+          id: kind + "_" + i, leftPt: margin.left, widthPt: width, align: style.align,
+        });
         for (const element of row) {
           element.bounds.x = x;
           element.bounds.y += top;

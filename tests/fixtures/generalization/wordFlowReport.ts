@@ -4,9 +4,10 @@ import {
   TableCell, TableRow, TextRun, VerticalPositionRelativeFrom, WidthType,
 } from "docx";
 
+const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGMUWDWdgYGBiQEMAA9vAVVDA9KiAAAAAElFTkSuQmCC", "base64");
+
 // Small, fully local document that exercises the same sections in Word and the web importer.
 export function makeWordFlowReport() {
-  const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGMUWDWdgYGBiQEMAA9vAVVDA9KiAAAAAElFTkSuQmCC", "base64");
   const image = (floating = false) => new ImageRun({
     type: "png", data: pixel, transformation: { width: 24, height: 16 },
     floating: floating ? {
@@ -54,4 +55,22 @@ export function makeWordFlowReport() {
       children: [new Paragraph("Landscape appendix")],
     }],
   }));
+}
+
+export function makeInlineReport() {
+  const children = ["Arial", "Times New Roman", "Courier New"].flatMap(font =>
+    ["Invoice 1048", "iiiiii llllll", "WWW MMM", "file details:"].map((label, i) => {
+      const size = [20, 24, 26, 32][i];
+      return new Paragraph({
+        spacing: { line: 480, lineRule: LineRuleType.EXACT, after: 160, before: 0 },
+        children: [
+          new TextRun({ text: label, font, size, color: "1F54AB" }),
+          new ImageRun({ type: "png", data: pixel, transformation: { width: 16, height: 16 } }),
+          new TextRun({ text: " End", font, size, color: "B71212" }),
+        ],
+      });
+    }));
+  return Packer.toBuffer(new Document({ sections: [{ children, properties: { page: {
+    size: { width: 8400, height: 9800 }, margin: { top: 600, bottom: 600, left: 600, right: 600 },
+  } } }] }));
 }

@@ -1,4 +1,4 @@
-import { makeWordFlowReport } from "./fixtures/generalization/wordFlowReport.js";
+import { makeInlineReport, makeWordFlowReport } from "./fixtures/generalization/wordFlowReport.js";
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
@@ -194,4 +194,46 @@ it("preserves an uncropped VML picture extent through DOCX re-export", async () 
   });
   const xml = await (await JSZip.loadAsync(round.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
   expect(xml).toContain('<hp:imgClip left="0" right="150" top="0" bottom="150"/>');
+});
+
+it("keeps inline pictures in the text flow without grouping the floating cover image", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeWordFlowReport());
+  const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  const icon = xml.match(/<hp:drawText\b(?:(?!<\/hp:drawText>)[\s\S])*?>Icon<\/hp:t>[\s\S]*?<\/hp:drawText>/)![0];
+  expect(icon).toContain('<hp:pic ');
+  expect(icon).toContain('treatAsChar="1"');
+  expect(xml.match(/<hp:pic\b/g)).toHaveLength(3);
+  const floating = xml.match(/<hp:pic\b[\s\S]*?<\/hp:pic>/)![0];
+  expect(floating).toContain('treatAsChar="0"');
+});
+
+it("keeps text-picture-text in one editable paragraph with a fixed advance across font changes", async () => {
+  const result = await new CanvasPipeline().convertDocxToHwpx(await makeInlineReport());
+  const page = result.canvasDocument.pages[0];
+  expect(page.elements).toHaveLength(36);
+  const xml = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  const boxes = xml.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!;
+  expect(boxes).toHaveLength(12);
+  expect(xml.match(/<hp:pic\b/g)).toHaveLength(12);
+  for (const [i, box] of boxes.entries()) {
+    const [left, image, right] = page.elements.slice(i * 3, i * 3 + 3);
+    expect(left.bounds.y).toBe(30 + i * 32);
+    expect(image.inlineRow?.id).toBe(left.inlineRow!.id);
+    expect(right.inlineRow?.id).toBe(left.inlineRow!.id);
+    expect(box.match(/<hp:p\b/g)).toHaveLength(1);
+    expect(box).toMatch(/<hp:t>[^<]+<\/hp:t>[\s\S]*?<hp:pic\b[\s\S]*?treatAsChar="1"[\s\S]*?<hp:t> End<\/hp:t>/);
+  }
+});
+
+it("keeps multi-line text and oversized pictures on the independent layout path", async () => {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace("Invoice 1048", "Invoice</w:t><w:br/><w:t>1048")
+    .replace(/(<wp:extent\b[^>]*cy=")\d+/, (_, prefix) => prefix + 48 * 12700));
+  const out = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const [text, picture] = out.canvasDocument.pages[0].elements;
+  expect(text.textRuns![0].text).toBe("Invoice\n1048");
+  expect(picture.bounds.height).toBe(48);
+  expect(picture.inlineRow).toBeUndefined();
+  expect(text.inlineRow).toBeUndefined();
 });
