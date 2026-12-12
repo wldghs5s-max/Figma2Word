@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
+import { inlineParagraphs } from "./inlineParagraphs.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -29,6 +30,17 @@ function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, 
       <pic:blipFill><a:blip r:embed="${escapeXml(relation)}"/>${srcRect}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>
       <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
     </pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>`;
+}
+
+/** Canvas measures the left margin from the outermost line. Word uses the following lines. */
+function paragraphIndentXml(indent: CanvasElement["paragraphIndent"]) {
+  if (!indent) return "";
+  const first = ptToTwip(indent.firstLinePt);
+  const left = ptToTwip(indent.leftPt) + Math.max(0, -first);
+  const right = ptToTwip(indent.rightPt);
+  if (!left && !right && !first) return "";
+  const offset = first < 0 ? `w:hanging="${-first}"` : `w:firstLine="${first}"`;
+  return `<w:ind w:left="${left}" w:right="${right}" ${offset}/>`;
 }
 
 function escapeXml(str: string): string {
@@ -598,11 +610,11 @@ export class DocxCanvasRenderer {
       }
 
       // 2. Render all page elements
-      for (let eIdx = 0; eIdx < page.elements.length; eIdx++) {
-        const elem = page.elements[eIdx];
+      let eIdx = 0;
+      for (const elem of inlineParagraphs(page.elements)) {
         const elemXml = this.renderElement(
           pIdx,
-          eIdx,
+          eIdx++,
           elem,
           imageRelMap,
           nextDrawingId,
@@ -774,15 +786,16 @@ export class DocxCanvasRenderer {
         : "";
 
     const hasText = !!(elem.textRuns && elem.textRuns.length > 0);
+    const inline = !!elem.inlineRow || !!elem.textRuns?.some(run => run.inlinePicture);
 
     // Precision typography wrapping:
     // Only elements designed as multi-line paragraphs or containing explicit newlines should auto-wrap.
     // Single-line labels, metrics, chips, badges, button texts, and auto-width elements must NOT wrap,
     // preventing Word DirectWrite font variance from dropping words into invisible/awkward second lines.
     let wrapStyle = "mso-wrap-style:none";
-    if (hasText && isTableCell) {
+    if (hasText && (isTableCell || inline)) {
       // In Word, VML nowrap shrinks the rectangle to the text even with fit-to-text off.
-      // Fix the cell to its grid and skip the extra width reserved for standalone labels.
+      // Preserve the grid or paragraph width for alignment and natural line breaks.
       wrapStyle = "mso-wrap-style:square";
     } else if (hasText) {
       const isAutoWidth = elem.textAutoResize === "WIDTH_AND_HEIGHT";
@@ -1363,7 +1376,7 @@ export class DocxCanvasRenderer {
 
     let textboxContentXml = "";
     if (isText && elem.textRuns) {
-      const jcVal = elem.paragraphAlign || "left";
+      const jcVal = elem.paragraphAlign === "justify" ? "both" : elem.paragraphAlign || "left";
       const pad = elem.innerPaddingPt || {};
       const padTop = pad.top ?? 0;
       const padRight = pad.right ?? 0;
@@ -1460,9 +1473,12 @@ export class DocxCanvasRenderer {
 
       const isTightLine = !!(firstLineHeight && firstLineHeight < maxFontSize * 1.25);
       const isVerticallyCenteredSingleLine = elem.verticalAlign === "center" && isSingleLine;
-      const lineRule = isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact";
+      const spacingRun = inline && !isTableCell ? elem.textRuns.find(run => run.lineHeightRule) : undefined;
+      const lineRule = spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
 
-      const spacingXml = firstLineHeight
+      const spacingXml = lineRule === "auto"
+        ? `<w:spacing w:before="0" w:after="0" w:line="${Math.round((spacingRun?.lineHeightPct ?? 120) * 2)}" w:lineRule="auto"/>`
+        : firstLineHeight
         ? `<w:spacing w:before="0" w:after="0" w:line="${Math.round(firstLineHeight * 20)}" w:lineRule="${lineRule}"/>`
         : `<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>`;
 
@@ -1475,7 +1491,7 @@ export class DocxCanvasRenderer {
         <w:txbxContent>
           <w:p>
             <w:pPr>
-              ${wordWrapXml}<w:jc w:val="${jcVal}"/>
+              ${wordWrapXml}${paragraphIndentXml(elem.paragraphIndent)}<w:jc w:val="${jcVal}"/>
               ${spacingXml}
               <w:contextualSpacing w:val="0"/>
               <w:autoSpaceDE w:val="0"/>

@@ -312,3 +312,30 @@ Word 문서에 라틴 언어 기본값이 비어 있을 때 한글 설정을 강
 기존 합성 Word 23종의 HWPX와 합성 Figma 13종의 직접 HWPX는 모든 내부 파일이 동일하다. Figma DOCX는 생성 시각 외 차이가 없었다. DOCX 경유 HWPX 본문 13종이 일치하고 헤더 8종에는 영문 Inter가 추가됐다. 실측한 신규 5종의 HWPX와 최종 출력의 내부 파일도 동일하다.
 
 다음은 docxCanvasParser.ts의 inlineParts가 글상자에 더한 여유 폭 4pt를 본문 그림 위치 계산에 포함하는지 확인한다. 연속 그림, 줄 끝, 정렬과 머리말·꼬리말도 함께 비교한다. 별도 탭 위치와 번호 서식, 미측정 글꼴의 폭, 일본어·중국어 테마 실측과 Windows 검증도 남아 있다.
+
+## 2026-12-12 · Word 재출력 문단 속 그림과 꼬리말 위치
+
+기준 8d80c06에서 DOCX 본문의 인라인 그림을 다시 출력하면 그림과 글자가 독립된 도형으로 나뉘었다. docxCanvasParser.ts의 inlineParts가 독립 글상자에 추가하는 4pt가 다음 그림의 위치에 누적됐다. 가운데·오른쪽 정렬에서는 문단 시작점까지 달라졌다. 꼬리말은 마지막 문단의 아래 간격만큼 내려왔다.
+
+- inlineParts에서 함께 흐르는 글자와 그림의 실제 폭을 사용하고 독립 글상자의 여유 폭은 유지했다. layoutRunningContent에서 꼬리말의 마지막 문단 간격을 포함해 시작점을 계산한다.
+- hwpxCanvasRenderer.ts의 inlineParagraphs를 renderer/inlineParagraphs.ts로 옮겨 docxCanvasRenderer.ts에서도 사용한다. 같은 쪽에서 자동으로 줄이 바뀐 글자와 그림을 같은 글상자의 한 문단 안에 넣고 Word의 wp:inline으로 기록한다. 고정 줄보다 큰 그림과 부동 그림은 별도 개체로 유지한다.
+- paragraphIndentXml이 내어쓰기를 Word 단위로 변환한다. parseVmlShape에서 그림이 든 문단을 다시 읽을 때 셀과 같은 measurePictureParagraph를 사용해 첫 줄 기준선과 들여쓰기를 복원한다. 기존 머리말·꼬리말의 페이지별 글상자 배치는 유지하며 Word 고유의 머리말이나 자동 필드로 재생성하지 않는다.
+
+Mac Word와 한컴뷰어의 합성 문서 화면에서 종이 폭을 420pt로 환산했다. 표 안의 오차는 원본 Word 대비 녹색 그림 영역 좌상단의 평균 절대 오차다. 정렬 표본의 그림 21개 중 맞닿은 두 그림은 한 영역으로 측정하고 개별 개체 수는 패키지에서 확인했다.
+
+| 검증 내용 | 수정 전 | 수정 후 | 측정 방법 | 판정 |
+|---|---:|---:|---|---|
+| 정렬·연속 그림·자동 줄바꿈·머리말·꼬리말 11문단 | 글상자 25개, 인라인 그림 0개 | 글상자 11개, 인라인 그림 21개 | DOCX 재파싱, HWPX의 글자처럼 취급하는 그림 21개 확인 | VERIFIED |
+| Word 재출력 20곳 가로·세로 오차 | 3.84·0.59pt | 0·0pt | 가로 최대 오차 11.81pt 해소, 화면 해상도 기준 | VERIFIED |
+| DOCX 경유 HWPX 20곳 가로·세로 오차 | 4.12·0.81pt | 0.51·0.45pt | 한컴뷰어, 세로 중간 오차 5.06pt를 기준선 복원으로 보정 | PARTIALLY_VERIFIED |
+| 같은 원본의 직접 HWPX 20곳 세로 오차 | 1.24pt | 0.45pt | 꼬리말 2개 오차 6.57→1.30pt, 확대율별 반올림 차이 포함 | PARTIALLY_VERIFIED |
+| 마지막 문단 간격 0·6·14pt, 한두 문단의 꼬리말 | 6pt 표본 5.91pt 아래 | 5종 모두 0pt | Word 원본의 그림 위치와 재출력 대조 | VERIFIED |
+| 글꼴·크기별 그림 12개 가로 오차 | 4.06pt | 0pt | Word, 세로 0pt 유지 | VERIFIED |
+| 같은 12개 DOCX 경유 HWPX 가로·세로 오차 | 4.46·0.52pt | 0.49·0.62pt | 한컴뷰어, 세로 최대 오차 1.10→1.83pt | PARTIALLY_VERIFIED |
+| 한영 혼합 본문·표 10개 가로 오차 | 2.07pt | 0pt | Word, 세로 0.07pt 유지 | VERIFIED |
+| 연속 세 쪽의 인라인 그림 | 0·0·0개 | 4·3·1개 | DOCX 재파싱, 쪽별 본문과 그림 수 확인 | VERIFIED |
+| 한글 편집기에서 수정·저장 후 재열기 | 미실시 | 미실시 | 패키지와 뷰어 확인 | NOT_VERIFIED |
+
+재현은 tests/fixtures/generalization/wordFlowReport.ts의 makeInlineAlignmentReport와 `npm test -- tests/word-inline-export.test.ts`를 사용한다. 신규 7개와 관련 19개 파일 총 163개 통과. 격리한 전체 시험은 874→881개 통과, 2개 건너뜀, 기준과 동일한 10개 실패다. 실제 Figma 자료 부재 8개와 Word 자동화 격리 2개다. 엔진·웹 빌드, 프로젝트와 신규 시험 타입 검사, ZIP 386개와 XML 3,300개 검사를 통과했다.
+
+기존 합성 Word 28종의 직접 HWPX 패키지가 전부 일치하고 DOCX 경유 HWPX의 글자·표·셀·그림 수를 확인했다. 합성 Figma 13종의 직접·DOCX 경유 HWPX와 DOCX 내부 파일은 생성 시각 외에 동일하다. 표 안의 들여쓰기를 DOCX로 다시 내보낼 때 그림이 최대 54.62pt 왼쪽으로 이동하고, 한컴뷰어에서는 셀 첫 줄이 최대 6.31pt 위로 이동한다. 다음은 셀 문단을 하나의 문자열로 합치는 지점과 재파싱을 함께 수정한다.

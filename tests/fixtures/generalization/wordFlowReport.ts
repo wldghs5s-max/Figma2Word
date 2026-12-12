@@ -335,3 +335,32 @@ export async function makeThemeFontsReport() {
   }));
   return pkg.generateAsync({ type: "nodebuffer" });
 }
+
+/** Multiple markers expose accumulated advances, including centered and right-aligned text. */
+export function makeInlineAlignmentReport() {
+  const text = (label: string, color = "1F54AB") => new TextRun({ text: label, font: "Arial", size: 24, color });
+  const picture = (width = 16) => new ImageRun({ type: "png", data: pixel, transformation: { width, height: 16 } });
+  const row = (alignment: "left" | "center" | "right", children: (TextRun | ImageRun)[]) =>
+    new Paragraph({ alignment, spacing: mixedSpacing, children });
+  const pair = (align: "left" | "center" | "right") => row(align, [
+    text("Invoice "), picture(), text(" Status "), picture(24), text(" End", "B71212"),
+  ]);
+  const header = row("right", [picture(), text(" Header "), picture(24)]);
+  const footer = row("center", [text("Footer "), picture(24), text(" Rev."), picture()]);
+  const children = [
+    pair("left"), pair("center"), pair("right"),
+    row("left", [text("Start "), picture(), picture(24), text(" End", "B71212")]),
+    row("center", [picture(), text(" Confirmed ", "B71212"), picture()]),
+    row("right", [text("Approved "), picture(), text(" Next "), picture()]),
+    row("left", [text("Item "), picture(), text(" also "), picture(), text(" includes "), picture(), text(" End", "B71212")]),
+    row("right", [picture(24), text(" Document approved", "B71212")]),
+    row("left", [text("The registration status for the north office has changed "), picture(),
+      text(" Please open the document and check the revision date.", "B71212")]),
+  ];
+  return Packer.toBuffer(new Document({ sections: [{
+    headers: { default: new Header({ children: [header] }) },
+    footers: { default: new Footer({ children: [footer] }) },
+    properties: { page: { ...mixedPage, margin: { ...mixedPage.margin, top: 1400, bottom: 1400, header: 400, footer: 400 } } },
+    children,
+  }] }));
+}
