@@ -158,3 +158,38 @@ it("does not treat a VML object ID as a second image relationship", async () => 
   const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
   expect(Object.keys(canvasDocument.resources)).toEqual(["visible.png"]);
 });
+
+function asInline(xml: string) {
+  return xml.replace(/<wp:anchor[\s\S]*?<wp:extent/, "<wp:inline><wp:extent")
+    .replace("</wp:anchor>", "</wp:inline>");
+}
+
+it.each(["anchor", "inline", "inline-only", "vml-only"])("preserves an inner image in a cell's %s box", async kind => {
+  const icon = asInline(anchor('<pic:pic><pic:blipFill><a:blip r:embed="logo"/><a:stretch/></pic:blipFill></pic:pic>', 12, 8));
+  const only = kind.endsWith("-only");
+  const inner = paragraph((only ? "" : "Before") + "</w:t>" + icon + "<w:t>" + (only ? "" : "After"));
+  const content = "<w:txbxContent>" + inner + "</w:txbxContent>";
+  const shape = anchor('<wps:wsp><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:txbx>' +
+    content + '</wps:txbx><wps:bodyPr lIns="0" rIns="0" tIns="0" bIns="0"/></wps:wsp>');
+  const box = kind === "anchor" ? shape : kind === "vml-only"
+    ? '<w:pict><v:rect style="width:80pt;height:30pt"><v:textbox inset="0,0,0,0">' +
+      content + '</v:textbox></v:rect></w:pict>' : asInline(shape);
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", box)) {
+    const items = canvasDocument.pages[0].elements;
+    const runs = items.find(e => e.tableData)!.tableData!.cells[0][0].textRuns;
+    expect(runs.map(r => r.text).join("")).toBe("FirstLast");
+    const slots = runs.flatMap(r => r.inlinePicture ?? []);
+    expect(slots).toHaveLength(kind === "anchor" ? 0 : 1);
+    const boxes = items.filter(e => e.textRuns?.some(r => r.inlinePicture));
+    expect(boxes).toHaveLength(1);
+    const text = boxes[0].textRuns!;
+    expect(text.map(r => r.inlinePicture ? "*" : r.text).join("")).toBe(only ? "*" : "Before*After");
+    const image = text.find(r => r.inlinePicture)!.inlinePicture!;
+    expect(image).toMatchObject({ widthPt: 12, heightPt: 8 });
+    expect(image.imageRef).not.toBe(slots[0]?.imageRef);
+    expect(Buffer.from(canvasDocument.resources[image.imageRef].data)).toEqual(pixel);
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    const xml = await output.file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/<hp:pic\b/g)).toHaveLength(slots.length + 1);
+  }
+});

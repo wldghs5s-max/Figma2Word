@@ -2933,7 +2933,7 @@ export class DocxCanvasParser {
     const addVml = (shape: string) => {
       if (!inline) return;
       const element = this.parseVmlShape(shape, images, 0, runs.length, sheet, undefined, "inline_box");
-      if (element?.textRuns?.some(r => r.text)) addPicture(inline.reserve(element));
+      if (element?.textRuns?.some(r => r.text || r.inlinePicture)) addPicture(inline.reserve(element));
     };
     for (const part of paragraphParts(xml, style, sheet)) {
       const content = boxes && part.kind !== "text" ? collectCellBoxes(part.xml, part.kind, runs, boxes, addVml) : part.xml;
@@ -2945,7 +2945,7 @@ export class DocxCanvasParser {
         for (const picture of this.parseDrawingElements(content, box, 0, images, 0, 0, sheet)) {
           const inlinePicture = picture.imageRef ? {
             imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
-          } : textBox && picture.textRuns?.some(r => r.text) ? inline.reserve(picture) : undefined;
+          } : textBox && picture.textRuns?.some(r => r.text || r.inlinePicture) ? inline.reserve(picture) : undefined;
           if (inlinePicture) addPicture(inlinePicture, part.inlinePictureStyle);
         }
       }
@@ -3344,7 +3344,7 @@ export class DocxCanvasParser {
         let vmlTextBox: CanvasElement["vmlTextBox"];
         const paragraphs = outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g);
         const shapeStyles = this.shapeParagraphStyles(paragraphs.map(p => p.xml), sheet);
-        const inner = widthPt - (shape.innerPaddingPt?.left ?? 0) - (shape.innerPaddingPt?.right ?? 0);
+        const inner = Math.max(1, widthPt - (shape.innerPaddingPt?.left ?? 0) - (shape.innerPaddingPt?.right ?? 0));
         for (const [i, paragraph] of paragraphs.entries()) {
           const paragraphStyle = shapeStyles[i];
           if (!i) paragraphAlign = paragraphStyle.align;
@@ -3355,7 +3355,8 @@ export class DocxCanvasParser {
             // its paragraph rule and wordWrap even on a tight single line.
             vmlTextBox = { wordWrap: paragraphStyle.wordWrap };
           }
-          const pRuns = this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet);
+          const pRuns = this.paragraphRunsWithPictures(paragraph.xml, paragraphStyle, sheet,
+            wordTextBox(0, inner, indent).followingWidth, relsMap);
           finishShapeParagraph(paragraph.xml, pRuns, paragraphStyle, sheet, i === paragraphs.length - 1,
             paragraphs.length > 1 ? indent : undefined);
           runs.push(...pRuns);
