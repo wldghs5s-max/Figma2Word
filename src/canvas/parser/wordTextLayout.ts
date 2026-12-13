@@ -166,10 +166,42 @@ function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof run
   return Math.max(0, (run.fontSizePt || 10) * em * scale + (run.letterSpacingPt ?? 0));
 }
 
+// A modern Hangul syllable can be stored as L + V [+ T] or LV + T.
+// Compose only the measuring copy. A syllable spanning run boundaries
+// takes its advance from its first run. Breaks still index the source text.
+const modernSyllable = /[\u1100-\u1112][\u1161-\u1175][\u11a8-\u11c2]?|[가-힣][\u11a8-\u11c2]/gu;
+const modernHangul = /[가-힣\u1100-\u1112\u1161-\u1175\u11a8-\u11c2]/u;
+
+export function wordHangulProjection(source: CanvasTextRun[]) {
+  if (!source.some(r => /[\u1161-\u1175\u11a8-\u11c2]/u.test(r.text))) return;
+  const text = source.map(r => r.text).join("");
+  const offsets: number[] = [];
+  let next = 0;
+  const composed = text.replace(modernSyllable, (group: string, index: number) => {
+    const syllable = group.normalize("NFC");
+    if (syllable.length !== 1) return group;
+    while (next < index) offsets.push(next++);
+    offsets.push(index);
+    next = index + group.length;
+    return syllable;
+  });
+  if (!next) return;
+  while (next <= text.length) offsets.push(next++);
+  let end = 0, index = 0;
+  const runs = source.map(run => {
+    end += run.text.length;
+    const start = index;
+    while (offsets[index] < end) index++;
+    const part = composed.slice(start, index);
+    return part === run.text ? run : { ...run, text: part };
+  });
+  return { runs, offsets };
+}
+
 /** Trailing spaces stay in the text but do not consume the right edge of a wrapped line. */
 export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
   let width = 0, visible = 0;
-  for (const run of scriptFontRuns(runs)) {
+  for (const run of scriptFontRuns(wordHangulProjection(runs)?.runs ?? runs)) {
     const widths = runAdvances(run);
     let remaining = run.text.length;
     for (const ch of run.text) {
@@ -284,6 +316,7 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
 }
 
 function hangulRatio(text: string, includeSpaces: boolean) {
+  text = text.replace(modernSyllable, group => group.normalize("NFC"));
   const count = text.match(/[가-힣]/gu)?.length;
   if (!count) return;
   // Viewer loses about 0.05em per space between Korean words.
@@ -294,6 +327,7 @@ function hangulRatio(text: string, includeSpaces: boolean) {
 // Viewer advances these syllables by about 0.97em. An extra glyph
 // can change which line holds an image or the largest text.
 export function matchHangulAdvance(runs: CanvasTextRun[], includeSpaces = false) {
+  const composed = wordHangulProjection(runs)?.runs;
   const eligible = (run: CanvasTextRun) => !run.inlinePicture && run.textScalePct === undefined &&
     hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.face === "맑은 고딕";
   for (let i = 0; i < runs.length;) {
@@ -307,9 +341,12 @@ export function matchHangulAdvance(runs: CanvasTextRun[], includeSpaces = false)
     while (includeSpaces && i < runs.length && eligible(runs[i]) && runs[i].fontSizePt === runs[start].fontSizePt) i++;
     const span = runs.slice(start, i);
     const text = span.map(r => r.text).join("");
-    const ratio = hangulRatio(text, includeSpaces);
-    if (!ratio) continue;
-    for (const run of span) if (/[가-힣]/u.test(run.text)) run.hwpxHangulRatioPct = ratio;
+    // A style span may contain only a vowel or final consonant of
+    // a syllable measured in the preceding run.
+    const ratio = hangulRatio(text, includeSpaces) ?? 103;
+    for (let j = start; j < i; j++) {
+      if (/[가-힣]/u.test(runs[j].text) || (composed && composed[j] !== runs[j])) runs[j].hwpxHangulRatioPct = ratio;
+    }
   }
 }
 
@@ -344,7 +381,7 @@ function applyLineRatios(runs: CanvasTextRun[], text: string, lines: TextLine[],
   }
   let offset = 0, index = 0, ratio = ratios[0];
   for (const run of runs) {
-    const first = run.text.search(/[가-힣]/u);
+    const first = run.text.search(modernHangul);
     if (first >= 0) {
       while (changes[index]?.start <= offset + first) ratio = changes[index++].ratioPct;
       run.hwpxHangulRatioPct = ratio;
@@ -406,7 +443,7 @@ export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[], preserv
   const preferred = hangulRatio(text, true);
   if (!preferred) return;
   const ratio = Math.min(max, Math.max(min, preferred));
-  for (const run of runs) if (/[가-힣]/u.test(run.text)) run.hwpxHangulRatioPct = ratio;
+  for (const run of runs) if (modernHangul.test(run.text)) run.hwpxHangulRatioPct = ratio;
 }
 
 /** Body runs already contain the object marker. Use the same one-character
@@ -749,7 +786,8 @@ export function wordFirstLineLeading(runs: CanvasTextRun[], firstLineLength: num
 
 /** Measure flow text only. Absolute Figma text retains the geometry supplied by its frame. */
 export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth = width, breakHangulWords = false): TextLine[] {
-  const runs = scriptFontRuns(source);
+  const projection = wordHangulProjection(source);
+  const runs = scriptFontRuns(projection?.runs ?? source);
   const text = runs.map(r => r.text).join("");
   const lines: TextLine[] = [];
   let runIndex = 0;
@@ -897,6 +935,12 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     final.fitSingleLine = true;
   }
   lines.push(final);
+  if (projection) {
+    for (const line of lines) {
+      line.start = projection.offsets[line.start];
+      line.end = projection.offsets[line.end];
+    }
+  }
   return lines;
 }
 

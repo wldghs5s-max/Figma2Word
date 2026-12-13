@@ -39,7 +39,7 @@ import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordList
 import { defaultTabStopPt, leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
+  clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading, wordHangulProjection,
   wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordPictureLine, wordRunSlicer,
   wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";
@@ -476,7 +476,7 @@ function finishShapeParagraph(
 }
 
 function breakHangulWords(style: PartialParagraphStyle, runs: CanvasTextRun[]) {
-  if (style.wordWrap === false && runs.some(r => /[가-힣]/u.test(r.text))) return true;
+  if (style.wordWrap === false && (wordHangulProjection(runs)?.runs ?? runs).some(r => /[가-힣]/u.test(r.text))) return true;
   return undefined;
 }
 
@@ -2347,7 +2347,7 @@ export class DocxCanvasParser {
           if (inlineLabel && exportedParagraph && !hasPicture &&
               autoFit && !rotation && wrap === "square" && !innerPaddingPt?.left && !innerPaddingPt?.right &&
               layout.autoLines?.metrics && layout.multiline && !splitHangul &&
-              !pRuns.some(r => r.hwpxHangulRatioPct || /[^가-힣 ]/u.test(r.text))) {
+              !(wordHangulProjection(pRuns)?.runs ?? pRuns).some(r => r.hwpxHangulRatioPct || /[^가-힣 ]/u.test(r.text))) {
             fitHangulWords(pRuns, layout.lines, true);
           }
           // Word saves fitted labels at their actual text width. A viewer

@@ -1005,3 +1005,51 @@ for (const cell of [false, true]) {
     expect(await y("empty")).toBeCloseTo(await y("blank"), 2);
   });
 }
+
+it("measures decomposed Korean syllables across styled runs and keeps whole source ranges on each page", () => {
+  const first = "결과물입".normalize("NFD");
+  const last = "니다".normalize("NFD");
+  const runs = Array.from(first + last, (text, i) => ({
+    text, fontFamily: "맑은 고딕", fontSizePt: 12, color: i % 2 ? "#112233" : "#445566",
+  }));
+  expect(wordTextWidth(runs)).toBeCloseTo(72);
+  const lines = wordTextLines(runs, 48);
+  const pages = [...wordTextPages(runs, lines, 15, 15, false)];
+  expect(pages.map(p => p.runs.map(r => r.text).join(""))).toEqual([first, last]);
+  expect(pages.flatMap(p => p.runs)).toEqual(runs);
+  const mixed: CanvasTextRun[] = runs.map(r => ({ ...r }));
+  mixed.at(-1)!.fontSizePt = 13;
+  measureWordAutoLines(mixed, wordTextLines(mixed, 48), 120, "flow");
+  expect(mixed.map(r => r.hwpxHangulRatioPct)).toEqual(Array(mixed.length).fill(103));
+  // A precomposed open syllable can be followed by a separate final consonant.
+  expect(wordTextWidth([{ ...runs[0], text: "가\u11A8" }])).toBeCloseTo(12);
+  expect(wordTextWidth([{ ...runs[0], text: "ㄱㅏ" }])).toBeGreaterThan(20);
+});
+
+it("maps HWPX scale changes back to decomposed Korean, leaving line breaks and source text intact", () => {
+  const text = [hangingText, "가".repeat(17) + " 가", "끝"].join("\r\n");
+  const fit = (value: string) => {
+    const runs: CanvasTextRun[] = [{ text: value, fontSizePt: 16, fontFamily: "Malgun Gothic" }];
+    measureWordAutoLines(runs, wordTextLines(runs, 294, 318), 120, "flow");
+    const spans = expandHangulRatios(runs);
+    expect(spans.map(r => r.text).join("")).toBe(value);
+    return spans.map(r => [r.text.normalize("NFD"), r.hwpxHangulRatioPct]);
+  };
+  expect(fit(text.normalize("NFD"))).toEqual(fit(text));
+});
+
+it.each(["body", "table"])("keeps the original Korean jamo and tab geometry in a %s after DOCX re-export", async where => {
+  const source = "확인".normalize("NFD");
+  const font = '<w:rPr><w:rFonts w:ascii="맑은 고딕"/><w:sz w:val="24"/></w:rPr>';
+  const text = Array.from(source, c => '<w:r>' + font + '<w:t>' + c + '</w:t></w:r>').join("");
+  const p = '<w:p>' + text + '<w:r>' + font + '<w:tab/><w:t>등록</w:t></w:r></w:p>';
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const direct = await convert(await new JSZip().file("word/document.xml", "<w:document><w:body>" +
+    body + "</w:body></w:document>").generateAsync({ type: "nodebuffer" }));
+  const word = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  for (const { section } of [direct, await convert(word)]) {
+    expect(section).toContain('<hp:tab width="1200"');
+    expect(section.replace(/<[^>]*>|\s/g, "")).toContain(source + "등록");
+  }
+});
