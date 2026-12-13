@@ -79,6 +79,7 @@ export interface FigmaNode {
 
   // Auto Layout attributes
   layoutGrow?: number;
+  layoutSizingHorizontal?: "FIXED" | "HUG" | "FILL";
   layoutSizingVertical?: "FIXED" | "HUG" | "FILL";
   layoutMode?: "NONE" | "HORIZONTAL" | "VERTICAL" | "GRID" | string;
   primaryAxisAlignItems?: "MIN" | "CENTER" | "MAX" | "SPACE_BETWEEN";

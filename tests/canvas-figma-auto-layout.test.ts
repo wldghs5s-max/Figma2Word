@@ -92,6 +92,30 @@ it.each([0, 8, 6.5])("fills each gap around a fixed sibling independently with %
   ]);
 });
 
+it.each([
+  ["MIN", [8, 58, 128]],
+  ["CENTER", [36, 86, 156]],
+  ["MAX", [64, 114, 184]],
+  ["SPACE_BETWEEN", [8, 86, 184]],
+] as const)("uses declared widths for %s alignment when horizontal coordinates are missing", (primaryAxisAlignItems, starts) => {
+  const children: FigmaNode[] = labels.map((label, i) => ({
+    ...label, layoutSizingHorizontal: "FIXED", size: { x: [40, 60, 40][i], y: 192 },
+  }));
+  const row = boxes({ layoutMode: "HORIZONTAL", primaryAxisAlignItems, children, itemSpacing: 10 });
+  expect(row.map(b => b.x)).toEqual(starts);
+  expect(row.map(b => b.width)).toEqual([40, 60, 40]);
+});
+
+it("reserves fixed widths in each interval and disregards stale widths of growing frames", () => {
+  const fixed = { ...labels[1], absoluteBoundingBox: { x: 78, y: 21, width: 28, height: 192 } };
+  const fill = (id: string) => centeredFrame(id, { layoutSizingHorizontal: "FILL", size: { x: 12, y: 192 } });
+  const row = boxes({ layoutMode: "HORIZONTAL", itemSpacing: 4, children: [
+    centeredFrame("First", { layoutSizingHorizontal: "FIXED", size: { x: 40, y: 192 } }),
+    fill("Second"), fixed, fill("Third"),
+  ] });
+  expect(row.map(b => [b.x, b.width])).toEqual([[8, 40], [52, 72], [128, 28], [160, 64]]);
+});
+
 it("ignores hidden anchors and divides only the interval up to the next fixed item", () => {
   const fixed = (id: string, x: number) => ({ ...labels[0], id, name: id, characters: id,
     absoluteBoundingBox: { x: x - 50, y: 21, width: 20, height: 192 } });

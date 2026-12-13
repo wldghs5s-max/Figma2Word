@@ -932,31 +932,20 @@ export class FigmaCanvasParser {
     if (visChildren.length === 0) return parent;
 
     if (layoutMode === "HORIZONTAL") {
-      // A fixed sibling bounds the run of missing columns on either side.
-      // Use only that interval, including the gap before the fixed sibling.
-      let cursorX = innerX;
-      const pending: number[] = [];
-      const fillUntil = (right: number) => {
-        if (!pending.length) return;
-        const width = Math.max(1, (right - cursorX - gap * (pending.length - 1)) / pending.length);
-        for (const index of pending) {
-          place(index, { x: cursorX, y: innerY, width, height: innerH });
-          cursorX += width + gap;
-        }
-        pending.length = 0;
-      };
+      // Keep sharing the remaining width for legacy inputs without sizing
+      // hints. Only a positive FIXED size is authoritative without a box.
+      const columns = layoutAxis(visChildren.map(child => {
+        const box = child.absoluteBoundingBox;
+        const width = child.layoutSizingHorizontal === "FIXED" ? child.size?.x : undefined;
+        const size = box?.width ?? (width && Number.isFinite(width) && width > 0 ? width : 0);
+        return { start: box?.x, size, fill: !box && !size };
+      }), innerX, innerW, gap, primaryAlign);
+      let column = 0;
       for (const [index, child] of children.entries()) {
         if (child.visible === false) continue;
-        const fixed = child.absoluteBoundingBox;
-        if (!fixed) {
-          pending.push(index);
-          continue;
-        }
-        fillUntil(fixed.x - gap);
-        place(index, fixed);
-        cursorX = Math.max(cursorX, fixed.x + fixed.width + gap);
+        const { start, size } = columns[column++];
+        place(index, child.absoluteBoundingBox ?? { x: start, y: innerY, width: size, height: innerH });
       }
-      fillUntil(innerX + innerW);
     } else {
       const vertical = layoutMode === "VERTICAL";
       const spacing = vertical && primaryAlign === "SPACE_BETWEEN" ? 0 : gap;
