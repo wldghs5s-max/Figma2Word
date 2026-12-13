@@ -77,6 +77,7 @@ const cellIdPattern = /^(.+)_c_(\d+)_(\d+)$/;
 type WordCellContent = Pick<CanvasTableCell, "textRuns" | "paragraphs" | "paragraphLayouts" | "align" | "firstLineLeadingPt">;
 type VmlElement = CanvasElement & {
   cellContent?: WordCellContent;
+  cellOutline?: CanvasBorder;
   gridBorder?: CanvasBorder;
   tableHeaderRows?: number;
 };
@@ -1710,7 +1711,6 @@ export class DocxCanvasParser {
     const savedRect = tag === "rect" && !!attrs["o:spid"];
     const cellShape = tag === "rect" && cellIdPattern.test(altText ?? "")
       ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+))?$/) : undefined;
-    const header = cellShape?.[2] === undefined ? {} : { tableHeaderRows: Number(cellShape[2]) };
     const savedCell = savedRect && cellShape && altText.match(cellIdPattern);
     // Word omits single spacing in both the paragraph and document defaults
     // on save. Restore native flow defaults only for our exported text.
@@ -1771,6 +1771,18 @@ export class DocxCanvasParser {
     const strokeColor = stroked && (attrs.strokecolor || savedRect) ? vmlColor(attrs.strokecolor || "#000000") : undefined;
     const weight = attrs.strokeweight ?? (savedRect ? "0.75pt" : undefined);
     const strokeWidth = stroked && weight ? parsePt(weight) : undefined;
+    // A uniform Word grid uses the rectangle's own outline instead of
+    // separate lines. Read the current VML, including edits made in Word.
+    // Older exports have no header marker. Leave generic canvas cells alone.
+    const wordCell = cellShape && /^flow_tbl_\d+(?:_row_\d+)?_c_\d+_\d+$/.test(elementId) &&
+      (savedRect || cellShape[2] !== undefined || /_Cell_\d+_\d+$/.test(titleText ?? ""));
+    const cellInfo: Pick<VmlElement, "tableHeaderRows" | "cellOutline"> = {};
+    if (cellShape?.[2] !== undefined) cellInfo.tableHeaderRows = Number(cellShape[2]);
+    if (wordCell) {
+      cellInfo.cellOutline = strokeWidth && strokeWidth > 0
+        ? readGridBorder(shapeXml, strokeColor ?? "#000000", strokeWidth)
+        : { color: "#000000", widthPt: 0, style: "NONE" };
+    }
 
     let cornerRadius: number | undefined;
     if (tag === "roundrect" && attrs["arcsize"]) {
@@ -1947,7 +1959,7 @@ export class DocxCanvasParser {
       return {
         id: elementId, name: elementName, type: "text", bounds: { x, y, width, height }, zIndex,
         rotation, style, innerPaddingPt, verticalAlign, textRuns: content.textRuns,
-        paragraphAlign: content.align, cellContent: content, ...header,
+        paragraphAlign: content.align, cellContent: content, ...cellInfo,
       };
     }
     const parasToProcess = paragraphs.length > 0 ? paragraphs : [shapeXml];
@@ -2056,7 +2068,7 @@ export class DocxCanvasParser {
     return {
       id: elementId,
       name: elementName,
-      ...header,
+      ...cellInfo,
       type,
       bounds: { x, y, width, height },
       zIndex,
@@ -2924,6 +2936,12 @@ export class DocxCanvasParser {
             cell.borderWidth = visible.widthPt;
             cell.borderColor = visible.color;
           }
+        }
+        // Explicit NONE on all sides prevents a default outer table rule.
+        // Individual grid segments, when present, take precedence.
+        const edge = elem.cellOutline;
+        if (!cell.borders && edge) {
+          cell.borders = { top: { ...edge }, left: { ...edge }, bottom: { ...edge }, right: { ...edge } };
         }
         rowsBucket[rStart].push(cell);
       }

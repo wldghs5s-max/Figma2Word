@@ -1405,8 +1405,11 @@ export class DocxCanvasRenderer {
 
     const strokedAttr = hasStroke ? 'stroked="t"' : 'stroked="f"';
     const strokecolorAttr = hasStroke ? `strokecolor="#${cleanHex(style.strokeColor)}"` : "";
+    // Native Word table strokes are measured in eighths of a point.
+    const outline = style.strokeWidth || 1;
+    const precision = tableCell?.borders && Math.round(outline * 100) / 100 !== outline ? 3 : 2;
     const strokeweightAttr = hasStroke
-      ? `strokeweight="${(style.strokeWidth || 1).toFixed(2)}pt"`
+      ? `strokeweight="${outline.toFixed(precision)}pt"`
       : "";
 
     // In VML, strokes are centered on the shape path. For INSIDE strokes (the Figma default),

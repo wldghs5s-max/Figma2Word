@@ -381,6 +381,65 @@ function savedBoxes(...shapes: string[]) {
     "</w:p></w:body></w:document>").generateAsync({ type: "nodebuffer" });
 }
 
+it.each([
+  [0, "0.1"], [3, "0.12"], [4, "0.2"], [5, "0.2"], [6, "0.25"], [7, "0.3"], [8, "0.4"], [12, "0.5"], [24, "1.0"],
+] as const)("keeps all four Word cell edges at %i eighths of a point through a compact rectangle", async (size, mm) => {
+  const sides = ["top", "bottom", "left", "right", "insideH", "insideV"];
+  const rules = sides.map(side => '<w:' + side + ' w:val="' + (size ? "single" : "nil") +
+    '" w:sz="' + size + '" w:color="284578"/>').join("");
+  const cell = '<w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc>';
+  const row = '<w:tr>' + cell.repeat(2) + '</w:tr>';
+  const xml = '<w:document><w:body><w:tbl><w:tblPr><w:tblBorders>' + rules + '</w:tblBorders></w:tblPr>' +
+    row.repeat(2) + '</w:tbl></w:body></w:document>';
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const { source, target, word, section, header } = await tableRoundtrip(input);
+  expect(word).not.toContain("<v:line ");
+  expect(target.cells.flat().map(c => c.borders)).toEqual(source.cells.flat().map(c => c.borders));
+  expect(target.cells[0][0].borders!.left.widthPt).toBe(size / 8);
+  expect(section).toMatch(/<hp:tbl\b[^>]*borderFillIDRef="1"/);
+  const edge = size ? 'type="SOLID" width="' + mm + ' mm" color="#284578"' : 'type="NONE" width="0.1 mm"';
+  const cells = [...section.matchAll(/<hp:tc\b[^>]*borderFillIDRef="(\d+)"/g)];
+  expect(cells).toHaveLength(4);
+  for (const [, ref] of cells) {
+    const fill = header.split('<hh:borderFill id="' + ref + '"')[1].split("</hh:borderFill>")[0];
+    for (const side of sides.slice(0, 4)) expect(fill).toContain("<hh:" + side + "Border " + edge);
+  }
+});
+
+it("reads a Word-edited compact grid from its current outlines, including disabled and default lines", async () => {
+  const input = await savedBoxes(...["", 'stroked="f"', 'strokecolor="#c36" strokeweight="1.5pt"']
+    .map((stroke, r) => savedRect(r, "top", stroke).replace("report_c_", "flow_tbl_2_row_4_c_")));
+  const { source, target } = await tableRoundtrip(input);
+  for (const table of [source, target]) {
+    const cells = table.cells.flat();
+    expect(cells.map(c => c.borders?.left)).toEqual([
+      { color: "#000000", widthPt: 0.75, style: "SOLID" },
+      { color: "#000000", widthPt: 0, style: "NONE" },
+      { color: "#CC3366", widthPt: 1.5, style: "SOLID" },
+    ]);
+    expect(cells[0].borders!.top).not.toBe(cells[0].borders!.left);
+  }
+});
+
+it("keeps the legacy border model on unrelated rectangles with cell-like names", async () => {
+  const input = await savedBoxes(savedRect(0, "top"), savedRect(1, "top", 'stroked="f"'));
+  const { source, target } = await tableRoundtrip(input);
+  for (const table of [source, target]) expect(table.cells.flat().every(c => !c.borders)).toBe(true);
+});
+
+it("distinguishes an unlined Word cell from one with a separate editable rule", async () => {
+  const first = savedRect(0, "top", 'stroked="f"').replace("report_c_", "flow_tbl_3_c_");
+  const last = savedRect(1, "top", 'stroked="f"').replace("report_c_", "flow_tbl_3_c_");
+  const rule = '<w:r><w:pict><v:line id="s_2_0_edge0" alt="flow_tbl_3_edge_h_0_0_1" strokecolor="#248" ' +
+    'from="30pt,30pt" to="390pt,30pt"/></w:pict></w:r>';
+  const { source, target, word } = await tableRoundtrip(await savedBoxes(first, last, rule));
+  for (const table of [source, target]) {
+    expect(table.cells[0][0].borders?.top).toEqual({ style: "SOLID", color: "#224488", widthPt: 0.75 });
+    expect(Object.values(table.cells[1][0].borders!).map(e => e.style)).toEqual(Array(4).fill("NONE"));
+  }
+  expect(word.match(/<v:line\b/g)).toHaveLength(1);
+});
+
 it.each([0, 2])("preserves %i repeating rows on each page through positioned Word cells", async count => {
   const rows = Array.from({ length: 5 }, (_, i) => "<w:tr><w:trPr>" +
     (i < count ? "<w:tblHeader/>" : "") + '<w:trHeight w:val="440" w:hRule="exact"/></w:trPr>' +
