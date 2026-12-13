@@ -1,22 +1,7 @@
+import { gridTrackSizes } from "../geometry/gridTrackSizes.js";
 import type { CanvasCellBorders, CanvasCellParagraph, CanvasTableCell, CanvasTableData, CanvasTextRun } from "../types.js";
 import { needsBorderLines } from "../geometry/tableEdges.js";
 import type { wordBorderGrid } from "./wordTableBorders.js";
-
-/** Quantize shared edges, not the individual sizes. Rounding only after
- * accumulation keeps the last edge at the actual fragment extent, including
- * when multiple rows share a fractional border or a column is scaled to fit. */
-export function wordGridSizes(sizes: number[], scale = 1): number[] {
-  let sum = 0;
-  let previous = 0;
-  return sizes.map(size => {
-    sum += size;
-    // Allow for binary error at an exact half of a hundredth of a point.
-    const edge = Math.round(sum * scale * 100 + 1e-8);
-    const width = edge - previous;
-    previous = edge;
-    return width / 100;
-  });
-}
 
 export interface MeasuredCellParagraph {
   runs: CanvasTextRun[];
@@ -329,7 +314,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
   }
   // Keep the full precision for measuring, including page fitting above.
   // Both renderers use the same final dimensions for ordinary and merged cells.
-  const rowHeightsPt = wordGridSizes(heights);
+  const rowHeightsPt = gridTrackSizes(heights);
   for (const row of cells) for (const cell of row) {
     const total = cell.rowSpan
       ? rowHeightsPt.slice(cell.row, cell.row + cell.rowSpan).reduce((a, b) => a + b, 0)

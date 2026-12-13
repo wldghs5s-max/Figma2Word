@@ -1,3 +1,4 @@
+import { gridTrackSizes } from "../geometry/gridTrackSizes.js";
 import JSZip from "jszip";
 import { lineFromEndpoints } from "../geometry/lineGeometry.js";
 import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
@@ -25,7 +26,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
-import { cellLineFragments, wordCellContent, wordGridSizes, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
+import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThemeFonts.js";
 import { WordThemeColors } from "./wordThemeColors.js";
@@ -2803,7 +2804,7 @@ export class DocxCanvasParser {
     const typicalWidth = knownWidths.length ? knownWidths.reduce((a, b) => a + b, 0) / knownWidths.length : maxWidthPt / colCount;
     const widths = Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
     const totalRawW = widths.reduce((a, b) => a + b, 0);
-    const colWidthsPt = wordGridSizes(widths, totalRawW > maxWidthPt ? maxWidthPt / totalRawW : 1);
+    const colWidthsPt = gridTrackSizes(widths, totalRawW > maxWidthPt ? maxWidthPt / totalRawW : 1);
 
     const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
     const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();

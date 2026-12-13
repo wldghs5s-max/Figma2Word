@@ -1,3 +1,4 @@
+import { gridTrackSizes } from "../geometry/gridTrackSizes.js";
 import { figmaTextRuns } from "./figmaTextRuns.js";
 import {
   CanvasBounds,
@@ -873,28 +874,22 @@ export function detectSemanticTable(
     const refRowIdx = rowCellCounts.findIndex((cnt) => cnt === colCount);
     const refCells = refRowIdx >= 0 ? allRowCells[refRowIdx] : allRowCells[0];
 
-    const colWidthsPt: number[] = [];
-    for (let c = 0; c < colCount; c++) {
-      const wFigma = refCells[c]?.absoluteBoundingBox?.width ?? containerBox.width / colCount;
-      colWidthsPt.push(Math.round(wFigma * scaleX * 10) / 10);
-    }
-
-    // If cells are hug-contents in an auto-layout container where text runs do not fill the container width,
-    // normalize column widths to span the container width so individual text length variations don't trigger false colSpans.
-    const sumColWidths = colWidthsPt.reduce((a, b) => a + b, 0);
-    const containerW = containerBox.width * scaleX;
-    if (sumColWidths > 0 && sumColWidths < containerW * 0.7) {
-      const scaleFactor = containerW / sumColWidths;
-      for (let c = 0; c < colCount; c++) {
-        colWidthsPt[c] = Math.round(colWidthsPt[c] * scaleFactor * 10) / 10;
-      }
-    }
-
-    const rowHeightsPt: number[] = [];
-    for (let r = 0; r < rowCount; r++) {
-      const hFigma = candidateRows[r].absoluteBoundingBox?.height ?? containerBox.height / rowCount;
-      rowHeightsPt.push(Math.round(hFigma * scaleY * 10) / 10);
-    }
+    // Adjacent cell frames describe the grid, even when the painted
+    // container has padding. Loose text labels may only describe glyph widths.
+    const widths = refCells.map(cell => cell.absoluteBoundingBox?.width ?? containerBox.width / colCount);
+    const contiguous = refCells.every((cell, c) => {
+      const box = cell.absoluteBoundingBox;
+      if (!box || cell.type === "TEXT") return false;
+      const prev = refCells[c - 1]?.absoluteBoundingBox;
+      return !prev || Math.abs(box.x - prev.x - prev.width) * scaleX < 0.01;
+    });
+    const gridX = contiguous ? refCells[0].absoluteBoundingBox!.x : containerBox.x;
+    const gridY = candidateRows[0].absoluteBoundingBox?.y ?? containerBox.y;
+    const totalWidth = widths.reduce((a, b) => a + b, 0);
+    const hug = !contiguous && totalWidth > 0 && totalWidth < containerBox.width * 0.7;
+    const colWidthsPt = gridTrackSizes(widths, hug ? scaleX * containerBox.width / totalWidth : scaleX);
+    const rowHeightsPt = gridTrackSizes(candidateRows.map(row =>
+      row.absoluteBoundingBox?.height ?? containerBox.height / rowCount), scaleY);
 
     // -------------------------------------------------------------
     // P0-03: SAFE 2D GRID ALLOCATION & COMPLETENESS VERIFICATION
@@ -1062,8 +1057,8 @@ export function detectSemanticTable(
           col: colCursor,
           colSpan: colSpan > 1 ? colSpan : undefined,
           rowSpan: rowSpan > 1 ? rowSpan : undefined,
-          widthPt: Math.round(spannedWidthPt * 10) / 10,
-          heightPt: Math.round(spannedHeightPt * 10) / 10,
+          widthPt: Math.round(spannedWidthPt * 100) / 100,
+          heightPt: Math.round(spannedHeightPt * 100) / 100,
           innerPaddingPt: cellNode.layoutMode && cellNode.layoutMode !== "NONE" &&
             (cellNode.paddingLeft || cellNode.paddingRight || cellNode.paddingTop || cellNode.paddingBottom)
             ? {
@@ -1106,11 +1101,14 @@ export function detectSemanticTable(
       };
     }
 
+    // The frame's paint is emitted separately. Native table dimensions
+    // must agree with the final shared cell edges on both export paths.
+    const extent = (tracks: number[]) => Math.round(tracks.reduce((a, b) => a + b, 0) * 100) / 100;
     const tableBounds: CanvasBounds = {
-      x: (containerBox.x - frameBox.x) * scaleX,
-      y: (containerBox.y - frameBox.y) * scaleY,
-      width: containerBox.width * scaleX,
-      height: containerBox.height * scaleY,
+      x: Math.round((gridX - frameBox.x) * scaleX * 100) / 100,
+      y: Math.round((gridY - frameBox.y) * scaleY * 100) / 100,
+      width: extent(colWidthsPt),
+      height: extent(rowHeightsPt),
     };
 
     const tableData: CanvasTableData = {
