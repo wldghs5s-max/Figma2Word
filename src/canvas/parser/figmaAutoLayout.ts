@@ -68,6 +68,18 @@ export function wrappedRows(
   return { rows, spacing, height };
 }
 
+/** Match the column allocation used during placement. A FILL child may
+ * wrap its own contents, so its height depends on the other columns. */
+export function layoutColumns(
+  children: FigmaNode[], sizeOf: (child: FigmaNode, axis: "x") => number | undefined,
+  origin: number, width: number, gap: number, align: FigmaNode["primaryAxisAlignItems"]
+) {
+  return layoutAxis(children.map(child => {
+    const size = sizeOf(child, "x") ?? 0;
+    return { start: child.absoluteBoundingBox?.x, size, fill: !child.absoluteBoundingBox && !size };
+  }), origin, width, gap, align);
+}
+
 /** Resolve content sizes once per page. A missing size or a growing child
  * depends on placement, so leave that dimension to the existing fallback. */
 export function autoLayoutSizeResolver() {
@@ -101,11 +113,21 @@ export function autoLayoutSizeResolver() {
       if (!lines) return;
       return lines.height + (node.paddingTop ?? 0) + (node.paddingBottom ?? 0);
     }
+    let columns;
+    if (inner !== undefined && node.layoutMode === "HORIZONTAL") {
+      const flow = node.children?.filter(inAutoLayout);
+      // Anchors split the row into intervals relative to a page origin
+      // that isn't known until placement. Don't guess their coordinates.
+      if (flow?.some(c => c.layoutSizingHorizontal === "FILL" && c.layoutSizingVertical === "HUG") &&
+          !flow.some(c => c.absoluteBoundingBox)) {
+        columns = layoutColumns(flow, sizeOf, 0, inner, node.itemSpacing ?? 12, node.primaryAxisAlignItems);
+      }
+    }
     const along = (axis === "x") === (node.layoutMode === "HORIZONTAL");
     let length = 0, count = 0;
     for (const child of node.children ?? []) {
       if (!inAutoLayout(child)) continue;
-      const size = sizeOf(child, axis, node.layoutMode === "VERTICAL" ? inner : undefined);
+      const size = sizeOf(child, axis, node.layoutMode === "VERTICAL" ? inner : columns?.[count].size);
       if (size === undefined) return;
       length = along ? length + size : Math.max(length, size);
       count++;

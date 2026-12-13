@@ -121,6 +121,39 @@ it.each([false, true])("measures a wrapping frame at the width assigned by its c
   expect(measure(300)).toBe(57);
 });
 
+it.each([1, 2])("reserves fixed siblings and gaps before measuring %i growing columns", count => {
+  const grid: FigmaNode = { ...contentFrame("HORIZONTAL"), layoutWrap: "WRAP", counterAxisSpacing: 7,
+    layoutSizingHorizontal: "FILL", children: cards() };
+  const side: FigmaNode = { ...cards()[0], id: "side", size: { x: 40, y: 30 } };
+  const row: FigmaNode = { ...contentFrame("HORIZONTAL"), id: "row", layoutSizingHorizontal: "FILL",
+    children: [side, ...Array.from({ length: count }, (_, i) => ({ ...grid, id: "col" + i }))] };
+  const tail = (width: number) => boxes({ layoutMode: "VERTICAL", itemSpacing: 6,
+    absoluteBoundingBox: { x: 0, y: 0, width: 20 + 10 + 40 + count * (5 + width), height: 160 },
+    children: [row, { ...labels[0], id: "tail" }] }).at(-1)?.y;
+  // The first two cards fit at exactly 216px plus the grid's padding.
+  expect(tail(226)).toBe(6 + 10 + 10 + 72 + 6);
+  expect(tail(225.75)).toBe(6 + 10 + 10 + 67 + 6);
+  expect(tail(269)).toBe(6 + 10 + 10 + 36 + 6);
+});
+
+it("wraps text inside a shared row at its assigned width before placing the next label", () => {
+  const fill: FigmaNode = { ...labels[0], characters: "가나다라마바사아자", size: { x: 5, y: 3 },
+    layoutSizingHorizontal: "FILL", layoutSizingVertical: "HUG" };
+  const row: FigmaNode = { ...contentFrame("HORIZONTAL"), layoutSizingHorizontal: "FILL",
+    children: [fill, { ...fill, id: "right", characters: "끝" }] };
+  const items = boxes({ layoutMode: "VERTICAL", children: [row, labels[1]] });
+  expect(items.map(b => [b.width, b.height, b.y])).toEqual([[100.5, 44, 9], [100.5, 24, 9], [216, 24, 60]]);
+});
+
+it("respects an explicit fill width on a single-label AUTO frame", () => {
+  const text: FigmaNode = { ...labels[0], characters: "가나다라마바사아자차",
+    layoutSizingHorizontal: "FILL", layoutSizingVertical: "HUG" };
+  const frame: FigmaNode = { ...contentFrame("VERTICAL"), primaryAxisSizingMode: "AUTO",
+    layoutSizingHorizontal: "FILL", children: [text] };
+  const items = boxes({ layoutMode: "VERTICAL", children: [frame, labels[1]] });
+  expect(items.map(b => [b.width, b.height, b.y])).toEqual([[206, 24, 9], [216, 24, 40]]);
+});
+
 it("does not expand a small content-sized frame before aligning its child", () => {
   const tiny: FigmaNode = { ...labels[0], size: { x: 12, y: 12 },
     layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED" };

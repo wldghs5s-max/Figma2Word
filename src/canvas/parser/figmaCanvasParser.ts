@@ -24,7 +24,7 @@ import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
 import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
-import { autoLayoutSizeResolver, crossAxisStart, inAutoLayout, layoutAxis, textHeightAtWidth, wrappedRows } from "./figmaAutoLayout.js";
+import { autoLayoutSizeResolver, crossAxisStart, inAutoLayout, layoutAxis, layoutColumns, textHeightAtWidth, wrappedRows } from "./figmaAutoLayout.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
 function lineDimensions(width: number, height: number, rotation = 0) {
@@ -945,11 +945,7 @@ export class FigmaCanvasParser {
       let offset = 0, y = innerY;
       for (const row of rows) {
         const items = lines ? flow.slice(offset, offset + row.count) : flow;
-        const columns = layoutAxis(items.map(({ child }) => {
-          const box = child.absoluteBoundingBox;
-          const size = sizeOf(child, "x") ?? 0;
-          return { start: box?.x, size, fill: !box && !size };
-        }), innerX, innerW, gap, primaryAlign);
+        const columns = layoutColumns(items.map(item => item.child), sizeOf, innerX, innerW, gap, primaryAlign);
         for (const [column, { index, child }] of items.entries()) {
           const { start, size } = columns[column];
           const height = sizeOf(child, "y", size) ?? row.height;
@@ -968,7 +964,9 @@ export class FigmaCanvasParser {
       for (const { index, child } of flow) {
         let cb = child.absoluteBoundingBox;
         if (!cb) {
-          const measuredWidth = vertical ? sizeOf(child, "x") : undefined;
+          const measuredWidth = vertical
+            ? child.layoutSizingHorizontal === "FILL" ? innerW : sizeOf(child, "x")
+            : undefined;
           let cw = measuredWidth ?? innerW;
           let ch = 32;
 
