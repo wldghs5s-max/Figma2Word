@@ -1631,3 +1631,70 @@ it.each([["left", 30], ["center", 27.5], ["right", 25]] as const)(
     await check(await writer.renderToBuffer(doc), true);
   },
 );
+
+it("preserves pages occupied solely by blank lines across both exports", async () => {
+  const blanks = paragraph("", 0, 0, "", 215).repeat(4);
+  const { canvasDocument, pages, xml } = await convert(blanks + paragraph("Tail", 8));
+  expect(pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[], [], [30]]);
+  expect(xml.match(/pageBreak="1"/g)).toHaveLength(2);
+  expect(xml.match(/<hp:t>Tail<\/hp:t>/g)).toHaveLength(1);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const again = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  expect(again.canvasDocument.pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[], [], [30]]);
+});
+
+it("honors pageBreakBefore after a blank line without doubling a break at the top", async () => {
+  const breakBefore = "<w:pageBreakBefore/>";
+  const body = paragraph("", 0, 0, breakBefore) + paragraph("", 0, 0, breakBefore) + paragraph("Tail", 0, 0, breakBefore);
+  const { pages } = await convert(body);
+  expect(pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[], [], [30]]);
+});
+
+it("moves a kept heading and its body together after leading blank paragraphs", async () => {
+  const { pages } = await convert(paragraph("", 0, 0, "", 400) +
+    paragraph("Caption", 0, 3, "<w:keepNext/>") + paragraph("Tail"));
+  expect(pages.map(p => p.elements.map(e => [e.textRuns![0].text, e.bounds.y]))).toEqual([
+    [], [["Caption", 30], ["Tail", 51]],
+  ]);
+});
+
+it("starts a table on the next page when blank lines fill the body", async () => {
+  const table = "<w:tbl><w:tr><w:tc>" + paragraph("cell") + "</w:tc></w:tr></w:tbl>";
+  const { pages } = await convert(paragraph("", 0, 0, "", 215).repeat(2) + table);
+  expect(pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[], [30]]);
+  expect(pages[1].elements[0].tableData).toBeDefined();
+});
+
+it("allows an exact fit after blank lines and ignores the trailing empty paragraph", async () => {
+  const { pages } = await convert(paragraph("", 0, 0, "", 412) + paragraph("Tail") + paragraph(""));
+  expect(pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[442]]);
+});
+
+it("keeps the space and gaps between a heading and its next paragraph across a page break", async () => {
+  const keep = "<w:keepNext/>";
+  const body = paragraph("Prior", 0, 0, "", 380) + paragraph("Caption", 0, 4, keep) +
+    paragraph("", 2, 6, keep) + paragraph("Tail", 3);
+  const { pages } = await convert(body);
+  expect(pages.map(p => p.elements.map(e => [e.textRuns![0].text, e.bounds.y]))).toEqual([
+    [["Prior", 30]], [["Caption", 30], ["Tail", 76]],
+  ]);
+});
+
+it("moves a kept empty line with a following table even when neither page has earlier elements", async () => {
+  const table = "<w:tbl><w:tr><w:tc>" + paragraph("cell") + "</w:tc></w:tr></w:tbl>";
+  const { pages } = await convert(paragraph("", 0, 0, "", 410) + paragraph("", 0, 4, "<w:keepNext/>") + table);
+  expect(pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[], [52]]);
+});
+
+it("does not move an initial kept line onto a fresh page solely to drop its own leading gap", async () => {
+  const { pages } = await convert(paragraph("", 404, 0, "<w:keepNext/>") + paragraph("Tail"));
+  expect(pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[], [30]]);
+  const control = await convert(paragraph("Spacer", 404, 0, "<w:keepNext/>") + paragraph("Tail"));
+  expect(control.pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[434], [30]]);
+});
+
+it("does not treat a kept blank inside a leading group as a preceding paragraph", async () => {
+  const keep = "<w:keepNext/>";
+  const { pages } = await convert(paragraph("Caption", 8, 0, keep, 394) + paragraph("", 0, 0, keep) + paragraph("Tail"));
+  expect(pages.map(p => p.elements.map(e => e.bounds.y))).toEqual([[38], [30]]);
+});

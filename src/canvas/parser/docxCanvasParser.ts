@@ -2272,6 +2272,10 @@ export class DocxCanvasParser {
     let currentElements: CanvasElement[] = [];
     let currentBgColor: string | undefined;
     let flowCursorY = bodyArea().top;
+    // Empty paragraphs consume body space without producing canvas elements.
+    // Keep that space even when a heading at element zero moves to the next page.
+    let firstEmptyBottom: number | undefined;
+    const pageOccupied = () => firstEmptyBottom !== undefined || currentElements.length > 0;
     // Keep the cursor at the content bottom until we know the next block and its page.
     let previousParagraph: PartialParagraphStyle | undefined;
     let kept: KeptGroup | undefined;
@@ -2284,7 +2288,7 @@ export class DocxCanvasParser {
 
     const flushPage = (forceEmpty = false, blank = false) => {
       kept = undefined;
-      if (forceEmpty || currentElements.length > 0 || currentBgColor || pages.length === 0) {
+      if (forceEmpty || pageOccupied() || currentBgColor || pages.length === 0) {
         const reconstructed = this.reconstructVmlTables(currentElements);
         pageStarts.push(blank ? undefined : pageStart);
         if (!blank) for (let i = pageStart.index; i <= sectionIndex; i++) sectionPageCounts[i]++;
@@ -2295,6 +2299,7 @@ export class DocxCanvasParser {
           elements: [...reconstructed].sort((a, b) => a.zIndex - b.zIndex),
         });
         currentElements = [];
+        firstEmptyBottom = undefined;
         currentBgColor = undefined;
         pageStart = continuation(pageStart);
         flowCursorY = bodyArea().top;
@@ -2305,10 +2310,13 @@ export class DocxCanvasParser {
 
     const ensureVerticalSpace = (blockHeightPt: number) => {
       const maxBottom = bodyArea().bottom;
-      if (currentElements.length > 0 && flowCursorY + blockHeightPt > maxBottom + 1e-6) {
+      if (pageOccupied() && flowCursorY + blockHeightPt > maxBottom + 1e-6) {
         // Move only the measured suffix. Replaying source paragraphs here
         // would advance list counters and table numbering a second time.
-        if (kept && kept.index > 0 && flowCursorY - kept.top + blockHeightPt <= nextHeight() + 1e-6) {
+        // A blank inside a kept group is no reason to move the entire
+        // group off an otherwise empty page just to drop its leading gap.
+        const hasPrefix = kept && (kept.index > 0 || (firstEmptyBottom !== undefined && firstEmptyBottom <= kept.top));
+        if (kept && hasPrefix && flowCursorY - kept.top + blockHeightPt <= nextHeight() + 1e-6) {
           const { index, top, split } = kept;
           const moving = currentElements.splice(index);
           const tail = split?.();
@@ -2322,6 +2330,7 @@ export class DocxCanvasParser {
             currentElements.push(element);
           }
           flowCursorY += advance;
+          if (!moving.length) firstEmptyBottom = flowCursorY;
           // The following block still needs its gap from the moved heading.
           return false;
         }
@@ -2353,7 +2362,7 @@ export class DocxCanvasParser {
           return Math.abs(space - minimum) < 1e-6 ? minimum : space;
         };
         for (const part of wordTableFragments(table, remaining, next => next ? nextHeight() : bodyArea().height)) {
-          if (part.newPage && currentElements.length) flushPage();
+          if (part.newPage && pageOccupied()) flushPage();
           if (part.extent > bodyArea().height + 1e-6) {
             warnings.push(`Table ${bIdx}, rows ${part.start + 1}–${part.end} exceed the page height as an indivisible row group.`);
           }
@@ -2369,7 +2378,7 @@ export class DocxCanvasParser {
       const rawParagraph = content;
       const outer = paragraphContent(rawParagraph);
       const paragraphStyle = this.resolveParagraphStyle(outer.text, styleSheet);
-      if (paragraphStyle.pageBreakBefore && currentElements.length > 0) flushPage();
+      if (paragraphStyle.pageBreakBefore && pageOccupied()) flushPage();
       const listLabel = numbering.next(paragraphStyle);
       const start = currentElements.length;
       const pSegments = splitParagraphAtPageBreaks(rawParagraph);
@@ -2410,7 +2419,7 @@ export class DocxCanvasParser {
           const tabTokens = pending && pStr.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
           // The image and its text must fit together on a single page.
           const groupHeightLimit = groupedText ? Math.max(bodyArea().bottom - flowCursorY - before,
-            currentElements.length ? nextHeight() : 0) : undefined;
+            pageOccupied() ? nextHeight() : 0) : undefined;
           const layout = {
             manual: splitLines, reflow: !!pending, separatePictures, tabTokens, groupHeightLimit,
             pictureMark: pictureParagraphMark(segment.text, pStyle, styleSheet, listLabel),
@@ -2620,8 +2629,9 @@ export class DocxCanvasParser {
             parsedFlow.emptyAdvancePt > 0
           ) {
             if (ensureVerticalSpace(before + parsedFlow.emptyAdvancePt)) before = 0;
+            kept = paragraphStyle.keepNext ? kept ?? { index: currentElements.length, top: flowCursorY + before } : undefined;
             flowCursorY += before + parsedFlow.emptyAdvancePt;
-            kept = undefined;
+            firstEmptyBottom ??= flowCursorY;
             previousParagraph = paragraphStyle;
           }
         }
