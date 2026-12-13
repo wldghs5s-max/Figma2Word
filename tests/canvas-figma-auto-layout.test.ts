@@ -47,3 +47,22 @@ it("positions nested text after centering the parent and respects fixed child co
   const mixed = boxes({ layoutMode: "VERTICAL", primaryAxisAlignItems: "MAX", children: [fixed, labels[1]] });
   expect(mixed.map(b => b.y)).toEqual([6, 30]);
 });
+
+it.each([0, 8, 6.5])("fills each gap around a fixed sibling independently with %s px spacing", itemSpacing => {
+  const fixed = { ...labels[1], absoluteBoundingBox: { x: 10, y: 21, width: 40, height: 192 } };
+  const row = boxes({ layoutMode: "HORIZONTAL", primaryAxisAlignItems: "CENTER", itemSpacing,
+    children: [labels[0], fixed, labels[2]] });
+  expect(row.map(b => [b.x, b.width])).toEqual([
+    [8, 52 - itemSpacing], [60, 40], [100 + itemSpacing, 124 - itemSpacing],
+  ]);
+});
+
+it("ignores hidden anchors and divides only the interval up to the next fixed item", () => {
+  const fixed = (id: string, x: number) => ({ ...labels[0], id, name: id, characters: id,
+    absoluteBoundingBox: { x: x - 50, y: 21, width: 20, height: 192 } });
+  const row = boxes({ layoutMode: "HORIZONTAL", itemSpacing: 4, children: [
+    fixed("First", 8), labels[0], { ...fixed("Hidden", 60), visible: false },
+    labels[1], fixed("Second", 120), labels[2],
+  ] });
+  expect(row.map(b => [b.x, b.width])).toEqual([[8, 20], [32, 40], [76, 40], [120, 20], [144, 80]]);
+});

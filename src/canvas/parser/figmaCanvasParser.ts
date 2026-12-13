@@ -920,25 +920,31 @@ export class FigmaCanvasParser {
     if (visChildren.length === 0) return parent;
 
     if (layoutMode === "HORIZONTAL") {
-      const missingCount = visChildren.filter(
-        (c) => !c.absoluteBoundingBox,
-      ).length;
-      // Inferred columns stretch to fill the available row. Their widths
-      // already consume the free space, so no alignment offset remains.
-      const fixedWidth = visChildren.reduce(
-        (width, child) => width + (child.absoluteBoundingBox?.width ?? 0), 0,
-      );
-      const available = innerW - fixedWidth - gap * (visChildren.length - 1);
-      const defaultColW = missingCount ? Math.max(1, available / missingCount) : innerW;
+      // A fixed sibling bounds the run of missing columns on either side.
+      // Use only that interval, including the gap before the fixed sibling.
       let cursorX = innerX;
+      const pending: number[] = [];
+      const fillUntil = (right: number) => {
+        if (!pending.length) return;
+        const width = Math.max(1, (right - cursorX - gap * (pending.length - 1)) / pending.length);
+        for (const index of pending) {
+          place(index, { x: cursorX, y: innerY, width, height: innerH });
+          cursorX += width + gap;
+        }
+        pending.length = 0;
+      };
       for (const [index, child] of children.entries()) {
         if (child.visible === false) continue;
-        const cb = child.absoluteBoundingBox ?? {
-          x: cursorX, y: innerY, width: defaultColW, height: innerH,
-        };
-        cursorX = Math.max(cursorX, cb.x + cb.width + gap);
-        place(index, cb);
+        const fixed = child.absoluteBoundingBox;
+        if (!fixed) {
+          pending.push(index);
+          continue;
+        }
+        fillUntil(fixed.x - gap);
+        place(index, fixed);
+        cursorX = Math.max(cursorX, fixed.x + fixed.width + gap);
       }
+      fillUntil(innerX + innerW);
     } else {
       // Explicit positions anchor the column. Only translate an entirely
       // inferred stack, and resolve descendants after its final placement.
