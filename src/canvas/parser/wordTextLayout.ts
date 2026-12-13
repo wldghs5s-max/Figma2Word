@@ -265,10 +265,20 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
   for (const run of runs) {
     const pt = run.fontSizePt ?? 10;
     // Retain the cell default for unmeasured, uniform Latin rows.
-    const metrics = runLineMetrics(run, empty, mixed || target === "flow");
+    const useLatin = mixed || target === "flow";
+    let metrics = runLineMetrics(run, empty, useLatin);
     if (!metrics) {
       unmeasured = Math.max(unmeasured, pt * 1.2);
-      continue;
+      // An unknown symbol still needs its fallback height. Also account
+      // for the spaces and punctuation Word may place in separate runs.
+      if (run.text.length > 1 && /^[\p{Zs}\p{P}\p{S}]+$/u.test(run.text)) {
+        for (const text of run.text) {
+          if (!/[\p{Zs}\x21-\x7e]/u.test(text)) continue;
+          metrics = runLineMetrics({ ...run, text }, empty, useLatin);
+          if (metrics) break;
+        }
+      }
+      if (!metrics) continue;
     }
     // A large Latin run can supply the ascent while a smaller Korean
     // run reaches further below the same baseline.

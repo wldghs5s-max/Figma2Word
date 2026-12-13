@@ -1128,3 +1128,26 @@ it.each(["body", "table"])("keeps the same ruler stop after accented text across
   expect(await section(canonical)).toEqual([3503, 3503]);
   expect(await section(canonical.normalize("NFD"))).toEqual([3503, 3503]);
 });
+
+it.each([
+  ["나눔고딕", " – "],
+  ["맑은 고딕", "\u00a0•\u00a0"],
+  ["Apple SD Gothic Neo", "\u2009→\u2009"],
+  ["맑은 고딕", "\u202f…\u202f"],
+  ["나눔고딕", "\u3000—\u3000"],
+  ["Arial", " “ "],
+])("keeps %s line metrics when Word splits the spaces around %s", (fontFamily, separator) => {
+  const span = (text: string, fontSizePt: number): CanvasTextRun => ({
+    text, fontFamily, fontSizePt, lineHeightRule: "auto", lineHeightPct: 120,
+  });
+  const measure = (parts: string[], target: "flow" | "cell") => {
+    const runs = [span("확인", 13), ...parts.map(t => span(t, 15)), span("종료", 13)];
+    const lines = wordTextLines(runs, 120);
+    const metrics = measureWordAutoLines(runs, lines, 120, target)?.metrics;
+    expect(metrics).toBeDefined();
+    return metrics;
+  };
+  for (const target of ["flow", "cell"] as const) {
+    expect(measure([separator], target)).toEqual(measure(Array.from(separator), target));
+  }
+});
