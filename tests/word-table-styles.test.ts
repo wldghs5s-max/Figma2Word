@@ -21,6 +21,19 @@ it("preserves inherited Word table fills, header lettering and direct overrides 
   expect(actual).toEqual(cells.flat().map(c => c.backgroundColor));
 });
 
+it.each(["band1Horz", "firstRow"])("does not move %s formatting onto the preceding empty table rule", async type => {
+  const source = await makeWordStyledTable();
+  const zip = await JSZip.loadAsync(source);
+  const styles = await zip.file("word/styles.xml")!.async("string");
+  const tag = '<w:tblStylePr w:type="' + type + '">';
+  zip.file("word/styles.xml", styles.replaceAll(tag, '<w:tblStylePr w:type="lastCol" />' + tag));
+  const pipeline = new CanvasPipeline();
+  const cells = async (bytes: Buffer) =>
+    (await pipeline.convertDocxToHwpx(bytes)).canvasDocument.pages[0].elements[0].tableData!.cells
+      .map(row => row.map(cell => [cell.backgroundColor, cell.textRuns[0].color, cell.textRuns[0].fontWeight]));
+  expect(await cells(await zip.generateAsync({ type: "nodebuffer" }))).toEqual(await cells(source));
+});
+
 it("respects explicitly disabled Word header and banding flags", async () => {
   const look = '<w:tblLook w:val="0420" w:firstRow="0" w:noHBand="1"/>';
   const result = await new CanvasPipeline().convertDocxToHwpx(await makeWordStyledTable(look));

@@ -13,13 +13,13 @@ const styles = '<w:styles><w:style w:type="character" w:styleId="Secret"><w:rPr>
   '<w:style w:type="character" w:styleId="Child"><w:basedOn w:val="Secret"/></w:style>' +
   '<w:style w:type="paragraph" w:styleId="Draft"><w:rPr><w:vanish/></w:rPr></w:style></w:styles>';
 
-async function read(body: string, story = "") {
+async function read(body: string, story = "", styleXml = styles) {
   const pkg = new JSZip();
   const refs = story ? '<w:headerReference w:type="default" r:id="h"/><w:footerReference w:type="default" r:id="f"/>' : "";
   const section = "<w:sectPr>" + refs + '<w:pgSz w:w="9000" w:h="8000"/><w:pgMar w:top="800" w:bottom="800" ' +
     'w:left="500" w:right="500" w:header="180" w:footer="180"/></w:sectPr>';
   pkg.file("word/document.xml", "<w:document><w:body>" + body + section + "</w:body></w:document>");
-  pkg.file("word/styles.xml", styles);
+  pkg.file("word/styles.xml", styleXml);
   if (story) {
     pkg.file("word/header1.xml", "<w:hdr>" + story + "</w:hdr>");
     pkg.file("word/footer1.xml", "<w:ftr>" + story + "</w:ftr>");
@@ -41,6 +41,29 @@ const hidden = '<w:t>Discard</w:t><w:br/>';
 const pageBreak = '<w:br w:type="page"/>';
 const secret = '<w:rStyle w:val="Child"/>';
 const wrap = (kind: string, content: string) => '<w:' + kind + ' w:id="2">' + content + '</w:' + kind + '>';
+
+it.each(["paragraph", "character"])("isolates an empty default style from the following hidden %s style", async type => {
+  const empty = '<w:style w:default="1" w:type="paragraph" w:styleId="Base" ';
+  const fallback = '<w:style w:type="' + type + '" w:styleId="Private"><w:rPr><w:vanish/></w:rPr></w:style>';
+  const sheet = (close: string) => "<w:styles>" + empty + close + fallback + "</w:styles>";
+  const marked = type === "paragraph" ? paragraph(text("Draft"), '<w:pStyle w:val="Private"/>') :
+    paragraph(text("Draft", '<w:rStyle w:val="Private"/>'));
+  const block = paragraph(text("Public")) + marked;
+  const body = block + table(row(block));
+  const expected = await read(body, block, sheet("></w:style>"));
+  expect(expected.text).toBe("Public".repeat(4));
+  expect(await read(body, block, sheet("/>"))).toEqual(expected);
+});
+
+it("keeps an inherited page break after consecutive empty styles", async () => {
+  const sheet = '<w:styles><w:style w:styleId="A" w:type="paragraph"/><w:style w:type="character" w:styleId="B"/>' +
+    '<w:style w:type="paragraph" w:styleId="Chapter"><w:pPr><w:pageBreakBefore/></w:pPr></w:style>' +
+    '<w:style w:type="paragraph" w:styleId="Title"><w:basedOn w:val="Chapter"/></w:style></w:styles>';
+  const item = paragraph(text("First")) + paragraph(text("Second"), '<w:pStyle w:val="Title"/>');
+  const result = await read(item, "", sheet);
+  expect(result.text).toBe("FirstSecond");
+  expect(result.layout.map(page => page.length)).toEqual([1, 1]);
+});
 
 it.each([
   ["hidden run", run(hidden, "<w:vanish/>")],

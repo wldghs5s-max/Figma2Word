@@ -81,8 +81,8 @@ export class WordTableStyles<T extends WordBorderProperties & WordCellLayout> {
 
   add(id: string, body: string, isDefault: boolean, read: (xml: string) => T): void {
     const rules = new Map<string, T>();
-    const base = body.replace(/<w:tblStylePr\b([^>]*)>([\s\S]*?)<\/w:tblStylePr>/g, (_, attrs: string, props: string) => {
-      rules.set(parseXmlAttributes(attrs)["w:type"], read(props));
+    const base = body.replace(/<w:tblStylePr\b([^>]*?)(?:\/>|>([\s\S]*?)<\/w:tblStylePr\s*>)/g, (_, attrs: string, props?: string) => {
+      rules.set(parseXmlAttributes(attrs)["w:type"], read(props ?? ""));
       return "";
     });
     rules.set("wholeTable", merge(read(base), rules.get("wholeTable")));

@@ -1019,7 +1019,9 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     Object.assign(defaults, extractStyleProps(docDefMatch[0]));
   }
 
-  const styleRegex = /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/g;
+  // An empty default style still has an identity. Do not consume the next
+  // style's properties (including visibility) as its body.
+  const styleRegex = /<w:style\b([^>]*?)(?:\/>|>([\s\S]*?)<\/w:style\s*>)/g;
   let m: RegExpExecArray | null;
   while ((m = styleRegex.exec(stylesXml)) !== null) {
     const attrs = parseXmlAttributes(`<w:style ${m[1]}>`);
@@ -1028,7 +1030,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     if (attrs["w:type"] === "paragraph" && /^(1|true|on)$/i.test(attrs["w:default"] || "")) {
       defaultParagraphId = styleId;
     }
-    const body = m[2];
+    const body = m[2] ?? "";
     if (attrs["w:type"] === "table") {
       tables.add(styleId, body, /^(1|true|on)$/i.test(attrs["w:default"] ?? ""), xml => ({
         ...extractStyleProps(xml),
