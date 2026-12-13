@@ -1206,3 +1206,27 @@ it.each(["marked", "unmarked", "middle", "terminal"])("keeps the size of a manua
     if (mode === "middle") expect(result.pages).toHaveLength(2);
   }
 });
+
+it.each([
+  ["Times New Roman", "Georgia", "바탕"],
+  ["맑은 고딕", "맑은 고딕", "맑은 고딕"],
+])("keeps %s on the last blank line of a cell even at the default size", async (ascii, high, east) => {
+  const fonts = '<w:rFonts w:ascii="' + ascii + '" w:hAnsi="' + high + '" w:eastAsia="' + east + '"/>';
+  const paragraph = '<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>' +
+    '<w:r><w:rPr>' + fonts + '<w:sz w:val="20"/></w:rPr><w:br/></w:r></w:p>';
+  const xml = '<w:document><w:body><w:tbl><w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid>' +
+    '<w:tr><w:tc>' + paragraph + '</w:tc></w:tr></w:tbl></w:body></w:document>';
+  const first = await convert(await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" }));
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(first.doc);
+  const via = await convert(bytes);
+  const cell = via.pages[0].elements[0].tableData!.cells[0][0];
+  expect(cell.textRuns.at(-1)).toMatchObject({
+    text: "", paragraphMark: true, fontSizePt: 10,
+    fontFamily: ascii, highAnsiFontFamily: high, eastAsiaFontFamily: east,
+  });
+  for (const { section } of [first, via]) {
+    const blanks = Array.from(section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t\/><\/hp:run>/g), m => m[1]);
+    expect(blanks).toHaveLength(2);
+    expect(blanks[1]).toBe(blanks[0]);
+  }
+});

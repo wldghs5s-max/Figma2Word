@@ -106,8 +106,8 @@ function paragraphMarkXml(runs: CanvasTextRun[], defaultSizePt?: number) {
   let mark = runs.at(-1);
   if (!mark?.paragraphMark) {
     if (!defaultSizePt) return "";
-    // A terminal break sizes the last blank line unless an explicit mark overrides it.
-    if (!mark || !/[\r\n]$/.test(mark.text) || mark.fontSizePt === defaultSizePt) {
+    // A terminal break supplies both the size and script fonts of an unmarked blank line.
+    if (!mark || !/[\r\n]$/.test(mark.text)) {
       return '<w:rPr><w:sz w:val="' + Math.round(defaultSizePt * 2) + '"/></w:rPr>';
     }
     mark = { ...mark, text: "", paragraphMark: true };
