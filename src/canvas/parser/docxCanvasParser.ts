@@ -73,12 +73,18 @@ function vmlPicture(shape: string) {
   return /^<v:(?:shape|rect)\b/.test(shape) && shape.includes("<v:imagedata") && !shape.includes("<v:textbox");
 }
 
+/** An unqualified id can name the object itself. Use it only when the
+ * markup has no explicit image relationship, even if the target is missing. */
+function vmlImageRelation(attrs: Record<string, string>) {
+  return attrs["r:id"] || attrs["o:relid"] || attrs.id;
+}
+
 function inlineVmlObject(shape: string, images: Map<string, string>) {
   if (!isInlineVmlShape(shape)) return false;
   if (shape.includes("<v:textbox")) return true;
   if (!vmlPicture(shape)) return false;
   const image = parseXmlAttributes(shape.match(/<v:imagedata\b[^>]*>/)?.[0] ?? "");
-  return images.has(image["r:id"] || image.id);
+  return images.has(vmlImageRelation(image));
 }
 
 /** DrawingML normally counts thousandths of a percent, VML uses a
@@ -1428,14 +1434,20 @@ function hiddenVml(style: Record<string, string>) {
   return style.visibility?.toLowerCase() === "hidden" || style.display?.toLowerCase() === "none";
 }
 
-function imageReferences(xml: string) {
+function imageReferences(xml: string, scope: "all" | "visible") {
   const ids = new Set<string>();
   for (const [tag] of xml.matchAll(/<(?:a:blip|asvg:svgBlip|v:imagedata|v:fill)\b[^>]*>/g)) {
     const attrs = parseXmlAttributes(tag);
+    if (tag.startsWith("<v:imagedata") && scope === "visible") {
+      const ref = vmlImageRelation(attrs);
+      if (ref) ids.add(ref);
+      continue;
+    }
     for (const id of [attrs["r:embed"], attrs["r:link"], attrs["r:id"], attrs["o:relid"]]) {
       if (id) ids.add(id);
     }
-    // VML uses a legacy id as the relationship only when r:id is absent.
+    // Include the legacy candidate here so an overridden id cannot retain
+    // image bytes unless another, visible use needs them.
     if (tag.startsWith("<v:imagedata") && !attrs["r:id"] && attrs.id) ids.add(attrs.id);
   }
   return ids;
@@ -1450,8 +1462,11 @@ function readWordStory(bodyContent: string, styles: WordStyleSheet) {
   const blocks = outerWordElements<BodyBlock["kind"]>(visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
   // Read the original markup too. Selecting a shape can discard its entire
   // alternate representation, including references in a hidden fallback.
-  const references = imageReferences(bodyContent);
-  return { blocks, references, visibleImages: !references.size || visible === bodyContent ? references : imageReferences(visible) };
+  const references = imageReferences(bodyContent, "all");
+  // Even unchanged VML can declare several candidates for one picture.
+  const reselect = visible !== bodyContent || visible.includes("<v:imagedata");
+  const visibleImages = references.size && reselect ? imageReferences(visible, "visible") : references;
+  return { blocks, references, visibleImages };
 }
 
 function sectionStartType(xml: string): string {
@@ -2672,7 +2687,7 @@ export class DocxCanvasParser {
     const imgTagMatch = frame.match(/<v:imagedata\b[^>]*>/);
     if (imgTagMatch) {
       const imgAttrs = parseXmlAttributes(imgTagMatch[0]);
-      const rId = imgAttrs["r:id"] || imgAttrs["id"];
+      const rId = vmlImageRelation(imgAttrs);
       if (rId) {
         const resId = relsMap.get(rId);
 

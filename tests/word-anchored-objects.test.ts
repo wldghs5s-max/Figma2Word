@@ -39,7 +39,7 @@ async function paths(kind: string, objects: string, inCell = true, paragraphs?: 
     pkg.file("word/" + part + ".xml", "<w:" + tag + ">" + content + "</w:" + tag + ">");
     pkg.file("word/_rels/document.xml.rels", links("story", kind, part + ".xml"));
   }
-  if (objects.includes('r:id="logo"') || objects.includes('r:embed="logo"')) {
+  if (/<(?:a:blip|v:imagedata)\b[^>]*\s(?:id|r:id|r:embed|r:link|o:relid)="logo"/.test(objects)) {
     pkg.file("word/media/logo.png", pixel);
     pkg.file("word/_rels/" + part + ".xml.rels", links("logo", "image", "media/logo.png"));
   }
@@ -146,9 +146,10 @@ it.each(["fallback", "group"])("does not copy an image from a hidden %s", async 
   }
 });
 
-it("does not treat a VML object ID as a second image relationship", async () => {
-  const xml = drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">') +
-    vml.replace('r:id="logo"', 'id="logo" r:id="visible"');
+it.each([
+  'id="logo" r:id="visible"', 'id="logo" o:relid="visible"', 'o:relid="logo" r:id="visible"',
+])("selects just one visible VML image from %s", async attrs => {
+  const xml = drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">') + vml.replace('r:id="logo"', attrs);
   const pkg = new JSZip().file("word/document.xml", "<w:document><w:body><w:p><w:r>" +
     xml + "</w:r></w:p></w:body></w:document>");
   pkg.file("word/media/hidden.png", pixel).file("word/media/visible.png", pixel);
@@ -157,6 +158,23 @@ it("does not treat a VML object ID as a second image relationship", async () => 
   pkg.file("word/_rels/document.xml.rels", "<Relationships>" + rel("logo", "hidden") + rel("visible", "visible") + "</Relationships>");
   const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
   expect(Object.keys(canvasDocument.resources)).toEqual(["visible.png"]);
+  expect(canvasDocument.pages[0].elements.filter(e => e.imageRef).map(e => e.imageRef)).toEqual(["visible.png"]);
+});
+
+it.each([
+  'o:relid="logo" r:id="missing"', 'o:relid="missing" id="logo"', 'r:link="logo"', 'r:embed="logo"',
+])("excludes unused VML image data in %s unless shared with a visible picture", async attrs => {
+  const unused = vml.replace('r:id="logo"', attrs);
+  for (const xml of [unused, unused.replace("position:absolute", "position:absolute;visibility:hidden")]) {
+    for (const shared of [false, true]) {
+      for (const { canvasDocument, hwpxBuffer } of await paths("body", xml + (shared ? drawing : ""), false)) {
+        expect(Object.keys(canvasDocument.resources)).toHaveLength(shared ? 1 : 0);
+        expect(canvasDocument.pages[0].elements.filter(e => e.imageRef)).toHaveLength(shared ? 1 : 0);
+        const output = await JSZip.loadAsync(hwpxBuffer!);
+        expect(output.file(/^BinData\/.*\.png$/i)).toHaveLength(shared ? 1 : 0);
+      }
+    }
+  }
 });
 
 function asInline(xml: string) {
@@ -405,5 +423,21 @@ it("keeps plain VML image paragraphs editable without flattening a rotated frame
       expect(page.wordBody?.paragraphs).toHaveLength(3);
       expect(page.elements.filter(e => e.inlineRow)).toHaveLength(3);
     }
+  }
+});
+
+it.each(["anchor", "body", "header", "footer", "cell", "bare-id"])("binds the legacy image relationship in %s", async kind => {
+  const story = kind === "header" || kind === "footer" ? kind : "body";
+  const xml = (kind === "anchor" ? vml : inlineVmlImage).replace('r:id="logo"', kind === "bare-id" ? 'id="logo"' : 'o:relid="logo"');
+  for (const { canvasDocument, hwpxBuffer } of await paths(story, xml, kind === "cell")) {
+    const items = canvasDocument.pages[0].elements;
+    const refs = items.flatMap(e => {
+      const runs = [...(e.textRuns ?? []), ...(e.tableData?.cells.flat().flatMap(c => c.textRuns) ?? [])];
+      return [...(e.imageRef ? [e.imageRef] : []), ...runs.flatMap(r => r.inlinePicture?.imageRef ?? [])];
+    });
+    expect(refs).toHaveLength(1);
+    expect(Buffer.from(canvasDocument.resources[refs[0]].data)).toEqual(pixel);
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    expect((await output.file("Contents/section0.xml")!.async("string")).match(/<hp:pic\b/g)).toHaveLength(1);
   }
 });
