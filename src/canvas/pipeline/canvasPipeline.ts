@@ -5,7 +5,7 @@ import { FigmaCanvasParser } from "../parser/figmaCanvasParser.js";
 import { DocxCanvasParser } from "../parser/docxCanvasParser.js";
 import { DocxCanvasRenderer } from "../renderer/docxCanvasRenderer.js";
 import { HwpxCanvasRenderer } from "../renderer/hwpxCanvasRenderer.js";
-import { FigmaNode, FigmaFileResponse } from "../../parser/types.js";
+import { FigmaNode, FigmaFileResponse, FigmaNodesResponse } from "../../parser/types.js";
 import { FigmaSnapshot, isFigmaSnapshot } from "../../pipeline/index.js";
 import { FigmaClient, parseFigmaUrl } from "../../api/index.js";
 import { resolveImageMapUrls } from "../utils/imageResolver.js";
@@ -52,13 +52,13 @@ export class CanvasPipeline {
    * Convert Figma AST / Snapshot to Canvas Output (DOCX, HWPX, or Both)
    */
   public async convertFigma(
-    input: FigmaNode | FigmaFileResponse | FigmaSnapshot,
+    input: FigmaNode | FigmaFileResponse | FigmaNodesResponse | FigmaSnapshot,
     options?: CanvasPipelineOptions
   ): Promise<CanvasPipelineResult> {
     const startTime = Date.now();
 
     // 1. Unpack FigmaSnapshot if provided
-    let rawFigma: FigmaNode | FigmaFileResponse;
+    let rawFigma: FigmaNode | FigmaFileResponse | FigmaNodesResponse;
     let mergedImageMap = options?.imageMap || {};
 
     if (isFigmaSnapshot(input)) {
@@ -67,7 +67,7 @@ export class CanvasPipeline {
         mergedImageMap = { ...input.imageMap, ...mergedImageMap };
       }
     } else {
-      rawFigma = input as FigmaNode | FigmaFileResponse;
+      rawFigma = input;
     }
 
     // 2. Parse Figma into CanvasDocument

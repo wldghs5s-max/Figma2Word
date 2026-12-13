@@ -14,6 +14,7 @@ import {
 import {
   FigmaNode,
   FigmaFileResponse,
+  FigmaNodesResponse,
 } from "../../parser/types.js";
 import { isA4Ratio } from "../../pipeline/index.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
@@ -607,30 +608,57 @@ export class FigmaCanvasParser {
       this.imageMap = { ...input.imageMap, ...this.imageMap };
     }
 
-    let rootNode: FigmaNode;
+    let roots: FigmaNode[];
+    const notices: string[] = [];
+    const warnings: string[] = [];
     if (
       "figmaNode" in input &&
       input.figmaNode &&
       typeof input.figmaNode === "object"
     ) {
-      rootNode = input.figmaNode;
+      roots = [input.figmaNode];
     } else if (
       "document" in input &&
       input.document &&
       typeof input.document === "object"
     ) {
-      rootNode = input.document;
+      roots = [input.document];
     } else if (
       "nodes" in input &&
       input.nodes &&
       typeof input.nodes === "object"
     ) {
-      const firstEntry = Object.values(input.nodes)[0] as any;
-      rootNode = firstEntry?.document || firstEntry;
+      // Each entry is an independent selection, not a child of a synthetic
+      // canvas. Preserve response order even when canvas coordinates overlap.
+      roots = [];
+      let invalid = 0;
+      for (const [key, entry] of Object.entries((input as FigmaNodesResponse).nodes)) {
+        if (!entry || typeof entry !== "object") {
+          invalid++;
+          continue;
+        }
+        const node = "document" in entry ? entry.document : entry;
+        if (!node || typeof node !== "object" || (!node.type && !Array.isArray(node.children))) {
+          invalid++;
+          continue;
+        }
+        if (!this.selectedFrameIds || this.selectedFrameIds.has(node.id) || this.selectedFrameIds.has(key)) {
+          roots.push(node);
+        } else if (node.type === "DOCUMENT" || node.type === "CANVAS") {
+          // A cached response may wrap the selected frames in their page.
+          // Never fall back to the entire container if nothing matched.
+          roots.push(...this.discoverPageFrames(node));
+        }
+      }
+      if (invalid) warnings.push(`Skipped ${invalid} invalid Figma nodes.`);
+      if (!roots.length && this.selectedFrameIds) {
+        throw new Error("No selected Figma nodes found in the response.");
+      }
     } else {
-      rootNode = input as FigmaNode;
+      roots = [input as FigmaNode];
     }
 
+    const rootNode = roots[0];
     if (
       !rootNode ||
       typeof rootNode !== "object" ||
@@ -647,28 +675,16 @@ export class FigmaCanvasParser {
       ("name" in input && input.name ? String(input.name) : "") ||
       (rootNode.name ? String(rootNode.name) : "Figma Document");
 
-    const notices: string[] = [];
-    const warnings: string[] = [];
-
-    // Step 1: Discover top-level frames representing document pages
-    const pageFrames = this.discoverPageFrames(rootNode);
-
-    if (pageFrames.length === 0) {
-      warnings.push(
-        "No candidate page frames found. Using root as single page.",
-      );
-    }
-
     const pages: CanvasPage[] = [];
-
-    // If no page frames found, treat root itself as a page
-    const framesToProcess = pageFrames.length > 0 ? pageFrames : [rootNode];
-
-    for (let i = 0; i < framesToProcess.length; i++) {
-      const frame = framesToProcess[i];
-      const pageIndex = i + 1;
-      const page = this.parsePageFrame(frame, pageIndex, notices, warnings);
-      pages.push(page);
+    for (const root of roots) {
+      const frames = this.discoverPageFrames(root);
+      if (!frames.length) {
+        warnings.push("No candidate page frames found. Using root as single page.");
+        frames.push(root);
+      }
+      for (const frame of frames) {
+        pages.push(this.parsePageFrame(frame, pages.length + 1, notices, warnings));
+      }
     }
 
     const primaryWidthPt = pages.length > 0 ? pages[0].bounds.width : 595.28;

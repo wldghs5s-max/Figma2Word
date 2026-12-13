@@ -115,3 +115,10 @@ export interface FigmaFileResponse {
   document: FigmaNode;
 }
 
+/** A saved nodes response may include missing nodes or unwrapped exports. */
+export interface FigmaNodesResponse {
+  name?: string;
+  nodes: Record<string, { document: FigmaNode | null } | FigmaNode | null>;
+  imageMap?: Record<string, string>;
+}
+
