@@ -16,7 +16,7 @@ export interface MeasuredCellParagraph {
   keepLines?: boolean;
   repeat?: (offset: number) => MeasuredCellParagraph;
   takeLines?: (first: number, available: number) => {
-    part: MeasuredCellParagraph; nextLine: number; orphan: boolean;
+    part: MeasuredCellParagraph; nextLine: number; orphan: boolean; widow: boolean;
   };
 }
 
@@ -50,7 +50,11 @@ export function cellLineFragments(
       end--;
       part = measure(first, end);
     }
-    return { part, nextLine: end < count ? end : 0, orphan: widowControl && end === 1 };
+    return {
+      part, nextLine: end < count ? end : 0,
+      orphan: widowControl && end === 1,
+      widow: widowControl && end === count - 1,
+    };
   };
 }
 
@@ -158,6 +162,7 @@ function cellFragment(
   let { paragraph, line } = cursor ?? { paragraph: 0, line: 0 };
   const visible: MeasuredCellParagraph[] = [];
   let used = 0;
+  let widow = false;
   while (paragraph < parts.length) {
     const source = parts[paragraph];
     // Move the whole group only if a fresh sheet can hold it. Otherwise
@@ -174,10 +179,13 @@ function cellFragment(
     visible.push(part);
     used += part.heightPt;
     line = selection?.nextLine ?? 0;
-    if (line) break;
+    if (line) {
+      widow = !!selection?.widow;
+      break;
+    }
     paragraph++;
   }
-  return { visible, used, next: { paragraph, line }, more: paragraph < parts.length };
+  return { visible, used, widow, next: { paragraph, line }, more: paragraph < parts.length };
 }
 
 function applyFragment(copy: CanvasTableCell, cursor: CellCursor | undefined, fragment: ReturnType<typeof cellFragment>) {
@@ -249,6 +257,7 @@ interface MergePiece {
   more: boolean;
   splitLine: boolean;
   overfull: boolean;
+  widow: boolean;
 }
 
 /** If preserving each paragraph would clip a fixed merge, try the same
@@ -267,6 +276,10 @@ function fitFixedLines(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
   for (const [i, { cell, source }] of pieces.entries()) {
     const height = cell.heightPt;
     const { start, fragment } = placements[i];
+    pieces[i].overfull = false;
+    // Keep a complete fit as the fallback if there is no shared row cut
+    // that also avoids leaving a single final line on the next sheet.
+    pieces[i].widow = fragment.widow;
     cell.verticalAlign = source.verticalAlign;
     applyFragment(cell, start, fragment);
     cell.heightPt = height;
@@ -397,7 +410,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     const fragment = cellFragment(paragraphs, cursor, room, capacity, !more);
     if (tracked?.has(source)) {
       (pieces ??= []).push({ source, cell: copy, room: available, more: more || fragment.more,
-        splitLine: !!cursor?.line || !!fragment.next.line,
+        splitLine: !!cursor?.line || !!fragment.next.line, widow: fragment.widow,
         overfull: fragment.used > available + fitTolerancePt &&
           heights.slice(copy.row, stop).every((_, i) => fixed(copy.row + i)) });
     }
@@ -448,6 +461,68 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
 
 export type WordTableFragment = ReturnType<typeof measure> & { continuation: number };
 
+interface BufferedPage {
+  part: WordTableFragment & { newPage: boolean };
+  page: number;
+  space: number;
+  repeat: number;
+  headingRows?: RepeatedHeader;
+}
+
+/** A protected paragraph can prevent line-level recovery. When the text
+ * fills exactly the fixed rows it spans, each legal cut is a shared row
+ * and paragraph boundary. Intersect those boundaries across columns, then
+ * verify a complete replacement on the same sheets before emitting it. */
+function alignFixedRows(
+  table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
+  tracked: ReadonlySet<CanvasTableCell>
+) {
+  if (!frames.some(f => f.part.pieces?.some(p => p.overfull || p.widow))) return;
+  if (frames.some(f => f.part.continuation || f.part.carryLastRow)) return;
+  const begin = frames[0].part.start;
+  const limit = frames[frames.length - 1].part.end;
+  if (plan.singleRow(begin).continued || (limit < table.cells.length && plan.singleRow(limit).continued)) return;
+  const blocked = new Set<number>();
+  for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
+    if (!table.fixedRows.has(r)) return;
+    for (const cell of table.cells[r]) {
+      if (!cell.rowSpan) continue;
+      const parts = table.splitParagraphs.get(cell);
+      if (!parts || parts.some(p => p.keepHeightPt)) return;
+      let i = 0;
+      let text = 0;
+      let rows = 0;
+      for (let end = r + 1; end <= r + cell.rowSpan; end++) {
+        rows += table.rowHeightsPt[end - 1];
+        while (i < parts.length && text < rows - fitTolerancePt) text += parts[i++].heightPt;
+        if (Math.abs(rows - text) > fitTolerancePt) blocked.add(end);
+      }
+      if (i !== parts.length || Math.abs(rows - text) > fitTolerancePt) return;
+    }
+  }
+  const replacement: BufferedPage["part"][] = [];
+  let start = begin;
+  let cursors = new Map<CanvasTableCell, CellCursor>();
+  for (const { part, page, space, repeat, headingRows } of frames) {
+    let free = space;
+    for (let r = 0; r < repeat; r++) free -= headingRows?.rowHeightsPt[r] ?? table.rowHeightsPt[r];
+    let end = start;
+    while (end < part.end && table.rowHeightsPt[end] <= free + fitTolerancePt) {
+      free -= table.rowHeightsPt[end++];
+    }
+    while (end > start && blocked.has(end)) end--;
+    if (end <= Math.max(start, table.headerRowCount)) return;
+    const next = measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
+      undefined, headingRows, tracked);
+    if (next.extent > space + fitTolerancePt || next.carryLastRow ||
+        next.pieces?.some(p => p.overfull || p.splitLine)) return;
+    replacement.push({ ...next, newPage: part.newPage, continuation: 0 });
+    cursors = next.nextMerged;
+    start = end;
+  }
+  if (start === limit) return replacement;
+}
+
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
 export function* wordTableFragments(
   table: WordTableSource, remaining: number | ((required: (space: number, next: boolean) => number) => number) = Infinity,
@@ -461,7 +536,7 @@ export function* wordTableFragments(
     if (parts?.some(p => p.keepHeightPt || (fixedEnd && p.takeLines))) tracked.add(cell);
   }
   const pending = new Map<CanvasTableCell, MergePiece[]>();
-  const buffered: (WordTableFragment & { newPage: boolean })[] = [];
+  const buffered: BufferedPage[] = [];
   let ahead = 0;
   const height = (offset: number) => typeof capacity === "number" ? capacity : capacity(ahead + offset);
   // A heading merged into the body cannot be copied on its own. Work
@@ -659,17 +734,17 @@ export function* wordTableFragments(
       }
     }
     const selected = { ...best, newPage, continuation };
-    if (pending.size) {
-      buffered.push(selected);
+    if (pending.size || buffered.length) {
+      buffered.push({ part: selected, page, space, repeat, headingRows });
       if (newPage) ahead++;
-    } else {
-      if (buffered.length) {
-        yield* buffered;
+      if (!pending.size) {
+        const aligned = alignFixedRows(table, buffered, plan, tracked);
+        if (aligned) yield* aligned;
+        else for (const frame of buffered) yield frame.part;
         buffered.length = 0;
         ahead = 0;
       }
-      yield selected;
-    }
+    } else yield selected;
     // A label-only continuation repeats the physical row and frame but
     // leaves all ordinary cells exhausted. No previous text is replayed.
     cursors = slice?.next;
@@ -683,5 +758,5 @@ export function* wordTableFragments(
     continuation = cursors ? continuation + 1 : 0;
     first = cursors ? low : low + 1;
   }
-  yield* buffered;
+  for (const frame of buffered) yield frame.part;
 }
