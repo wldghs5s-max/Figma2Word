@@ -23,6 +23,20 @@ export interface DocxCanvasRendererOptions {
   creator?: string;
 }
 
+// Keep the familiar numeric id and Word edit markers wherever possible.
+// A table expands into an unbounded number of rectangles. Its preferred
+// numbers can overlap the next element or another table on the same page.
+function pageShapeIds(page: number, firstSpare: number) {
+  const used = new Set<string>();
+  let spare = firstSpare;
+  return (index: number, suffix = "") => {
+    let id = `s_${page}_${index}${suffix}`;
+    while (used.has(id)) id = `s_${page}_${spare++}${suffix}`;
+    used.add(id);
+    return id;
+  };
+}
+
 function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, relation: string, id: number): string {
   const cx = Math.max(1, Math.round(picture.widthPt * 12700));
   const cy = Math.max(1, Math.round(picture.heightPt * 12700));
@@ -740,9 +754,10 @@ export class DocxCanvasRenderer {
 
       // 2. Render all page elements
       let eIdx = 0;
+      const shapeId = pageShapeIds(pIdx, page.elements.length);
       for (const elem of inlineParagraphs(page.elements)) {
         const elemXml = this.renderElement(
-          pIdx,
+          shapeId,
           eIdx++,
           elem,
           pageWidthPt,
@@ -897,7 +912,7 @@ export class DocxCanvasRenderer {
   }
 
   private renderElement(
-    pageIdx: number,
+    shapeId: ReturnType<typeof pageShapeIds>,
     elemIdx: number,
     elem: CanvasElement,
     pageWidthPt: number,
@@ -910,7 +925,6 @@ export class DocxCanvasRenderer {
   ): string {
     const isTableCell = !!tableCell;
     const layouts = tableCell?.paragraphLayouts;
-    const shapeId = `s_${pageIdx}_${elemIdx}`;
     const { x, y, width, height } = elem.bounds;
     const z = elem.zIndex;
 
@@ -1102,7 +1116,7 @@ export class DocxCanvasRenderer {
           };
           // A positioned table has no w:tblHeader. Mark just the first cell of each fragment.
           renderedCells.push(this.renderElement(
-            pageIdx, elemIdx * 100 + subIdx, cellElem, pageWidthPt, imageRelMap, nextDrawingId, resources, cell,
+            shapeId, elemIdx * 100 + subIdx, cellElem, pageWidthPt, imageRelMap, nextDrawingId, resources, cell,
             subIdx === 0 ? td.headerRowCount : undefined, subIdx === 0 ? grid : ""
           ));
           if (borders) {
@@ -1114,7 +1128,7 @@ export class DocxCanvasRenderer {
               const stroke = edge.style === "DOUBLE_SLIM" ? '<v:stroke linestyle="thinThin"/>' :
                 edge.style === "DOT" ? '<v:stroke dashstyle="shortdot"/>' :
                 edge.style === "DASH" ? '<v:stroke dashstyle="dash"/>' : "";
-              lines.set(id, `<w:r><w:pict><v:line id="${shapeId}_edge${lines.size}" alt="${escapeXml(id)}"
+              lines.set(id, `<w:r><w:pict><v:line id="${shapeId(elemIdx, "_edge" + lines.size)}" alt="${escapeXml(id)}"
     from="${x.toFixed(3)}pt,${y.toFixed(3)}pt" to="${(x + width).toFixed(3)}pt,${(y + height).toFixed(3)}pt"
     style="position:absolute;z-index:${z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page"
     strokecolor="#${cleanHex(edge.color)}" strokeweight="${edge.widthPt}pt">${stroke}</v:line></w:pict></w:r>`);
@@ -1135,7 +1149,7 @@ export class DocxCanvasRenderer {
       const dashChild = elem.style.strokeDashed ? '<v:stroke dashstyle="dash"/>' : "";
       return `<w:r>
   <w:pict>
-    <v:line id="${shapeId}"
+    <v:line id="${shapeId(elemIdx)}"
             ${altAttr}
             ${titleAttr}
             from="${(x + x1).toFixed(3)}pt,${(y + y1).toFixed(3)}pt"
@@ -1218,15 +1232,15 @@ export class DocxCanvasRenderer {
 
       // F-01: When fill and stroke geometries have distinct paths, emit discrete fill and stroke shapes
       if (elem.strokeVectorPath && elem.strokeVectorPath !== pathStr && hasFill && hasStroke) {
-        const fillShape = `<v:shape id="${shapeId}" ${altAttr} ${titleAttr} style="${baseStyle}" ${vmlCoordAttrs} path="${pathStr}" filled="t" ${fillcolorAttr} stroked="f">${fillChild}${pathChild}${shadowChild}</v:shape>`;
-        const strokeShape = `<v:shape id="${shapeId}_s" ${altAttr} ${titleAttr} style="${baseStyle}" ${vmlCoordAttrs} path="${elem.strokeVectorPath}" filled="f" stroked="t" ${strokecolorAttr} ${strokeweightAttr}>${dashChild}</v:shape>`;
+        const fillShape = `<v:shape id="${shapeId(elemIdx)}" ${altAttr} ${titleAttr} style="${baseStyle}" ${vmlCoordAttrs} path="${pathStr}" filled="t" ${fillcolorAttr} stroked="f">${fillChild}${pathChild}${shadowChild}</v:shape>`;
+        const strokeShape = `<v:shape id="${shapeId(elemIdx, "_s")}" ${altAttr} ${titleAttr} style="${baseStyle}" ${vmlCoordAttrs} path="${elem.strokeVectorPath}" filled="f" stroked="t" ${strokecolorAttr} ${strokeweightAttr}>${dashChild}</v:shape>`;
         return `<w:r>\n  <w:pict>\n    ${fillShape}\n    ${strokeShape}\n  </w:pict>\n</w:r>`;
       }
 
       if (dashChild || fillChild || shadowChild || pathChild) {
         return `<w:r>
   <w:pict>
-    <v:shape id="${shapeId}"
+    <v:shape id="${shapeId(elemIdx)}"
              ${altAttr}
              ${titleAttr}
              style="${baseStyle}"
@@ -1243,7 +1257,7 @@ export class DocxCanvasRenderer {
 
       return `<w:r>
   <w:pict>
-    <v:shape id="${shapeId}"
+    <v:shape id="${shapeId(elemIdx)}"
              ${altAttr}
              ${titleAttr}
              style="${baseStyle}"
@@ -1407,7 +1421,7 @@ export class DocxCanvasRenderer {
 
       return `<w:r>
   <w:pict>
-    <${imgTag} id="${shapeId}"
+    <${imgTag} id="${shapeId(elemIdx)}"
              ${altAttr}
              ${titleAttr}
              style="${imgStyle}"
@@ -1702,7 +1716,7 @@ export class DocxCanvasRenderer {
     const header = headerRowCount !== undefined && headerRowCount >= 0 && Number.isSafeInteger(headerRowCount) ? `_hdr${headerRowCount}` : "";
     // Reserve the marker for Word-saved boxes, even if the title survived.
     const savedBox = elem.wordBoxWrap && elem.unfittedWordWrap === undefined;
-    const rectId = shapeId + inset + header + gridSuffix + (savedBox ? "_flow" : "");
+    const rectId = shapeId(elemIdx, inset + header + gridSuffix + (savedBox ? "_flow" : ""));
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"

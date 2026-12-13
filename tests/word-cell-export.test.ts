@@ -828,3 +828,27 @@ it("preserves sixteenth-point cell insets when compensating for a Word outline",
   expect(source.cells[0][0].innerPaddingPt).toEqual({ left: 0.0625, top: 0.1875, right: 1.5625, bottom: 0.875 });
   expect(target.cells[0][0].innerPaddingPt).toEqual(source.cells[0][0].innerPaddingPt);
 });
+
+it.each([2, 102, 205])("keeps VML shape ids distinct across a %i-cell table, its neighbour and following text", async count => {
+  const table = (n: number, prefix: string) => "<w:tbl><w:tblGrid>" + '<w:gridCol w:w="50"/>'.repeat(n) +
+    "</w:tblGrid><w:tr>" + Array.from({ length: n }, (_, c) =>
+      "<w:tc><w:p><w:r><w:t>" + prefix + c + "</w:t></w:r></w:p></w:tc>").join("") + "</w:tr></w:tbl>";
+  const body = table(count, "A") + (count > 2 ? table(3, "B") : "") + "<w:p><w:r><w:t>Summary</w:t></w:r></w:p>";
+  const pkg = new JSZip().file("word/document.xml", "<w:document><w:body>" + body + "</w:body></w:document>");
+  const pipe = new CanvasPipeline();
+  const { canvasDocument } = await pipe.convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const render = () => new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const read = async (buffer: Buffer) => (await JSZip.loadAsync(buffer)).file("word/document.xml")!.async("string");
+  const docx = await render();
+  const word = await read(docx);
+  const shapes = [...word.matchAll(/<v:rect\b[^>]*\bid="([^"]+)"[^>]*\balt="([^"]+)"/g)];
+  expect(shapes).toHaveLength(count + (count > 2 ? 3 : 0) + 1);
+  expect(new Set(shapes.map(m => m[1])).size).toBe(shapes.length);
+  expect(shapes.filter(m => m[2].startsWith("flow_tbl_0_c_")).map(m => m[2])).toEqual(
+    Array.from({ length: count }, (_, c) => "flow_tbl_0_c_0_" + c));
+  expect(await read(await render())).toBe(word);
+  const reopened = await pipe.convertDocxToHwpx(docx);
+  const elements = reopened.canvasDocument.pages.flatMap(page => page.elements);
+  expect(elements[0].tableData!.cells[0]).toHaveLength(count);
+  expect(elements.at(-1)!.textRuns![0].text).toBe("Summary");
+});
