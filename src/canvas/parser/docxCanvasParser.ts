@@ -563,7 +563,7 @@ function fitsInlineLines(xml: string, style: PartialParagraphStyle, shapes: stri
       if (!height || height > style.lineHeightPt * 12700) return false;
     }
     for (const shape of shapes) {
-      if (!vmlPicture(shape) || !isInlineVmlShape(shape)) continue;
+      if (!vmlPicture(shape)) continue;
       const attrs = parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "");
       const height = parsePt(parseVmlStyle(attrs.style ?? "").height);
       if (!height || height > style.lineHeightPt) return false;
@@ -589,9 +589,11 @@ function hasSeparateMultilineText(xml: string) {
 /** Oversized pictures stay separate, but text and pictures still share
  * the measured width, alignment and advance of their physical line. */
 function inlineParagraphLayout(
-  xml: string, style: PartialParagraphStyle, inline: boolean, label: WordListLabel | undefined, inlineShapes: string[]
+  xml: string, style: PartialParagraphStyle, inline: boolean, label: WordListLabel | undefined,
+  inlineShapes: string[], shapeCount: number
 ) {
-  const anchored = xml.includes("<wp:anchor") || (!inlineShapes.length && xml.includes("<w:pict"));
+  const anchored = xml.includes("<wp:anchor") ||
+    (xml.includes("<w:pict") && (!inlineShapes.length || inlineShapes.length !== shapeCount));
   const fits = inline && fitsInlineLines(xml, style, inlineShapes);
   const indented = !!(style.leftTwips || style.rightTwips || style.firstLineTwips);
   const manual = manualLineBreak.test(xml);
@@ -2131,7 +2133,8 @@ export class DocxCanvasParser {
         let before = segIdx === 0 ? paragraphGap(previousParagraph, paragraphStyle) : 0;
         const segment = pStr === rawParagraph ? outer : paragraphContent(pStr);
         const shapes = outerVmlShapes(segment.picts).map(s => s.xml);
-        const hasInlineVml = shapes.some((s) => !s.includes('id="bg_') && isInlineVmlShape(s));
+        const inlineShapes = shapes.filter(s => !s.includes('id="bg_') && isInlineVmlShape(s));
+        const hasInlineVml = inlineShapes.length > 0;
 
         if (hasInlineVml || segment.inline) {
           const spec = getActivePageSpec();
@@ -2143,11 +2146,13 @@ export class DocxCanvasParser {
           let partIdx = 0;
           const nextPartId = (index = partIdx++) => `inline_${bIdx}_${segIdx}_${index}`;
 
-          const reflowVml = hasInlineVml && !pStr.includes("<v:group") && shapes.every(s => inlineVmlObject(s, relsMap));
-          const imageRow = reflowVml && shapes.every(vmlPicture);
+          // A floating sibling must keep its anchor without disabling line
+          // layout for inline pictures, even inside the same w:pict.
+          const reflowVml = hasInlineVml && !pStr.includes("<v:group") && inlineShapes.every(s => inlineVmlObject(s, relsMap));
+          const imageRow = reflowVml && inlineShapes.every(vmlPicture);
           const fixedVml = hasInlineVml && !imageRow;
           const { anchored, reflow, separatePictures, splitLines, groupedText } =
-            inlineParagraphLayout(pStr, pStyle, !hasInlineVml || reflowVml, listLabel, reflowVml ? shapes : []);
+            inlineParagraphLayout(pStr, pStyle, !hasInlineVml || reflowVml, listLabel, reflowVml ? inlineShapes : [], shapes.length);
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
           const pending: InlineRow[] | undefined = reflow && !anchored ? [] : undefined;
           if (!pending) kept = undefined;
@@ -3201,7 +3206,8 @@ export class DocxCanvasParser {
       const shapes = outer.picts && !outer.picts.includes("<v:group")
         ? outerVmlShapes(outer.picts).map(s => s.xml) : [];
       const inlineObject = (shape: string) => inlineVmlObject(shape, images);
-      const inline = outer.inline || shapes.some(inlineObject);
+      const inlineShapes = shapes.filter(inlineObject);
+      const inline = outer.inline || inlineShapes.length > 0;
       const top = cursor + paragraphGap(previous, style);
       if (!inline) {
         const flow = this.parseFlowParagraph(paragraph, style, margin.left, width, top, 0, styles, pageNumber, i, label);
@@ -3219,7 +3225,7 @@ export class DocxCanvasParser {
       if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
       let row: CanvasElement[] = [];
       const { anchored, reflow, separatePictures, splitLines, groupedText } =
-        inlineParagraphLayout(block.xml, style, inline, label, shapes.every(inlineObject) ? shapes : []);
+        inlineParagraphLayout(block.xml, style, inline, label, inlineShapes, shapes.length);
       const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
       const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;

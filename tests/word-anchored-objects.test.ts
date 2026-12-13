@@ -407,6 +407,29 @@ it.each(["plain", "break", "indent", "last", "tall", "header", "footer"])(
     expect(await measure(legacy)).toEqual(target);
   });
 
+it.each(["same", "separate", "after", "header", "footer"])(
+  "keeps a floating picture out of inline VML line measurement in %s", async scenario => {
+    const story = scenario === "header" || scenario === "footer" ? scenario : "body";
+    const measure = async (inline: string, floating: string) => {
+      let objects = scenario === "after" ? inline + floating : floating + inline;
+      if (scenario === "same") objects = objects.replace("</w:pict><w:pict>", "");
+      const lines = paragraph("Start</w:t><w:br/><w:t>North</w:t>" + objects + "<w:t>End")
+        .replace('w:line="400" w:lineRule="exact"', 'w:line="300" w:lineRule="auto"');
+      const results = await paths(story, objects, false, lines + paragraph("Next"));
+      return results.map(({ canvasDocument }) => {
+        const items = canvasDocument.pages[0].elements;
+        expect(items.filter(e => e.imageRef && e.bounds.width === 80)).toHaveLength(1);
+        const widths = items.flatMap(e => e.imageRef ? [e.bounds.width] :
+          (e.textRuns ?? []).flatMap(r => r.inlinePicture?.widthPt ?? []));
+        expect(widths.sort((a, b) => a - b)).toEqual([12, 80]);
+        return items.map(e => ({ text: e.textRuns?.map(r => r.inlinePicture ? "*" : r.text).join(""), bounds: e.bounds }))
+          .sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x);
+      });
+    };
+    const icon = asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="152400" cy="101600"'));
+    expect(await measure(inlineVmlImage, vml)).toEqual(await measure(icon, drawing));
+  });
+
 it("keeps plain VML image paragraphs editable without flattening a rotated frame", async () => {
   for (const rotated of [false, true]) {
     const logo = rotated ? inlineVmlImage.replace("width:", "rotation:15;width:") : inlineVmlImage;
