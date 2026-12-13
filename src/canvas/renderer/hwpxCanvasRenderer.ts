@@ -1,7 +1,7 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
-import { expandHangulRatios, hangulFont, scriptFontRuns } from "../utils/scriptFonts.js";
+import { expandHangulRatios, hangulFont, resolveEastAsiaFont, scriptFontRuns } from "../utils/scriptFonts.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -636,7 +636,7 @@ export class HwpxCanvasRenderer {
       const fontId = registerFont(font);
       const eastAsiaId = registerFont(run.eastAsiaFontFamily?.trim() || font);
       const highAnsiId = registerFont(run.highAnsiFontFamily?.trim() || font);
-      const fontSizePt = Math.round((run.fontSizePt || 10) * 10) / 10;
+      const fontSizePt = ptToHwpu(run.fontSizePt || 10) / 100;
       const letterSpacingPct =
         run.letterSpacingPt !== undefined && fontSizePt > 0
           ? Math.max(-50, Math.min(50, Math.round((run.letterSpacingPt / fontSizePt) * 100)))
@@ -1015,6 +1015,14 @@ ${paraPrEntries}
     getBorderFillId: (params: BorderFillParams) => number
   ): string {
     const pageParas: string[] = [];
+    // Resolve the same script slots as DOCX without turning a substituted
+    // face into an explicit Word override used by glyph width estimation.
+    const figmaCharacters: CharacterStyles = {
+      calibri: characters.calibri,
+      id: (run, offset) => characters.id({
+        ...run, eastAsiaFontFamily: run.eastAsiaFontFamily || resolveEastAsiaFont(run.fontFamily).eastAsia,
+      }, offset),
+    };
     let globalShapeId = 1;
     const nextId = () => globalShapeId++;
 
@@ -1064,7 +1072,7 @@ ${paraPrEntries}
           elem,
           imageBinMap,
           gradientBrush,
-          characters,
+          elem.sourceNodeId ? figmaCharacters : characters,
           getParaPrId,
           getBorderFillId,
           doc.resources

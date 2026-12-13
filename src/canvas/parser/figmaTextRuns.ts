@@ -87,7 +87,7 @@ export function figmaTextRuns(node: FigmaNode, scale: number, fallbackFont = "In
   };
   const ids = node.characterStyleOverrides;
   const table = node.styleOverrideTable;
-  if (!ids?.length || !table) return [base];
+  if (!ids?.length || !table) return withAutomaticSpacing([base]);
 
   const runs: CanvasTextRun[] = [];
   for (let start = 0; start < characters.length;) {
@@ -117,6 +117,18 @@ export function figmaTextRuns(node: FigmaNode, scale: number, fallbackFont = "In
     }
     runs.push(run);
     start = end;
+  }
+  return withAutomaticSpacing(runs);
+}
+
+// Word single spacing (240 units) maps to 120% in the HWPX importer.
+// Use that fallback only if no styled span supplies an explicit line box.
+function withAutomaticSpacing(runs: CanvasTextRun[]) {
+  if (!runs.some(run => run.lineHeightPt)) {
+    for (const run of runs) {
+      run.lineHeightRule = "auto";
+      run.lineHeightPct = 120;
+    }
   }
   return runs;
 }

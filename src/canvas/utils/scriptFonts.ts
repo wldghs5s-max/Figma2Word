@@ -85,3 +85,30 @@ export function scriptFontRuns(runs: CanvasTextRun[]): CanvasTextRun[] {
     return spans;
   });
 }
+
+export function resolveEastAsiaFont(fontFamily?: string): { ascii: string; eastAsia: string } {
+  if (!fontFamily) {
+    return { ascii: "Pretendard", eastAsia: "맑은 고딕" };
+  }
+  const f = fontFamily.trim();
+  const isKoreanFont =
+    f.includes("맑은 고딕") ||
+    f.includes("Malgun") ||
+    f.includes("Pretendard") ||
+    f.includes("Noto Sans KR") ||
+    f.includes("Nanum") ||
+    f.includes("나눔") ||
+    f.includes("돋움") ||
+    f.includes("Dotum") ||
+    f.includes("굴림") ||
+    f.includes("Gulim") ||
+    f.includes("바탕") ||
+    f.includes("Batang") ||
+    f.includes("Gungsuh") ||
+    f.includes("KoPub");
+
+  if (isKoreanFont) {
+    return { ascii: f, eastAsia: f };
+  }
+  return { ascii: f, eastAsia: "맑은 고딕" };
+}
