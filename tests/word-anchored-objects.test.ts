@@ -548,3 +548,17 @@ it.each(["anchor", "inline"])("uses the same minimum strip for an inverted %s cr
       .toContain('<hp:imgClip left="45" right="46" top="60" bottom="61"/>');
   }
 });
+
+it.each(["drawing", "vml"])("uses a minimum line advance for %s pictures in a cell without text", async kind => {
+  const icon = kind === "drawing" ? asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="304800" cy="152400"')) :
+    inlineVmlImage.replace("12pt;height:8pt", "24pt;height:12pt");
+  for (const n of [4, 11]) {
+    const row = paragraph("").replace("<w:t></w:t>", icon).replace("exact", "atLeast");
+    const results = await paths("body", icon, true, row.repeat(n));
+    for (const { canvasDocument } of results) {
+      const table = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+      expect(table.rowHeightsPt).toEqual([20 * n]);
+      expect(table.cells[0][0].textRuns.filter(r => r.inlinePicture)).toHaveLength(n);
+    }
+  }
+});

@@ -770,6 +770,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
   const projection = wordLayoutProjection(source);
   const runs = scriptFontRuns(projection?.runs ?? source);
   const text = runs.map(r => r.text).join("");
+  const barePictures = text.includes("\uFFFC") && !/[^\uFFFC\r\n]/.test(text);
   const lines: TextLine[] = [];
   let runIndex = 0;
   if (!runs.length) return [{ start: 0, end: 0, height: 14 }];
@@ -827,7 +828,11 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     let lh = wordLineHeight(run);
     const picture = ch === "\uFFFC" ? run.inlinePicture : undefined;
     if (picture && run.lineHeightRule !== "exact") {
-      lh = Math.max(lh, picture.heightPt + Math.max(0, lh - size));
+      // For picture-only lines the paragraph minimum already reserves the
+      // required height. There are no text descenders to add to the image.
+      lh = barePictures && run.lineHeightRule === "atLeast" && run.lineHeightPt
+        ? Math.max(picture.heightPt, run.lineHeightPt)
+        : Math.max(lh, picture.heightPt + Math.max(0, lh - size));
     }
     if (ch === "\n" || ch === "\r" || ch === "\r\n") {
       lines.push(textLine(index, height || lh));
