@@ -353,6 +353,20 @@ function fitMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[
   }
 }
 
+function horizontalInsets(cells: CanvasTableCell[][]) {
+  // A rule sits on the grid line. The widest stroke on each side sets that row's clearance.
+  const tops = cells.map(() => 0);
+  const bottoms = cells.map(() => 0);
+  for (const row of cells) for (const cell of row) {
+    const last = cell.row + (cell.rowSpan ?? 1) - 1;
+    const top = cell.borders!.top.widthPt / 2;
+    const bottom = cell.borders!.bottom.widthPt / 2;
+    tops[cell.row] = Math.max(tops[cell.row], top);
+    bottoms[last] = Math.max(bottoms[last], bottom);
+  }
+  return { tops, bottoms };
+}
+
 function measure(table: WordTableSource, start: number, end: number, repeat: number,
   consumed: ReadonlyMap<CanvasTableCell, CellCursor>, page: number, continued?: CanvasTableCell[], slice?: RowSlice,
   headingRows?: RepeatedHeader, tracked?: ReadonlySet<CanvasTableCell>, keepRooms?: ReadonlyMap<CanvasTableCell, number>) {
@@ -390,16 +404,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
   const fixed = (r: number) => table.fixedRows.has(r < repeat ? r : start + r - repeat);
   table.borders.finish(cells);
 
-  // A rule sits on the grid line. The widest stroke on each side sets that row's clearance.
-  const tops = cells.map(() => 0);
-  const bottoms = cells.map(() => 0);
-  for (const row of cells) for (const cell of row) {
-    const last = cell.row + (cell.rowSpan ?? 1) - 1;
-    const top = cell.borders.top.widthPt / 2;
-    const bottom = cell.borders.bottom.widthPt / 2;
-    tops[cell.row] = Math.max(tops[cell.row], top);
-    bottoms[last] = Math.max(bottoms[last], bottom);
-  }
+  const { tops, bottoms } = horizontalInsets(cells);
   for (let r = 0; r < heights.length; r++) heights[r] += tops[r] + bottoms[r];
   // A merged rectangle only touches the margins and strokes of its visible
   // first and last rows. Interior grid lines in other columns add usable space.
@@ -509,10 +514,14 @@ interface BufferedPage {
  * backwards to find how much text must already have been placed at
  * each row, even if every future sheet has the largest body height. */
 function paddedMergePrefixes(
-  table: WordTableSource, start: number, span: number, parts: MeasuredCellParagraph[], room: number, body: number
+  table: WordTableSource, start: number, span: number, parts: MeasuredCellParagraph[], room: number, body: number,
+  ruleBefore: (row: number) => number
 ) {
   const offsets = [0];
-  for (let r = start; r < start + span; r++) offsets.push(offsets[offsets.length - 1] + table.rowHeightsPt[r]);
+  for (let r = start; r < start + span; r++) {
+    const join = r === start ? 0 : ruleBefore(r);
+    offsets.push(offsets[offsets.length - 1] + table.rowHeightsPt[r] + join);
+  }
   const breaks = [0];
   let height = 0;
   let groupEnd = 0;
@@ -536,8 +545,11 @@ function paddedMergePrefixes(
     const cost = needed[end] - offsets[end] + table.rowMarginsPt[start + i].bottom;
     while (candidates.length > first && candidates[candidates.length - 1].cost >= cost) candidates.pop();
     candidates.push({ end, cost });
-    while (first < candidates.length && offsets[candidates[first].end] - offsets[i] > body + fitTolerancePt) first++;
-    const min = offsets[i] + table.rowMarginsPt[start + i].top + (candidates[first]?.cost ?? Infinity);
+    // A new piece starts below the previous row's rule. Only the rules
+    // between rows that remain together contribute to its usable height.
+    const origin = offsets[i] + ruleBefore(start + i);
+    while (first < candidates.length && offsets[candidates[first].end] - origin > body + fitTolerancePt) first++;
+    const min = origin + table.rowMarginsPt[start + i].top + (candidates[first]?.cost ?? Infinity);
     let low = 0;
     let high = breaks.length;
     while (low < high) {
@@ -562,6 +574,14 @@ function alignMergedRows(
   const begin = frames[0].part.start;
   const limit = frames[frames.length - 1].part.end;
   if (plan.singleRow(begin).continued || (limit < table.cells.length && plan.singleRow(limit).continued)) return;
+  // Resolve the unbroken grid once for this closed block. At the outside
+  // of a merge, measure adds the half stroke and then removes it as an
+  // inset. Inside it, both halves are usable, even for rules in other columns.
+  const grid = table.cells.slice(begin, limit).map((row, r) =>
+    row.map(cell => ({ ...cell, row: r, borders: { ...cell.borders! } })));
+  table.borders.finish(grid);
+  const { tops, bottoms } = horizontalInsets(grid);
+  const ruleBefore = (r: number) => bottoms[r - begin - 1] + tops[r - begin];
   const largest = new Map<CanvasTableCell, number>();
   for (const { part } of frames) for (const { source, maxRoom } of part.pieces ?? []) {
     largest.set(source, Math.max(largest.get(source) ?? 0, maxRoom));
@@ -590,11 +610,12 @@ function alignMergedRows(
       let padded = false;
       const stop = r + cell.rowSpan;
       for (let j = r; j < stop; j++) {
-        height += table.rowHeightsPt[j];
+        const join = j === r ? 0 : ruleBefore(j);
+        height += table.rowHeightsPt[j] + join;
         const margin = table.rowMarginsPt[j];
-        if (margin.top || margin.bottom) padded = true;
+        if (margin.top || margin.bottom || join) padded = true;
       }
-      const needed = padded ? paddedMergePrefixes(table, r, cell.rowSpan, parts, capacity, maxBody) : undefined;
+      const needed = padded ? paddedMergePrefixes(table, r, cell.rowSpan, parts, capacity, maxBody, ruleBefore) : undefined;
       if (needed) paddedCells.add(cell);
       const top = needed ? table.rowMarginsPt[r].top : 0;
       const bottom = needed ? table.rowMarginsPt[stop - 1].bottom : 0;
@@ -606,7 +627,7 @@ function alignMergedRows(
       let groupEnd = 0;
       let rows = 0;
       for (let end = r + 1; end < stop; end++) {
-        rows += table.rowHeightsPt[end - 1];
+        rows += table.rowHeightsPt[end - 1] + (end === r + 1 ? 0 : ruleBefore(end - 1));
         const prefix = rows - top - (needed ? table.rowMarginsPt[end - 1].bottom : 0);
         // Find the first boundary whose suffix fits below this row.
         // A linked group that fits a slot counts as a single paragraph.
@@ -649,8 +670,11 @@ function alignMergedRows(
     let free = space;
     for (let r = 0; r < repeat; r++) free -= headingRows?.rowHeightsPt[r] ?? table.rowHeightsPt[r];
     let end = start;
-    while (end < part.end && table.rowHeightsPt[end] <= free + fitTolerancePt) {
-      free -= table.rowHeightsPt[end++];
+    while (end < part.end) {
+      const height = table.rowHeightsPt[end] + (end === start ? 0 : ruleBefore(end));
+      if (height > free + fitTolerancePt) break;
+      free -= height;
+      end++;
     }
     while (end > start && (blocked.has(end) ||
       limits.get(end)?.some(({ cell, maxSpent }) => (spent.get(cell) ?? 0) > maxSpent + fitTolerancePt))) end--;
@@ -661,7 +685,7 @@ function alignMergedRows(
     for (const p of next.pieces ?? []) {
       if (existing && (p.splitLine || (p.brokenLink && !existing.has(p.brokenLink)))) return;
       const inner = paddedCells.has(p.source) && p.more && end < limit
-        ? table.rowMarginsPt[end - 1].bottom + table.rowMarginsPt[end].top : 0;
+        ? table.rowMarginsPt[end - 1].bottom + table.rowMarginsPt[end].top + ruleBefore(end) : 0;
       const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used) + inner;
       // An elastic row can grow during measure without reporting clipping.
       // Such a placement no longer agrees with the tracks used above.

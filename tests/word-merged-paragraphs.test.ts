@@ -152,9 +152,9 @@ it("continues a single merge across three pages below each repeated header", asy
   }
 });
 
-async function mergedTablePaths(rows: string, columns: number, height = 200) {
+async function mergedTablePaths(rows: string, columns: number, height = 200, props = "") {
   const grid = '<w:gridCol w:w="' + 7200 / columns + '"/>';
-  const pkg = new JSZip().file("word/document.xml", "<w:document><w:body><w:tbl><w:tblGrid>" +
+  const pkg = new JSZip().file("word/document.xml", "<w:document><w:body><w:tbl>" + props + "<w:tblGrid>" +
     grid.repeat(columns) + '</w:tblGrid>' + rows + '</w:tbl>' +
     '<w:sectPr><w:pgSz w:w="8400" w:h="' + (height + 60) * 20 + '"/>' +
     '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>');
@@ -788,5 +788,97 @@ it.each(["exact", "atLeast"])("preserves a non-repeating merged heading after mo
     expect(xml.match(/Caption/g)).toHaveLength(2);
     expect(xml.match(/Value\d+/g)).toEqual(lines);
     expect(xml.match(/Entry\d+/g)).toEqual(lines.map((_, i) => "Entry" + i));
+  }
+});
+
+it.each([
+  { stroke: 0, header: 0, side: false, keep: true },
+  { stroke: 0.5, header: 0, side: false, keep: true },
+  { stroke: 1, header: 1, side: false, keep: true },
+  { stroke: 2, header: 0, side: false, keep: true },
+  { stroke: 3, header: 1, side: false, keep: true },
+  { stroke: 2, header: 0, side: true, keep: true },
+  { stroke: 2, header: 1, side: false, keep: false },
+])("counts $stroke pt horizontal rules inside a merge (header $header, side $side, keep $keep)", async ({
+  stroke, header, side, keep,
+}) => {
+  const pitch = 20 + stroke / 2;
+  const rule = (key: string) => '<w:' + key + ' w:val="single" w:sz="' + stroke * 8 + '"/>';
+  const borders = rule("top") + rule("bottom");
+  const props = stroke && !side ? "<w:tblPr><w:tblBorders>" + borders + rule("insideH") +
+    "</w:tblBorders></w:tblPr>" : "";
+  const right = side ? "<w:tcPr><w:tcBorders>" + borders + "</w:tcBorders></w:tcPr>" : "";
+  const labels = Array.from({ length: 8 }, (_, i) => "Label" + i);
+  const block = (lines: string[], link = false) => paragraph(run(lines.join("</w:t><w:br/><w:t>")),
+    "<w:keepLines/>" + (link ? "<w:keepNext/>" : ""));
+  const content = block(labels.slice(0, 3)) + block([labels[3]], keep) + block(labels.slice(4));
+  const rows = Array.from({ length: 9 + header }, (_, n) => {
+    const i = n - header;
+    const merge = i < 1 ? "" : i === 1 ? '<w:vMerge w:val="restart"/>' : "<w:vMerge/>";
+    const left = i < 1 ? paragraph(run(i < 0 ? "Title" : "Lead")) : i === 1 ? content : "<w:p/>";
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") +
+      '<w:trHeight w:val="' + pitch * 20 + '" w:hRule="exact"/></w:trPr>' +
+      "<w:tc><w:tcPr>" + merge + "</w:tcPr>" + left + "</w:tc><w:tc>" + right +
+      paragraph(run(i < 0 ? "Code" : "Row" + i)) + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, (5 + header) * pitch + stroke, props)) {
+    expect(tables.map(t => t.rowCount - header)).toEqual(keep ? [4, 5] : [5, 4]);
+    expect(tables.flatMap(t => t.rowHeightsPt)).toEqual(Array(9 + 2 * header).fill(pitch));
+    expect(xml.match(/Label\d+/g)).toEqual(labels);
+    expect(xml.match(/Row\d+/g)).toEqual(Array.from({ length: 9 }, (_, i) => "Row" + i));
+    const last = tables[1].cells[header][0];
+    expect(last.heightPt).toBe((keep ? 5 : 4) * pitch);
+    expect(last.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels.slice(keep ? 3 : 4));
+  }
+});
+
+it("charges both the border and cell padding again after each cut of a four-page merge", async () => {
+  const labels = Array.from({ length: 12 }, (_, i) => "Cell" + i);
+  const borders = ["top", "bottom", "insideH"].map(k => '<w:' + k + ' w:val="single" w:sz="16"/>').join("");
+  const props = "<w:tblPr><w:tblBorders>" + borders + "</w:tblBorders><w:tblCellMar>" +
+    '<w:top w:type="dxa" w:w="120"/><w:bottom w:type="dxa" w:w="120"/></w:tblCellMar></w:tblPr>';
+  const text = Array.from({ length: 4 }, (_, i) => paragraph(
+    run(labels.slice(3 * i, 3 * i + 3).join("</w:t><w:br/><w:t>")), "<w:keepLines/>", 26)).join("");
+  const rows = Array.from({ length: 16 }, (_, i) =>
+    '<w:tr><w:trPr><w:trHeight w:val="360" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') + "</w:tcPr>" + (i ? "<w:p/>" : text) +
+    "</w:tc><w:tc>" + paragraph(run("N" + i), "", 10) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, 122, props)) {
+    expect(tables.map(t => t.rowCount)).toEqual([4, 4, 4, 4]);
+    expect(tables.map(t => t.cells[0][0].heightPt)).toEqual([96, 96, 96, 96]);
+    expect(xml.match(/Cell\d+/g)).toEqual(labels);
+    expect(xml.match(/N\d+/g)).toEqual(Array.from({ length: 16 }, (_, i) => "N" + i));
+  }
+});
+
+it.each([
+  { tail: 29, first: 30, linked: true },
+  { tail: 30, first: 30, linked: true },
+  { tail: 31, first: 34, linked: false },
+])("fits linked text by actual cell height when the final paragraph has $tail lines", async ({
+  tail, first, linked,
+}) => {
+  // A sheet holds 34 physical rows, but their 712pt interior fits 35 lines.
+  const edges = ["top", "bottom", "insideH"].map(k => '<w:' + k + ' w:val="single" w:sz="16"/>').join("");
+  const props = "<w:tblPr><w:tblBorders>" + edges + "</w:tblBorders></w:tblPr>";
+  const labels: string[] = [];
+  const content = [9, 8, 9, 5, tail].map((n, i) => {
+    const lines = Array.from({ length: n }, (_, j) => "X" + (labels.length + j));
+    labels.push(...lines);
+    return paragraph(run(lines.join("</w:t><w:br/><w:t>")), "<w:keepLines/>" + (i === 3 ? "<w:keepNext/>" : ""));
+  }).join("");
+  const count = 3 + labels.length;
+  const rows = Array.from({ length: count }, (_, r) => {
+    const merge = r < 3 ? "" : r === 3 ? '<w:vMerge w:val="restart"/>' : "<w:vMerge/>";
+    const left = r < 3 ? paragraph(run("Top" + r)) : r === 3 ? content : "<w:p/>";
+    return '<w:tr><w:trPr><w:trHeight w:val="420" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+      merge + "</w:tcPr>" + left + "</w:tc><w:tc>" + paragraph(run("Line" + r)) + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, 716, props)) {
+    expect(tables.map(t => t.rowCount)).toEqual([first, count - first]);
+    expect(xml.match(/X\d+/g)).toEqual(labels);
+    const last = tables[1].cells[0][0];
+    expect(last.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels.slice(linked ? 26 : 31));
+    expect(last.heightPt - 2).toBeGreaterThanOrEqual(20 * (linked ? 5 + tail : tail));
   }
 });
