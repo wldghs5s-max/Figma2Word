@@ -743,6 +743,26 @@ it.each([
   expect(via.pages[0].elements[0].bounds.height).toBeCloseTo(pitch, 1);
 });
 
+it.each([
+  ["맑은 고딕", 14, 12, 240],
+  ["맑은 고딕", 12, 16, 240],
+  ["Calibri", 18, 22, 320],
+] as const)("keeps the HWPX Y and height of %s %ipt rows with %ipt pictures at %i spacing", async (font, pt, pic, spacing) => {
+  const { hwpx } = await roundtrip(await pictureRows(font, pt, pic, spacing));
+  const boxes = await Promise.all(hwpx.map(async bytes => {
+    const xml = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+    // Nested pictures have their own size and a zero offset inside the row.
+    const rows = xml.replace(/<hp:pic\b[\s\S]*?<\/hp:pic>/g, "");
+    return Array.from(rows.matchAll(/<hp:rect\b[\s\S]*?<\/hp:rect>/g), ([rect]) => [
+      Number(rect.match(/<hp:pos\b[^>]*vertOffset="(-?\d+)"/)![1]),
+      Number(rect.match(/<hp:sz\b[^>]*height="(\d+)"/)![1]),
+    ]);
+  }));
+  expect(boxes[0]).toHaveLength(3);
+  expect(boxes[0][0][0]).toBe(3000);
+  expect(boxes[1]).toEqual(boxes[0]);
+});
+
 it("retains the independent boxes for a taller suffix when the typeface cannot be measured", async () => {
   const zip = await JSZip.loadAsync(await pictureRows("Missing font", 12, 16, 240));
   const body = await zip.file("word/document.xml")!.async("string");

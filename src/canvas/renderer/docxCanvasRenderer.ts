@@ -20,6 +20,7 @@ import {
   CanvasResource,
   CanvasBounds,
   canvasRotationDegrees,
+  ptToHwpu,
   ptToTwip,
   twipToPt,
 } from "../types.js";
@@ -55,6 +56,13 @@ function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, 
       <pic:blipFill><a:blip r:embed="${escapeXml(relation)}"/>${srcRect}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>
       <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>
     </pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>`;
+}
+
+/** Avoid rounding a Word row twice across a half-unit boundary on reimport. */
+function verticalPoint(value: number, preserveRow: boolean): string {
+  const normal = value.toFixed(3);
+  if (!preserveRow || ptToHwpu(Number(normal)) === ptToHwpu(value)) return normal;
+  return String(value);
 }
 
 /** Canvas measures the left margin from the outermost line. Word uses the following lines. */
@@ -1601,13 +1609,12 @@ export class DocxCanvasRenderer {
       }
     }
 
+    const preserveRow = isText && (flowParagraph || inline);
     const shapeStyle = `position:absolute;left:0;top:0;margin-left:${shapeX.toFixed(
       3
-    )}pt;margin-top:${shapeY.toFixed(3)}pt;width:${shapeW.toFixed(
+    )}pt;margin-top:${verticalPoint(shapeY, preserveRow)}pt;width:${shapeW.toFixed(
       3
-    )}pt;height:${shapeH.toFixed(
-      3
-    )}pt;z-index:${z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page;${wrapStyle}${rotStyle}`;
+    )}pt;height:${verticalPoint(shapeH, preserveRow)}pt;z-index:${z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page;${wrapStyle}${rotStyle}`;
 
     let textboxContentXml = "";
     let insetCorrection = 0;
