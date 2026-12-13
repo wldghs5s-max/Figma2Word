@@ -589,3 +589,46 @@ it("preserves the outer margins and maximum vertical insets of a legacy horizont
     expect(table.cells[0][0].innerPaddingPt).toMatchObject({ left: 4, top: 6, bottom: 3, right: 8 });
   }
 });
+
+it.each([false, true])("resolves known widths before wrapping when only a merged interior is unknown (short grid %s)", async short => {
+  const rows = Array.from({ length: 9 }, (_, r) =>
+    "<w:tr><w:trPr><w:cantSplit/>" + (r ? "" : "<w:tblHeader/>") + "</w:trPr>" + sizedCell(960, "R" + r) +
+    sizedCell(1200, r ? "가나다라마바사 아자차카타파하 가나다라 라인 테스트 텍스트" : "H") +
+    sizedCell(0, "C" + r, 2) + "</w:tr>").join("");
+  const direct = await measuredGrid(short ? [960] : [], rows, '<w:tblW w:type="dxa" w:w="6480"/>');
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  for (const route of [direct, await new CanvasPipeline().convertDocxToHwpx(docx)]) {
+    expect(route.canvasDocument.pages).toHaveLength(8);
+    for (const [i, page] of route.canvasDocument.pages.entries()) {
+      const table = page.elements.find(e => e.tableData)!.tableData!;
+      expect(table.cells[1].map(c => c.widthPt)).toEqual([48, 60, 216]);
+      expect(table.rowHeightsPt).toEqual([12, 72]);
+      expect(table.cells.map(row => row[0].textRuns[0].text)).toEqual(["R0", "R" + (i + 1)]);
+    }
+    const xml = await (await JSZip.loadAsync(route.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/<hp:cellSz width="21600" height="7200"/g)).toHaveLength(8);
+  }
+});
+
+it("distributes only unmeasured intervals and rounds shared edges once", async () => {
+  const total = '<w:tblW w:type="dxa" w:w="6481"/>';
+  const row = "<w:tr>" + sizedCell(1200) + sizedCell(2421, "BC", 2) + sizedCell(0, "DEF", 3) + sizedCell(960) + "</w:tr>";
+  const result = await measuredGrid([], row, total);
+  const table = result.canvasDocument.pages[0].elements[0].tableData!;
+  expect(table.cells[0].map(c => c.widthPt)).toEqual([60, 121.05, 95, 48]);
+  expect(table.colWidthsPt).toEqual([60, 60.53, 60.52, 31.67, 31.66, 31.67, 48]);
+  const full = await measuredGrid([], "<w:tr>" + sizedCell(0, "Wide", 7) + "</w:tr>", total);
+  expect(full.canvasDocument.pages[0].elements[0].bounds.width).toBe(324.05);
+});
+
+it("does not distribute across isolated width constraints or nonpositive residuals", async () => {
+  const cells = "<w:tr>" + sizedCell(0) + sizedCell(1600) + sizedCell(0).repeat(2) + "</w:tr>";
+  const total = '<w:tblW w:type="dxa" w:w="6480"/>';
+  const isolated = await measuredGrid([], cells, total);
+  expect(isolated.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([90, 90, 90, 90]);
+  const body = "<w:tr>" + sizedCell(0).repeat(4) + "</w:tr>";
+  for (const props of ["", total.replace("6480", "2160"), total.replace("6480", "2159"), total.replace("dxa", "pct")]) {
+    const result = await measuredGrid([1200, 0, 0, 960], body, props);
+    expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([60, 54, 54, 48]);
+  }
+});

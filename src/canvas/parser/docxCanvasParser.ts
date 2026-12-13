@@ -1611,8 +1611,8 @@ function wordTableGrid(tblXml: string) {
 
 /** For fixed tables an absolute width gives the distance between two grid
  * boundaries, even when the cell spans several columns. Resolve the boundaries
- * in integer twips before wrapping text. Use the old estimate if any distance
- * conflicts or if the grid cannot be determined uniquely. */
+ * in integer twips before wrapping text. If the table total is explicit,
+ * only the unmeasured tracks between known boundaries need an estimate. */
 function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
   const { colCount, rows, rawColWidthsPt } = grid;
   if (rawColWidthsPt.length === colCount && rawColWidthsPt.every(w => w > 0 && Number.isFinite(w))) return;
@@ -1647,7 +1647,8 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
     const twips = Math.round(pt * 20);
     if (pt > 0 && (twips / 20 !== pt || !add(i, 1, twips))) return;
   }
-  if (!add(0, colCount, width(properties, "tblW"))) return;
+  const total = width(properties, "tblW");
+  if (!add(0, colCount, total)) return;
   for (const row of rows) {
     const trPr = row.trPr.split(/<w:trPrChange\b/, 1)[0];
     if (row.before && !add(0, row.before, width(trPr, "wBefore"))) return;
@@ -1659,7 +1660,7 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
     }
     if (row.after && !add(col, row.after, width(trPr, "wAfter"))) return;
   }
-  if (edges.size !== colCount + 1) return;
+  if (!total && edges.size !== colCount + 1) return;
 
   const positions = new Map([[0, 0]]);
   const pending = [0];
@@ -1676,9 +1677,23 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
       }
     }
   }
-  if (positions.size !== colCount + 1) return;
-  const widths = Array.from({ length: colCount }, (_, i) => (positions.get(i + 1)! - positions.get(i)!) / 20);
-  if (widths.every(w => w > 0)) return widths;
+  // Never interpolate across a disconnected width constraint. Missing
+  // interior boundaries with no constraint share only their own residual,
+  // keeping fractions until gridTrackSizes rounds the cumulative positions.
+  if (positions.size !== edges.size) return;
+  const widths: number[] = [];
+  let start = 0;
+  for (let end = 1; end <= colCount; end++) {
+    const x = positions.get(end);
+    if (x === undefined) continue;
+    const distance = x - positions.get(start)!;
+    const span = end - start;
+    if (distance < span) return;
+    const size = distance / (20 * span);
+    for (let c = start; c < end; c++) widths.push(size);
+    start = end;
+  }
+  return widths;
 }
 
 type WordGridCell = NonNullable<ReturnType<typeof wordTableGrid>>["rows"][number]["cells"][number];
