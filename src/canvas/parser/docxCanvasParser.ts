@@ -38,7 +38,7 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
-import { decimalTabSymbol, defaultTabStopPt, leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
+import { decimalTabSymbol, defaultTabStopPt, leftTabStops, localizeTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
@@ -624,6 +624,7 @@ function objectRows(parts: CanvasElement[], width: number, firstWidth: number) {
 
 interface InlineLayout {
   tabTokens?: Set<CanvasTextRun>;
+  separatePictures?: boolean;
   id?: string;
   indent?: CanvasParagraphIndent;
   reflow: boolean;
@@ -807,24 +808,25 @@ function* measureInlineRows(
   }
   const box = wordTextBox(left, width, layout.indent);
   const { tabTokens } = layout;
-  if (tabTokens?.size) {
+  const measureTabs = (elements: CanvasElement[], firstLinePt = 0) => {
+    if (!tabTokens?.size) return;
     const runs: CanvasTextRun[] = [];
-    for (const part of parts) {
+    for (const part of elements) {
       if (part.type === "image" && part.imageRef) {
         runs.push({ text: "", inlinePicture: {
           imageRef: part.imageRef, widthPt: part.bounds.width, heightPt: part.bounds.height,
         } });
       } else if (part.textRuns) runs.push(...part.textRuns);
     }
-    const firstLineTwips = (layout.indent?.firstLinePt ?? 0) * 20;
-    measureParagraphTabs(runs, tabTokens, { ...style, firstLineTwips }, box.followingWidth);
-    for (const part of parts) {
+    measureParagraphTabs(runs, tabTokens, { ...style, firstLineTwips: firstLinePt * 20 }, box.followingWidth);
+    for (const part of elements) {
       if (!part.textRuns?.some(r => tabTokens.has(r))) continue;
       const w = Math.min(width, Math.max(1, wordTextWidth(part.textRuns)));
       part.bounds.width = w;
       part.bounds.height = wordTextHeight(wordTextLines(part.textRuns, w, w, style.wordWrap === false));
     }
-  }
+  };
+  measureTabs(parts, layout.indent?.firstLinePt);
   // The renderer joins these fragments into one paragraph, even when its
   // first Korean run appears after a picture or a soft wrap.
   const splitHangul = parts.some(p => p.textRuns && breakHangulWords(style, p.textRuns));
@@ -858,10 +860,12 @@ function* measureInlineRows(
     }
   }
   const wide = layout.reflow && parts.reduce((w, e) => w + e.bounds.width, 0) >= box.firstWidth;
-  const wrapped = wide ? wrapInlineRow(parts, box.followingWidth, box.firstWidth, splitHangul) : undefined;
+  const wrapped = wide && !layout.separatePictures ? wrapInlineRow(parts, box.followingWidth, box.firstWidth, splitHangul) : undefined;
   const rows = wrapped?.rows ?? (wide ? objectRows(parts, box.followingWidth, box.firstWidth) : [parts]);
   const indent = measuredIndent(box.paragraphIndent, wrapped?.lines ?? []);
   for (const [i, elements] of rows.entries()) {
+    // A wrap can move the start or end of a tab field to a different row.
+    if (layout.separatePictures && rows.length > 1) measureTabs(elements, i ? 0 : layout.indent?.firstLinePt);
     const id = !wrapped && i > 0 && layout.id ? layout.id + "_line_" + i : layout.id;
     const lineWidth = i ? box.followingWidth : box.firstWidth;
     const x = box.x + (box.width - lineWidth);
@@ -869,6 +873,9 @@ function* measureInlineRows(
     if (wrapped?.auto) advance = applyPictureLine(elements, wrapped.auto, i);
     // Objects use physical coordinates. The editable paragraph needs one common box across soft wraps.
     for (const element of elements) {
+      if (layout.separatePictures && element.textRuns) {
+        localizeTabStops(element.textRuns, element.bounds.x - left, style.decimalSymbol);
+      }
       if (splitHangul && element.type === "text") element.breakHangulWords = true;
       if (!id || (!element.inlineRow && !wrapped)) continue;
       element.inlineRow = {
@@ -1739,10 +1746,14 @@ export class DocxCanvasParser {
           const nextPartId = () => `inline_${bIdx}_${segIdx}_${partIdx++}`;
 
           const fits = !hasInlineVml && fitsInlineLines(pStr, pStyle);
-          const splitLines = fits && hasManualLines(pStr);
+          const anchored = /<wp:anchor\b|<w:pict\b/.test(pStr);
+          // Oversized pictures need separate objects, but each tab still
+          // measures all the text and pictures on its hard line.
+          const separatePictures = !fits && !hasInlineVml && !anchored && !listLabel &&
+            /<w:tab\s*\/?>/.test(pStr) && !!leftTabStops(pStyle);
+          const splitLines = (fits || separatePictures) && hasManualLines(pStr);
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
-          const pending: InlineRow[] | undefined =
-            fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
+          const pending: InlineRow[] | undefined = (fits || separatePictures) && !anchored ? [] : undefined;
           if (!pending) kept = undefined;
           const initialIndent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
           let indent = initialIndent;
@@ -1759,7 +1770,8 @@ export class DocxCanvasParser {
           };
           const finishRow = (emptyHeight = 0, breakRun?: CanvasTextRun) => {
             const rows = measureInlineRows(row, spec.margin.left, contentW, pStyle, {
-              id: hasInlineVml ? undefined : row[0]?.id, indent, reflow: !!pending, manual: splitLines, emptyHeight, tabTokens,
+              id: hasInlineVml || separatePictures ? undefined : row[0]?.id, indent, reflow: !!pending,
+              manual: splitLines, emptyHeight, tabTokens, separatePictures,
             });
             for (const line of rows) {
               if (pending && !line.elements.length && breakRun) {

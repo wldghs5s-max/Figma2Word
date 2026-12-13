@@ -105,6 +105,32 @@ function fieldOffset(
   return format.alignment === "center" ? width / 2 : width;
 }
 
+/** A tall picture is placed outside the text box. Keep the advance measured
+ * across the whole line, but align only the field left inside this box.
+ * Default stops still use the original grid measured from the page margin. */
+export function localizeTabStops(runs: CanvasTextRun[], leftPt: number, decimalSymbol?: string) {
+  const tabs = new Set(runs.flatMap((run, i) => run.listTabWidthPt ? [i] : []));
+  if (!tabs.size) return;
+  const positions: number[] = [], formats: CanvasTabFormat[] = [];
+  const measured = wordLayoutProjection(runs)?.runs ?? runs;
+  let cursor = 0;
+  for (const [i, run] of runs.entries()) {
+    cursor += wordTextWidth([measured[i]]);
+    if (!tabs.has(i)) continue;
+    run.wordTabLeftPt = leftPt;
+    if (run.tabStopPt === undefined) continue;
+    const index = run.wordTabStopsPt?.indexOf(run.tabStopPt) ?? -1;
+    const format = run.wordTabFormats?.[index] ?? { alignment: "left" };
+    run.tabStopPt = cursor + fieldOffset(measured, tabs, i + 1, format, decimalSymbol);
+    positions.push(run.tabStopPt);
+    formats.push(format);
+  }
+  for (const i of tabs) {
+    runs[i].wordTabStopsPt = positions.length ? positions : undefined;
+    runs[i].wordTabFormats = formats.length ? formats : undefined;
+  }
+}
+
 /** Only actual w:tab tokens advance to a stop. Literal spaces stay measurable text. */
 export function measureLeftTabs(
   runs: CanvasTextRun[], tabs: Set<number>, stops: LeftTabStops, width?: number, splitHangul = false

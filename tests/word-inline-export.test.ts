@@ -62,6 +62,67 @@ it("resets the tab origin on a hard break after a picture", async () => {
   expect(section).toContain('<hp:tab width="6480"');
 });
 
+it.each([
+  ["AB\t#\n\tXYZ", 112, [5200, 7000]],
+  ["AB\t#XYZ", 94, [3400]],
+  ["\t#\tXYZ", 112, [6400, 800]],
+  ["AB#\t\tXYZ", 60, [5200, 800]],
+] as const)("measures tabs across an independent tall picture in %j", async (pattern, pictureX, widths) => {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const source = await zip.file("word/document.xml")!.async("string");
+  const image = source.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="228600"').replaceAll('cy="152400"', 'cy="279400"');
+  const content = pattern.split(/([#\t\n])/).map(t => t === "#" ? image : t === "\t" ? "<w:tab/>" :
+    t === "\n" ? "<w:br/>" : t ? "<w:t>" + t + "</w:t>" : "").join("");
+  const p = '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="2000" w:leader="dot"/></w:tabs>' +
+    '<w:spacing w:line="400" w:lineRule="exact"/><w:ind w:left="240" w:firstLine="120"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>' + content + '</w:r></w:p>';
+  zip.file("word/document.xml", source.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + p + "<w:sectPr>"));
+  const { direct, via, word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<v:imagedata\b/g)).toHaveLength(1);
+  expect(word.match(/<w:tab\/>/g)).toHaveLength(widths.length);
+  for (const doc of [direct, via]) {
+    const picture = doc.pages[0].elements.find(e => e.type === "image")!;
+    expect(picture.bounds.x).toBe(pictureX);
+    expect(picture.inlineRow).toBeUndefined();
+  }
+  for (const bytes of hwpx) {
+    const xml = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+    expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual(widths);
+    expect(xml).toContain('leader="3" type="2"');
+  }
+});
+
+it.each([
+  ["left", 120, 104, 60],
+  ["both", 95, 90, 36],
+] as const)("recomputes a right tab on a wrapped line after a tall picture (%s)", async (align, width, stop, pictureWidth) => {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const source = await zip.file("word/document.xml")!.async("string");
+  const image = source.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="' + pictureWidth * 12700 + '"').replaceAll('cy="152400"', 'cy="279400"');
+  const p = '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="' + stop * 20 + '"/></w:tabs>' +
+    '<w:spacing w:line="400" w:lineRule="exact"/><w:jc w:val="' + align + '"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>' +
+    '<w:t>ABCD</w:t>' + image + '<w:t>TEST</w:t><w:tab/><w:t>XYZ</w:t></w:r></w:p>';
+  zip.file("word/document.xml", source.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + p + "<w:sectPr>")
+    .replace('w:w="8400"', 'w:w="' + (width + 60) * 20 + '"'));
+  const { direct, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  // Seven 6pt characters share the wrapped line with the right tab.
+  for (const bytes of hwpx) {
+    const xml = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/<hp:tab\b[^>]*>/g)).toEqual([expect.stringContaining('width="' + (stop - 7 * 6) * 100 + '" leader="3" type="2"')]);
+  }
+  for (const doc of [direct, via]) {
+    const elements = doc.pages[0].elements;
+    const picture = elements.find(e => e.type === "image")!;
+    const suffix = elements.find(e => e.textRuns?.some(r => r.text === "TEST"))!;
+    expect(picture.bounds.x).toBe(54);
+    expect(suffix.bounds.x).toBe(30);
+    expect(suffix.bounds.y).toBeGreaterThan(picture.bounds.y + picture.bounds.height);
+  }
+});
+
 it("uses actual text advances for left, centered and right-aligned inline rows", async () => {
   const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await makeInlineAlignmentReport());
   const elements = canvasDocument.pages[0].elements;
