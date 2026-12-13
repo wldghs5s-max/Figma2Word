@@ -24,7 +24,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
-import { wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
+import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThemeFonts.js";
 import { WordThemeColors } from "./wordThemeColors.js";
@@ -2695,22 +2695,39 @@ export class DocxCanvasParser {
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images);
       prependListLabel(pRuns, label, indent.firstLinePt);
       const measuredStyle = !pRuns.length && markSize > 0 ? { ...pStyle, fontSizePt: markSize } : pStyle;
-      const layout = measurePictureParagraph(pRuns, measuredStyle, innerWidth, indent);
-      parts.push({
-        runs: pRuns, heightPt: spaceBeforePt + layout.height + spaceAfterPt,
-        firstLineLeadingPt: layout.firstLineLeadingPt,
-        layout: {
-          paragraphIndent: layout.paragraphIndent,
-          // Only a single-line VML label can carry a synthetic wordWrap=0.
-          breakHangulWords: native || tcParaXmls.length > 1 || layout.multiline ? layout.breakHangulWords : undefined,
-          singleLineOffsetPt: layout.singleLineOffsetPt,
-          autoLines: layout.autoLines,
-          wrappedLines: layout.wrappedLines,
-          align: pStyle.align ?? "left", spaceBeforePt, spaceAfterPt,
-          lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
-          lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,
-        },
-      });
+      const measure = (runs: CanvasTextRun[], first: boolean, last: boolean) => {
+        const layout = measurePictureParagraph(runs, measuredStyle, innerWidth, first ? indent : continuedIndent(indent)!);
+        const before = first ? spaceBeforePt : 0;
+        const after = last ? spaceAfterPt : 0;
+        const part: MeasuredCellParagraph = {
+          runs, heightPt: before + layout.height + after,
+          firstLineLeadingPt: layout.firstLineLeadingPt,
+          layout: {
+            paragraphIndent: layout.paragraphIndent,
+            // Only a single-line VML label can carry a synthetic wordWrap=0.
+            breakHangulWords: native || tcParaXmls.length > 1 || layout.multiline ? layout.breakHangulWords : undefined,
+            singleLineOffsetPt: layout.singleLineOffsetPt,
+            autoLines: layout.autoLines,
+            wrappedLines: layout.wrappedLines,
+            align: pStyle.align ?? "left", spaceBeforePt: before, spaceAfterPt: after,
+            lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
+            lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,
+          },
+        };
+        return { part, lines: layout.lines };
+      };
+      const { part, lines } = measure(pRuns, true, true);
+      if (native && lines.length > 1) {
+        // Match the offsets used by measurePictureParagraph without replacing
+        // the original picture run's formatting. Each trial can revisit a cut.
+        const tokens = pRuns.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" + r.text } : r);
+        part.takeLines = cellLineFragments(lines.length, pStyle.widowControl ?? true, (first, end) => {
+          const { textRuns } = wordTextRange(wordRunSlicer(tokens), lines, first, end);
+          for (const run of textRuns) if (run.inlinePicture) run.text = run.text.slice(1);
+          return measure(textRuns, first === 0, end === lines.length).part;
+        });
+      }
+      parts.push(part);
     }
     return { content: wordCellContent(parts), height: parts.reduce((sum, p) => sum + p.heightPt, 0), parts };
   }

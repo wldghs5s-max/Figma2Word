@@ -7,6 +7,43 @@ export interface MeasuredCellParagraph {
   layout: CanvasCellParagraph;
   heightPt: number;
   firstLineLeadingPt?: number;
+  takeLines?: (first: number, available: number) => {
+    part: MeasuredCellParagraph; nextLine: number; orphan: boolean;
+  };
+}
+
+/** Cell auto spacing and mixed fonts depend on the visible runs. Grow a
+ * measured prefix from this page's first line, then refine the cut. Avoid
+ * remeasuring the entire remaining paragraph on every continuation page. */
+export function cellLineFragments(
+  count: number, widowControl: boolean, measure: (first: number, end: number) => MeasuredCellParagraph
+): NonNullable<MeasuredCellParagraph["takeLines"]> {
+  return (first, available) => {
+    let end = first + 1;
+    let part = measure(first, end);
+    let high = end;
+    while (end < count && part.heightPt <= available + 1e-6) {
+      high = Math.min(count, end + (end - first));
+      const trial = measure(first, high);
+      if (trial.heightPt > available + 1e-6) break;
+      part = trial;
+      end = high;
+    }
+    while (high - end > 1) {
+      const mid = Math.floor((end + high) / 2);
+      const trial = measure(first, mid);
+      if (trial.heightPt > available + 1e-6) high = mid;
+      else {
+        part = trial;
+        end = mid;
+      }
+    }
+    if (widowControl && end === count - 1 && end - first > 2) {
+      end--;
+      part = measure(first, end);
+    }
+    return { part, nextLine: end < count ? end : 0, orphan: widowControl && end === 1 };
+  };
 }
 
 /** Only add separators to the flat representation. The source runs may be
@@ -89,21 +126,26 @@ function blankContinuation(cell: CanvasTableCell) {
   cell.heightPt = 0;
 }
 
+interface CellCursor {
+  paragraph: number;
+  line: number;
+}
+
 interface RowSlice {
   row: number;
   cells: CanvasTableCell[];
   height: number;
-  next?: number[];
+  next?: CellCursor[];
 }
 
 /** The frame, header and shared margins have to fit again on each page.
  * Keep the original row untouched while testing how many later rows fit. */
-function sliceRow(table: WordTableSource, row: number, available: number, cursors?: number[]): RowSlice | undefined {
+function sliceRow(table: WordTableSource, row: number, available: number, cursors?: CellCursor[]): RowSlice | undefined {
   if (row < table.headerRowCount || table.fixedRows.has(row)) return;
   const { top, bottom } = table.rowMarginsPt[row];
   const room = available - top - bottom;
   const cells: CanvasTableCell[] = [];
-  const next: number[] = [];
+  const next: CellCursor[] = [];
   let more = false;
   let height = 0;
   let original = 0;
@@ -111,23 +153,31 @@ function sliceRow(table: WordTableSource, row: number, available: number, cursor
     // Merged cells, non-top alignment and cantSplit need different positioning.
     const parts = table.splitParagraphs.get(cell);
     if (cell.rowSpan || cell.verticalAlign !== "top" || !parts?.length) return;
-    if (!cursors && parts.some(p => p.heightPt > room)) return;
+    if (!cursors && parts.some(p => p.heightPt > room + 1e-6 && !p.takeLines)) return;
     original = Math.max(original, cell.heightPt);
-    const first = cursors?.[i] ?? 0;
-    let stop = first;
+    let { paragraph, line } = cursors?.[i] ?? { paragraph: 0, line: 0 };
+    const visible: MeasuredCellParagraph[] = [];
     let used = 0;
-    while (stop < parts.length && used + parts[stop].heightPt <= room + 1e-6) {
-      used += parts[stop++].heightPt;
+    while (paragraph < parts.length) {
+      const source = parts[paragraph];
+      // A paragraph that fits an empty sheet still moves as a unit. Once
+      // split, only consider the remaining lines, including on taller sheets.
+      const selection = line || source.heightPt > room + 1e-6 ? source.takeLines?.(line, room - used) : undefined;
+      const part = selection?.part ?? source;
+      // Keep an indivisible first line even if a later page is too short.
+      if (visible.length && (selection?.orphan || used + part.heightPt > room + 1e-6)) break;
+      visible.push(part);
+      used += part.heightPt;
+      line = selection?.nextLine ?? 0;
+      if (line) break;
+      paragraph++;
     }
-    // A continuation page can be shorter. Retain an indivisible paragraph
-    // and let the existing overflow diagnostic report it, without stalling.
-    if (stop === first && stop < parts.length) used = parts[stop++].heightPt;
     const copy = { ...cell, heightPt: used };
-    if (stop === first) blankContinuation(copy);
-    else Object.assign(copy, wordCellContent(parts.slice(first, stop)));
+    if (!visible.length) blankContinuation(copy);
+    else Object.assign(copy, wordCellContent(visible));
     cells.push(copy);
-    next.push(stop);
-    more ||= stop < parts.length;
+    next.push({ paragraph, line });
+    more ||= paragraph < parts.length;
     height = Math.max(height, used);
   }
   // Do not shrink a row enlarged by its minimum height rather than its text.
@@ -259,7 +309,7 @@ export function* wordTableFragments(
   const body = groups.findIndex(group => group.start === header);
   const height = (next: boolean) => typeof capacity === "number" ? capacity : capacity(next);
   let first = 0;
-  let cursors: number[] | undefined;
+  let cursors: CellCursor[] | undefined;
   let continuation = 0;
   let consumed = new Map<CanvasTableCell, number>();
   while (first < groups.length) {
