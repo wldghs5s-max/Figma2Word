@@ -5,6 +5,33 @@ import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js
 import type { FigmaNode, FigmaTypeStyle } from "../src/parser/types.js";
 import { createMobileTableFixture } from "./fixtures/generalization/figmaFixtures.js";
 
+it.each([
+  ["안내 café".normalize("NFD"), 55, undefined],
+  ["한🙋🏽", 22, "91"],
+  ["한1️⃣", 22, "91"],
+] as const)("fits the editable Figma text %s using its displayed characters", async (characters, width, scale) => {
+  const input: FigmaNode = { id: "t", type: "TEXT", name: "Label", characters,
+    style: { fontFamily: "Inter", fontSize: 12, lineHeightPx: 18, textAutoResize: "NONE" },
+    absoluteBoundingBox: { x: 0, y: 0, width, height: 18 } };
+  const result = await new CanvasPipeline().convertFigma(input, { format: "both", scalePolicy: "1:1" });
+  const xml = await (await JSZip.loadAsync(result.docxBuffer!)).file("word/document.xml")!.async("string");
+  expect(xml).toContain(characters);
+  expect(xml.match(/<w:w w:val="(\d+)"/)?.[1]).toBe(scale);
+});
+
+it("counts joined symbols once at the 80-character Word wrapping threshold", async () => {
+  for (const size of [79, 80]) {
+    const characters = "가".repeat(size - 1) + "👩‍👩‍👧‍👦";
+    const input: FigmaNode = { id: "t", type: "TEXT", name: "Long", characters,
+      style: { fontFamily: "Inter", fontSize: 12, lineHeightPx: 18, textAutoResize: "HEIGHT" },
+      absoluteBoundingBox: { x: 0, y: 0, width: 1200, height: 18 } };
+    const result = await new CanvasPipeline().convertFigma(input, { format: "both", scalePolicy: "1:1" });
+    const xml = await (await JSZip.loadAsync(result.docxBuffer!)).file("word/document.xml")!.async("string");
+    expect(xml).toContain(characters);
+    expect(xml).toContain("mso-wrap-style:" + (size === 79 ? "none" : "square"));
+  }
+});
+
 function sample(style: FigmaTypeStyle, table: boolean) {
   const input: FigmaNode = table ? createMobileTableFixture() : {
     type: "TEXT", id: "label", name: "Label", absoluteBoundingBox: { x: 30, y: 20, width: 240, height: 40 },

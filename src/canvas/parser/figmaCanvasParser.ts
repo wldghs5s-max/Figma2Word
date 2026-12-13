@@ -21,7 +21,7 @@ import { isA4Ratio } from "../../pipeline/index.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { clipLine } from "../geometry/lineGeometry.js";
 import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
-import { composeModernHangul } from "../utils/scriptFonts.js";
+import { layoutText } from "../utils/scriptFonts.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
 import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
@@ -988,7 +988,7 @@ export class FigmaCanvasParser {
               const { paddingLeft: cpl = 0, paddingRight: cpr = 0, paddingTop: cpt = 0, paddingBottom: cpb = 0 } = child;
               const tNode = content[0];
               const fs = tNode.style?.fontSize || 12;
-              const tLen = composeModernHangul(tNode.characters || "").length;
+              const tLen = Array.from(layoutText(tNode.characters || "")).length;
               cw = measuredWidth ?? Math.min(
                 innerW,
                 Math.max(60, Math.round(tLen * fs * 0.8 + cpl + cpr + 12)),

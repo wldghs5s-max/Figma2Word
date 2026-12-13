@@ -1,4 +1,4 @@
-import { composeModernHangul } from "../utils/scriptFonts.js";
+import { layoutText } from "../utils/scriptFonts.js";
 import type { FigmaNode } from "../../parser/types.js";
 
 /** Coordinates alone can be anchors for siblings. Only a positioned
@@ -16,14 +16,15 @@ export function fixedSize(child: FigmaNode, axis: "x" | "y") {
 export function textHeightAtWidth(child: FigmaNode, width: number) {
   const fs = child.style?.fontSize || 12;
   const lh = child.style?.lineHeightPx || Math.round(fs * 1.4);
-  const chars = composeModernHangul(child.characters || "");
+  const chars = layoutText(child.characters || "");
   const explicitLines = chars.split(/\r\n|\r|\n/);
   const totalLines = explicitLines.reduce((sum, line) => {
     if (line.length === 0) return sum + 1;
     let lineW = 0;
-    for (let i = 0; i < line.length; i++) {
-      const code = line.charCodeAt(i);
+    for (const ch of line) {
+      const code = ch.codePointAt(0)!;
       if (
+        /\p{Extended_Pictographic}/u.test(ch) ||
         (code >= 0x1100 && code <= 0x11ff) ||
         (code >= 0x3130 && code <= 0x318f) ||
         (code >= 0xac00 && code <= 0xd7a3) ||

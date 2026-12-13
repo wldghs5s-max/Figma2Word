@@ -339,3 +339,19 @@ it.each([
   expect(text.height).toBe(expected);
   expect(next.y).toBe(text.y + text.height + 7 + 6);
 });
+
+it.each([
+  ["résumé".normalize("NFD"), "résumé", 47],
+  ["사전신청👩‍💼접수", "사전신청가접수", 98],
+  ["사전신청🇰🇷접수", "사전신청가접수", 98],
+] as const)("measures %s once in fixed and auto-sized frames", (characters, reference, width) => {
+  const layout = (text: string, auto: boolean) => {
+    const label: FigmaNode = { ...labels[0], characters: text, size: { x: width, y: 1 },
+      layoutSizingHorizontal: auto ? "FILL" : "FIXED", layoutSizingVertical: "HUG" };
+    const frame: FigmaNode = { id: "frame", name: "Label", type: "FRAME", layoutMode: "VERTICAL",
+      primaryAxisSizingMode: "AUTO", children: [label] };
+    return boxes({ layoutMode: "VERTICAL", children: [auto ? frame : label, labels[1]] });
+  };
+  for (const auto of [false, true]) expect(layout(characters, auto)).toEqual(layout(reference, auto));
+  expect(layout(characters, false)[0].height).toBe(24);
+});
