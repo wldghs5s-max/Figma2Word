@@ -694,3 +694,72 @@ it("avoids a heading-only start without moving a table off an empty first page",
   expect(await rows(paragraph("Prior"), paragraph("Later", 110.05))).toEqual([[20], [40]]);
   expect(await rows(paragraph("Prior"))).toEqual([[], [20, 40]]);
 });
+
+const longTableLabels = Array.from({ length: 8 }, (_, i) => "Line" + i);
+const longTableBreak = "</w:t><w:br/><w:t>";
+
+async function longRunningRow(content: string, first: number, even: number, caption = true, starter = false) {
+  const refs = reference("headerFirst", "first") + reference("headerEven", "even") + reference("header") + "<w:titlePg/>";
+  const keep = paragraph("Caption").replace("<w:pPr>", "<w:pPr><w:keepNext/>");
+  const table = '<w:tbl><w:tblGrid><w:gridCol w:w="5600"/></w:tblGrid>' +
+    "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>" + paragraph("Head") + "</w:tc></w:tr>" +
+    (starter ? "<w:tr><w:tc>" + paragraph("Starter") + "</w:tc></w:tr>" : "") +
+    "<w:tr><w:tc>" + content + "</w:tc></w:tr></w:tbl>";
+  const intro = starter ? "" : paragraph("Prior") + (caption ? keep : "");
+  const { pages, xml } = await convert(intro + table + section(refs), {
+    headerFirst: paragraph("First", 170 - first), headerEven: paragraph("Even", 170 - even),
+    header: paragraph("Later", 70),
+  }, true);
+  expect(xml.match(/Line\d/g)).toEqual(longTableLabels);
+  return pages.map(page => bodyOf(page).flatMap(e => e.tableData?.cells.flat().flatMap(c =>
+    c.textRuns.flatMap(r => r.text.match(/Line\d/g) ?? [])) ?? []));
+}
+
+it.each([false, true])("places a first slice with its caption and header (manual breaks %s)", async manual => {
+  const content = manual ? paragraph(longTableLabels.join(longTableBreak)) : longTableLabels.map(s => paragraph(s)).join("");
+  const items = await longRunningRow(content, 100, 80);
+  expect(items.map(row => row.length)).toEqual([2, 3, 3]);
+  expect(items.flat()).toEqual(longTableLabels);
+});
+
+it.each([-1, 0, 1])("keeps the initial two lines together at a %i twip page boundary", async delta => {
+  const lines = paragraph(longTableLabels.join(longTableBreak)).replace('w:widowControl w:val="0"', 'w:widowControl w:val="1"');
+  const items = await longRunningRow(lines, 100 + delta / 20, 120);
+  expect(items[0]).toEqual(delta < 0 ? [] : longTableLabels.slice(0, 2));
+  expect(items.flat()).toEqual(longTableLabels);
+});
+
+it("does not shorten an intact first paragraph to fit the space before a tall row", async () => {
+  const content = paragraph(longTableLabels.slice(0, 4).join(longTableBreak)) +
+    longTableLabels.slice(4).map(s => paragraph(s)).join("");
+  const items = await longRunningRow(content, 100, 120, false);
+  expect(items[0]).toEqual([]);
+  expect(items[1]).toEqual(longTableLabels.slice(0, 5));
+});
+
+it("keeps two headings with a split row after moving the caption to a taller sheet", async () => {
+  const refs = reference("headerFirst", "first") + reference("headerEven", "even") + reference("header") + "<w:titlePg/>";
+  const intro = paragraph("Prior") + paragraph("Caption").replace("<w:pPr>", "<w:pPr><w:keepNext/>").repeat(2);
+  const heading = "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>" + paragraph("Header") + "</w:tc></w:tr>";
+  const lines = paragraph(longTableLabels.join(longTableBreak)).replace('w:widowControl w:val="0"', 'w:widowControl w:val="1"');
+  const table = "<w:tbl>" + heading.repeat(2) + "<w:tr><w:tc>" + lines + "</w:tc></w:tr></w:tbl>";
+  const { pages } = await convert(intro + table + section(refs), {
+    headerFirst: paragraph("First", 30.05), headerEven: paragraph("Even", 10), header: paragraph("Later", 30),
+  }, true);
+  expect(pages.map(p => bodyOf(p).flatMap(e => e.tableData?.rowHeightsPt ?? []))).toEqual([
+    [], [20, 20, 80], [20, 20, 80],
+  ]);
+});
+
+it.each([false, true])("uses space below ordinary rows before a long cell (manual breaks %s)", async manual => {
+  const content = manual ? paragraph(longTableLabels.join(longTableBreak)) : longTableLabels.map(s => paragraph(s)).join("");
+  const items = await longRunningRow(content, 100, 80, false, true);
+  expect(items.map(row => row.length)).toEqual([3, 3, 2]);
+  expect(items.flat()).toEqual(longTableLabels);
+});
+
+it("does not start a tall row under an ordinary row with a single orphan line", async () => {
+  const lines = paragraph(longTableLabels.join(longTableBreak)).replace('w:widowControl w:val="0"', 'w:widowControl w:val="1"');
+  const items = await longRunningRow(lines, 60, 100, false, true);
+  expect(items.map(row => row.length)).toEqual([0, 4, 4]);
+});

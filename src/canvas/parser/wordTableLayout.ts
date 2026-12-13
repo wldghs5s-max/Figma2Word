@@ -189,11 +189,16 @@ interface RowSlice {
 /** The frame, header and shared margins have to fit again on each page.
  * Keep the original row untouched while testing how many later rows fit. */
 function sliceRow(
-  table: WordTableSource, row: number, available: number, standalone: number, cursors?: CellCursor[]
+  table: WordTableSource, row: number, available: number, standalone: number, cursors?: CellCursor[],
+  capacity = available
 ): RowSlice | undefined {
   if (row < table.headerRowCount || !table.splittableRows.has(row)) return;
   const { top, bottom } = table.rowMarginsPt[row];
   const room = available - top - bottom;
+  // A partial page is an optional start. Keep intact paragraphs and
+  // widow protection even when forcing a first line would make progress.
+  const partial = available < capacity - fitTolerancePt;
+  if (partial && room <= 0) return;
   // A later paragraph can occupy a sheet without the repeated heading.
   // Only veto the whole split if it cannot fit even on that sheet.
   const fullRoom = standalone - top - bottom;
@@ -214,7 +219,8 @@ function sliceRow(
     if (!cursors && parts.some(p => p.heightPt > fullRoom + fitTolerancePt && !p.takeLines)) return;
     original = Math.max(original, cell.heightPt);
     const cursor = cursors?.[i];
-    const fragment = cellFragment(parts, cursor, room, room, true);
+    const fragment = cellFragment(parts, cursor, room, capacity - top - bottom, !partial);
+    if (partial && !fragment.visible.length && parts.length) return;
     const copy = { ...cell };
     applyFragment(copy, cursor, fragment);
     cells.push(copy);
@@ -358,7 +364,7 @@ export type WordTableFragment = ReturnType<typeof measure> & { continuation: num
 
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
 export function* wordTableFragments(
-  table: WordTableSource, remaining: number | ((firstGroupHeight: number, nextMinimum: () => number) => number) = Infinity,
+  table: WordTableSource, remaining: number | ((required: (space: number, next: boolean) => number) => number) = Infinity,
   capacity: number | ((next: boolean) => number) = Infinity
 ) {
   const height = (next: boolean) => typeof capacity === "number" ? capacity : capacity(next);
@@ -385,7 +391,8 @@ export function* wordTableFragments(
     // Measure the next heading once before trying row cuts on that sheet.
     const headingRows = body > 0 && first >= body ? table.repeatHeader?.(header) : undefined;
     const headerMinimum = headingRows?.rowHeightsPt.reduce((a, b) => a + b, 0) ?? initialHeaderHeight;
-    const trialGroup = (page: number, low: number, repeat: number) => {
+    let splitStart: number | undefined;
+    const trialGroup = (page: number, low: number, repeat: number, space = page, append = false) => {
       let slice: RowSlice | undefined;
       const candidate = (last: number) => measure(table, start, groups[last].end, repeat, consumed, page, groups[first].continued, slice, headingRows);
       let best = candidate(low);
@@ -393,8 +400,12 @@ export function* wordTableFragments(
       if ((cursors || best.extent > page + fitTolerancePt) && group.end === group.start + 1) {
         // A row that fits on its own still takes precedence over a repeated header.
         const alone = repeat || low > first ? measure(table, group.start, group.end, 0, consumed, page, group.continued) : best;
-        if (cursors || alone.extent > page + fitTolerancePt) {
-          slice = sliceRow(table, group.start, best.lastRowRoom, alone.lastRowRoom, cursors);
+        if (cursors || group.start === splitStart || alone.extent > page + fitTolerancePt) {
+          const room = space === page ? best.lastRowRoom : best.lastRowRoom - (page - space);
+          // Previous body rows consume space only on this sheet. A paragraph
+          // that fits below the headings on a fresh sheet can wait for it.
+          const capacity = append ? alone.lastRowRoom - (repeat || !first ? headerMinimum : 0) : best.lastRowRoom;
+          slice = sliceRow(table, group.start, room, alone.lastRowRoom, cursors, capacity);
           if (slice) best = candidate(low);
         }
       }
@@ -434,6 +445,10 @@ export function* wordTableFragments(
     let part = prepare(page);
     let space = page;
     if (!newPage) {
+      // If we already needed a split under the original heading, moving
+      // that heading must not strand it on a taller page just because the
+      // data alone (without its heading) could fill the destination.
+      if (part.slice?.next && header && part.low === body) splitStart = part.slice.row;
       // The next sheet can fit a different heading/body group. Check it
       // before moving a caption, without keeping splits from a shorter sheet.
       const minimumFor = (target: number) => {
@@ -457,17 +472,33 @@ export function* wordTableFragments(
           minimumFor(initial);
         }
       }
-      space = typeof remaining === "number" ? remaining : remaining(minimum, () => minimumFor(height(true)));
+      // A full-page slice is an upper bound, not a minimum. Only try a
+      // shorter start for a row that already needs more than one sheet.
+      // Never commit a trial cursor while measuring a movable caption.
+      const startIn = (room: number) => {
+        if (!part.slice?.next || room >= part.best.extent - fitTolerancePt ||
+            groups[part.low].continued || table.cells[part.slice.row].some(cell => cell.rowSpan)) return part;
+        const shorter = trialGroup(page, part.low, part.repeat, room);
+        return shorter.slice?.next && shorter.best.extent <= room + fitTolerancePt ? shorter : part;
+      };
+      const required = (room: number, next: boolean) => {
+        minimumFor(next ? height(true) : initial);
+        if (!next && minimum > part.best.extent) return minimum;
+        return startIn(room).best.extent;
+      };
+      space = typeof remaining === "number" ? remaining : remaining(required);
       const current = height(false);
-      const required = current === initial ? minimum : minimumFor(current);
-      if (required > space + fitTolerancePt && space < current - fitTolerancePt) {
+      minimumFor(current);
+      const selected = startIn(space);
+      const needed = current === initial && minimum > part.best.extent ? minimum : selected.best.extent;
+      if (needed > space + fitTolerancePt && space < current - fitTolerancePt) {
         newPage = true;
         space = height(true);
         minimumFor(space);
-      }
+      } else part = selected;
     }
-    const { repeat, slice, candidate } = part;
-    let { low, best } = part;
+    const { repeat, candidate } = part;
+    let { low, best, slice } = part;
 
     // The unbordered heights bound the search. Avoid measuring every prefix of a long table.
     let high = low;
@@ -486,6 +517,18 @@ export function* wordTableFragments(
         best = trial;
       } else high = mid - 1;
       mid = Math.ceil((low + high) / 2);
+    }
+    // The whole-row search stops before an oversized row. Try its first
+    // slice in the remainder without advancing through a merge or replacing
+    // a previous slice on this same sheet.
+    const next = groups[low + 1];
+    if (next && !slice && !best.carryLastRow && !best.nextMerged.size && best.extent < space - fitTolerancePt &&
+        next.end === next.start + 1 && !next.continued && table.splittableRows.has(next.start) &&
+        !table.cells[next.start].some(cell => cell.rowSpan)) {
+      const extra = trialGroup(page, low + 1, repeat, space, true);
+      if (extra.slice?.next && extra.best.extent <= space + fitTolerancePt) {
+        ({ low, best, slice } = extra);
+      }
     }
     // Count both repeated rows and original heading rows visible here.
     // A long heading can itself continue onto the next sheet.

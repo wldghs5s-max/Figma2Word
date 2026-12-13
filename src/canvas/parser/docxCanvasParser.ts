@@ -2395,9 +2395,12 @@ export class DocxCanvasParser {
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
-        const remaining = (minimum: number, nextMinimum: () => number) => {
-          if (!kept) return bodyArea().bottom - flowCursorY;
-          ensureVerticalSpace(minimum, nextMinimum);
+        const remaining = (required: (room: number, next: boolean) => number) => {
+          const current = bodyArea().bottom - flowCursorY;
+          if (!kept) return current;
+          const caption = flowCursorY - kept.top;
+          const minimum = required(current, false);
+          ensureVerticalSpace(minimum, () => required(nextHeight() - caption, true));
           kept = undefined;
           // Subtracting a caption in twips can leave the first row a
           // fraction of a twip short even when the group fits exactly.
