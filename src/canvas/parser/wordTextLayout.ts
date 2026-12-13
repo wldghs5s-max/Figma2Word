@@ -694,13 +694,18 @@ export function wordBarePictureLines(
   }
   if (!rows.length || rows.length !== lines.length) return;
   const spacing = manualLineSpacing(rows).spacingPct;
+  // Independent hard lines can carry rounding across the entire paragraph.
+  // For soft wraps preserve the first inset used by the group fit.
+  const manualOnly = lines.every((line, i) => !i || line.start !== lines[i - 1].end);
   const spacingPct: number[] = [], gaps: number[] = [], before: number[] = [];
   let residual = 0;
   for (let i = 0; i < lines.length;) {
     let end = i + 1;
     while (end < lines.length && lines[end].start === lines[end - 1].end) end++;
     const wrap = end > i + 1 ? wrappedPictureSpacing(rows, i, end, mark.lineHeightPct ?? 120) : undefined;
-    before.push(residual);
+    const applied = manualOnly ? Math.round(residual * 100) / 100 : residual;
+    before.push(applied);
+    residual -= applied;
     const pct = wrap?.pct ?? spacing[i];
     const gap = wrap?.gapPt ?? 0;
     spacingPct.push(pct);
@@ -709,9 +714,8 @@ export function wordBarePictureLines(
     // At a manual break include the next line's inset. At a real
     // paragraph boundary stop at the line box edge; the next paragraph
     // supplies its own inset, if known.
-    residual = 0;
-    if (wrap || (i > 0 && end === rows.length)) {
-      residual = (rows[end]?.leading ?? 0) - rows[i].leading;
+    if (manualOnly || wrap || (i > 0 && end === rows.length)) {
+      residual += (rows[end]?.leading ?? 0) - rows[i].leading;
       for (let j = i; j < end; j++) {
         residual += rows[j].height - rows[j].em * pct / 100 - gap;
       }

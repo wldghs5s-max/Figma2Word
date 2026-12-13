@@ -836,3 +836,17 @@ it.each(["ts", "st", "ss"])("ends a wrapped %s group at the start of the followi
     expect(inset + pitch + next.before).toBeCloseTo(pair === "ss" ? 24 : 54, 2);
   }
 });
+
+it.each(["drawing", "vml"])("keeps %s picture pitch after repeated manual breaks", async kind => {
+  const row = wrappedPictures(Array(8).fill("t").join("|"), kind);
+  for (const { hwpxBuffer } of await paths("body", row, true, row)) {
+    const lines = await cellPictureSpacing(hwpxBuffer!);
+    expect(lines).toHaveLength(8);
+    let y = 0;
+    for (const [i, line] of lines.entries()) {
+      y += line.before;
+      expect(y).toBeCloseTo(26 * i, 2);
+      y += line.type === "PERCENT" ? 24 * line.value / 100 : 24 + line.value / 200;
+    }
+  }
+});
