@@ -690,6 +690,7 @@ function alignMergedRows(
     }
   }
   const replacement: BufferedPage["part"][] = [];
+  let movedFixedCut = false;
   // A cut through a merge uses the continuation row's own border, which
   // can be wider or narrower than either of the neighboring cuts.
   const bottomInset = (row: number) => {
@@ -746,6 +747,22 @@ function alignMergedRows(
       }
     }
     let end = lastCut(until);
+    // If the overlapping label has no legal cut, a fully fixed merge on
+    // the last sheet may still have spare leading rows. Its prefix limits
+    // above already reserve enough space for the whole paragraph below.
+    if (end === start && !existing && !growable && following?.part.end === limit &&
+        plan.singleRow(part.end).continued?.some(cell => tracked.has(cell) && cell.row + cell.rowSpan! < limit)) {
+      let row = part.end;
+      while (row < limit && table.fixedRows.has(row)) row++;
+      if (row === limit) {
+        deferred = table.cells[part.end].find(cell => cell.rowSpan === limit - part.end &&
+          tracked.has(cell) && table.splitParagraphs.get(cell)?.length === 1);
+        if (deferred) {
+          end = lastCut(limit - 1);
+          movedFixedCut = end > part.end;
+        }
+      }
+    }
     if (end === start) return;
     let next = candidate(end);
     // The optimistic body fit excludes the frame and repeated heading
@@ -798,7 +815,12 @@ function alignMergedRows(
     cursors = next.nextMerged;
     start = end;
   }
-  if (start === limit) return replacement;
+  if (start !== limit) return;
+  // The first cut may already have separated a pair in another column.
+  // Validate the whole fixed-height layout, including the earlier sheets.
+  if (movedFixedCut && replacement.some(part =>
+    part.pieces?.some(p => p.brokenLink || p.splitLine || p.overfull))) return;
+  return replacement;
 }
 
 /** A short strip at the start of a merge may hold only the first

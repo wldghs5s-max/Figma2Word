@@ -1077,7 +1077,14 @@ it.each([
 it.each([
   { rule: "atLeast", pitch: 18, repeat: 2 },
   { rule: "atLeast", pitch: 18.05, repeat: 0 },
-  { rule: "exact", pitch: 18, repeat: 2 },
+  // Five fixed rows can hold 108 pt after subtracting the two half rules.
+  { rule: "exact", pitch: 18, repeat: 2, move: 1 },
+  // Moving the first boundary would separate a different pair in the next column.
+  { rule: "exact", pitch: 18, repeat: 2, chain: true },
+  { rule: "exact", pitch: 18.05, repeat: 2 },
+  { rule: "exact", pitch: 20.5, repeat: 2, lines: 31, left: 21.9, move: 2 },
+  { rule: "exact", pitch: 20.55, repeat: 2, lines: 31, left: 21.9, move: 1 },
+  { rule: "exact", pitch: 21.25, repeat: 2, lines: 31, left: 21.9 },
   { rule: "atLeast", pitch: 18.3, repeat: 3, tail: 2, height: 10, header: 3 },
   { rule: "atLeast", pitch: 21.2, repeat: 2, lines: 31, left: 21.9 },
   { rule: "atLeast", pitch: 21.25, repeat: 0, lines: 31, left: 21.9 },
@@ -1088,8 +1095,9 @@ it.each([
   { rule: "atLeast", pitch: 22.05, repeat: 0, header: 1, tail: 0 },
   { rule: "atLeast", pitch: 29, repeat: 0, nextPage: true },
   { rule: "atLeast", pitch: 29.05, repeat: 2, split: true },
-])("reserves fixed rows after a merge ending with $rule and $pitch pt lines", async ({
-  rule, pitch, repeat, lines = 6, tail = 1, height = 22, header = 2, left = 20, nextPage = false, split = false,
+])("reserves fixed rows after a merge ending with $rule and $pitch pt lines, chain $chain", async ({
+  rule, pitch, repeat, lines = 6, tail = 1, height = 22, header = 2, left = 20, nextPage = false, split = false, move = 0,
+  chain = false,
 }) => {
   const room = 22 * (lines + header) + 2;
   const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
@@ -1106,9 +1114,10 @@ it.each([
       `<w:trHeight w:val="${20 * h}" w:hRule="${mode}"/></w:trPr>` +
       linkedCell("Left", i, 1, [first - 1, 1, first], i === 1 ? left : h - 2) +
       singleMidCell(i, start, labels, pitch, h - 2) +
+      (chain ? linkedCell("Chain", i, 1, Array(8).fill(1), 20, "", 7).replaceAll("<w:keepLines/>", "") : "") +
       "<w:tc>" + paragraph(run("Side" + i), "", h - 2) + "</w:tc></w:tr>";
   }).join("");
-  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, room, props)) {
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, chain ? 4 : 3, room, props)) {
     for (const frame of frames) {
       expect(frame.bounds.y + frame.bounds.height + 1).toBeLessThanOrEqual(30 + room + 0.001);
     }
@@ -1118,8 +1127,21 @@ it.each([
     }
     const body = tables.map(t => t.rowCount - (t.headerRowCount ?? 0));
     if (rule === "exact") {
-      expect(body).toEqual([6, 2, 6, 1]);
       expect(tables.every(t => t.rowHeightsPt?.every(h => h === 22))).toBe(true);
+      expect(tables.every(t => t.headerRowCount === header)).toBe(true);
+      expect(body).toEqual(move ? [first, first + move, lines - move, tail] : [lines, start - lines, lines, tail]);
+      if (chain) {
+        expect(tables.map(t => t.cells.slice(header).flat().filter(c => c.col === 2)
+          .map(c => c.textRuns.map(r => r.text).join("")).join(" ").match(/Chain[1-8]\b/g) ?? []))
+          .toEqual([["Chain1", "Chain2", "Chain3", "Chain4", "Chain5"], ["Chain6", "Chain7"], ["Chain8"], []]);
+      }
+      if (move) {
+        const mid = tables[2].cells[header].find(c => c.col === 1)!;
+        expect(mid.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels);
+        expect(mid.heightPt).toBeGreaterThanOrEqual(lines * pitch + 2);
+        expect(tables[1].cells[header][0].textRuns.map(r => r.text).join("").split("\n"))
+          .toEqual(Array.from({ length: first + 1 }, (_, i) => "Left" + (first + i)));
+      }
       continue;
     }
     if (split) {
