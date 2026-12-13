@@ -1363,3 +1363,18 @@ it("reads a numeric Arabic decimal separator and ignores invalid or commented se
     expect(result.xml).toContain('<hp:tab width="' + (valid ? 5400 : 3600) + '"');
   }
 });
+
+it.each(["body", "cell"])("retains an aligned tab in a justified %s paragraph", async where => {
+  const props = '<w:tabs><w:tab w:val="right" w:pos="1440" w:leader="dot"/></w:tabs><w:jc w:val="both"/>';
+  const p = paragraph("AB" + tabToken + "CD", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const { xml, canvasDocument } = await convert(body);
+  // The 72pt stop must leave room for two 12pt fields.
+  expect(xml).toContain('<hp:tab width="4800" leader="3" type="2"/>');
+  const zip = await new DocxCanvasRenderer().buildZip(canvasDocument);
+  const word = await zip.file("word/document.xml")!.async("string");
+  expect(word).toContain('<w:jc w:val="both"');
+  expect(word).toContain("<w:tab/>");
+});
