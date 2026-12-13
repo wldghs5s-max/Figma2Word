@@ -5,6 +5,7 @@ import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
 import { readLineHeightHint } from "../geometry/vmlLineHeight.js";
 import { tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
+import { readWordFontSize } from "../utils/wordFontSize.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -348,7 +349,7 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
   if (szMatch) {
     const szAttrs = parseXmlAttributes(szMatch[0]);
     if (szAttrs["w:val"]) {
-      const parsedSz = parseInt(szAttrs["w:val"], 10) / 2;
+      const parsedSz = readWordFontSize(szAttrs);
       if (!isNaN(parsedSz) && parsedSz > 0) fontSizePt = parsedSz;
     }
   }

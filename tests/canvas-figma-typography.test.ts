@@ -119,3 +119,47 @@ it("ignores an old Figma line height when the author splits the paragraph", asyn
   const split = await reimport(docx, xml => xml.replace(/(<w:txbxContent>\s*)(<w:p>[\s\S]*?<\/w:p>)/, "$1$2$2"));
   expect(split.map(p => p.line)).toEqual(["PERCENT 120", "PERCENT 120"]);
 });
+
+it.each([true, false])("keeps the Figma type size when unedited but adopts the live Word size (table=%s)", async table => {
+  const { docx, direct, via } = await render({ fontSize: 13, lineHeightPx: 14 }, table);
+  const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  const values = Array(table ? 9 : 1).fill(975);
+  expect(direct.map(c => c.size)).toEqual(values);
+  expect(via.map(c => c.size)).toEqual(values);
+  expect(xml).toContain('<w:sz w:val="20"');
+  const edited = await reimport(docx, xml => xml.replace(/(<w:sz(?:Cs)?\b[^>]*w:val=")20"/g, (_, prefix) => prefix + '33"'));
+  expect(edited.map(c => c.size)).toEqual(values.map(() => 1650));
+  for (const edit of [
+    (xml: string) => xml.replace(/ f2w:sizePt="[^"]*"/g, ""),
+    (xml: string) => xml.replace(/ f2w:sizePt="[^"]*"/g, ' f2w:sizePt="900"'),
+    (xml: string) => xml.replace(/ xmlns:f2w="[^"]*"/g, ' xmlns:f2w="urn:another-producer"'),
+  ]) {
+    const fallback = await reimport(docx, edit);
+    expect(fallback.map(c => c.size)).toEqual(values.map(() => 1000));
+  }
+});
+
+it("distinguishes adjacent sizes even across half-point rounding thresholds", async () => {
+  const pipeline = new CanvasPipeline();
+  const node = sample({}, false);
+  node.characters = "ABCD";
+  node.characterStyleOverrides = [1, 2, 3, 4];
+  node.styleOverrideTable = {
+    1: { fontSize: 8.249 }, 2: { fontSize: 8.25 }, 3: { fontSize: 8.36 }, 4: { fontSize: 8.5 },
+  };
+  const direct = await pipeline.convertFigma(node, { format: "both", scalePolicy: "1:1" });
+  const docx = await JSZip.loadAsync(direct.docxBuffer!);
+  const xml = await docx.file("word/document.xml")!.async("string");
+  const sizes = (await pipeline.convertDocxToHwpx(direct.docxBuffer!)).canvasDocument.pages[0]
+    .elements[0].textRuns!.map(r => Math.round(r.fontSizePt! * 100));
+  expect([...xml.matchAll(/<w:sz w:val="(\d+)"/g)].map(m => +m[1])).toEqual([16, 17, 17, 17]);
+  expect(sizes).toEqual([825, 825, 836, 850]);
+  expect(xml.match(/f2w:sizePt=/g)).toHaveLength(3);
+});
+
+it("leaves sizes exactly representable by Word free of extra markup", async () => {
+  const { docx, direct, via } = await render({ fontSize: 12 }, false);
+  const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(xml).not.toContain("f2w:");
+  expect(via).toEqual(direct);
+});

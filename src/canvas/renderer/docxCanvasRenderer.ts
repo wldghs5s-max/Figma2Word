@@ -6,6 +6,7 @@ import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { lineHeightSuffix } from "../geometry/vmlLineHeight.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
+import { fontSizeHint } from "../utils/wordFontSize.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import { inlineParagraphs, renderPageRuns, textFontSize } from "./inlineParagraphs.js";
 import {
@@ -77,7 +78,7 @@ const defaultHalfPoints = 20;
 
 function wordRunXml(
   run: CanvasTextRun, imageRelMap: Map<string, string>, nextDrawingId: () => number,
-  isTableCell = false, textScalePct = 100
+  isTableCell = false, textScalePct = 100, fromFigma = false
 ) {
   const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
   const fontAscii = escapeXml(ascii);
@@ -125,7 +126,7 @@ function wordRunXml(
   return `<w:r>
   <w:rPr>
     <w:rFonts w:ascii="${fontAscii}" w:hAnsi="${fontHighAnsi}" w:eastAsia="${fontEastAsia}" w:cs="${fontAscii}"/>
-    <w:sz w:val="${fontSizeHalfPt}"/>
+    <w:sz w:val="${fontSizeHalfPt}"${fromFigma && run.fontSizePt ? fontSizeHint(run.fontSizePt) : ""}/>
     <w:szCs w:val="${fontSizeHalfPt}"/>
     <w:color w:val="${colorHex}"/>
     ${letterSpacingXml}${kernXml}
@@ -1586,7 +1587,8 @@ export class DocxCanvasRenderer {
         isTableCell
       );
 
-      const renderRun = (run: CanvasTextRun) => wordRunXml(run, imageRelMap, nextDrawingId, isTableCell, textScalePct);
+      const renderRun = (run: CanvasTextRun) =>
+        wordRunXml(run, imageRelMap, nextDrawingId, isTableCell, textScalePct, !!elem.sourceNodeType);
 
       // Auto-fit height for pure text elements (or elements with auto-resize), fixed height for cards/buttons
       // For vertically centered elements (v-text-anchor:middle), keep fixed height so Word anchors to middle
