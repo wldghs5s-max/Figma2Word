@@ -587,6 +587,23 @@ it.each(["body", "table"])("uses the document tab interval after an exact hit an
   expect(section.match(/<hp:tab width="4800"/g)).toHaveLength(2);
 });
 
+it.each(["body", "table"])("keeps default tabs responsive to edits in the exported %s", async where => {
+  const p = paragraph("가나다라" + tabToken + "끝")
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const result = await convert(body, "", "", '<w:defaultTabStop w:val="720"/>');
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  const pkg = await JSZip.loadAsync(bytes);
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  expect(xml).toContain("가나다라");
+  pkg.file("word/document.xml", xml.replace("가나다라", "가"));
+  const edited = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const section = await (await JSZip.loadAsync(edited.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(section).toContain('<hp:tab width="2400"');
+  expect(xml).not.toContain("<w:tabs>");
+});
+
 it("uses a custom stop first and resumes the document grid after it", async () => {
   const props = '<w:tabs><w:tab w:val="left" w:pos="1060"/></w:tabs><w:ind w:left="160" w:firstLine="80"/>';
   const p = paragraph("가" + tabToken + "나" + tabToken + "다", 0, 0, props)

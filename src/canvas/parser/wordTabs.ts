@@ -82,7 +82,10 @@ export function measureLeftTabs(
       }
       if (next !== undefined) {
         run.text = " ";
-        run.tabStopPt = next;
+        // A plain document grid follows edited text. Pinning its measured
+        // stop in DOCX would skip earlier grid lines after a shorter edit.
+        // Keep explicit stops and shifted text-box origins on their own ruler.
+        run.tabStopPt = stops.positions.length || stops.leftPt ? next : undefined;
         run.listTabWidthPt = next - cursor;
         cursor = next;
         continue;
