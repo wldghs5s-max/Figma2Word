@@ -440,6 +440,9 @@ it.each([
 });
 
 it.each([
+  { rows: 11, spare: 1, group: [2, 2, 2, 4], room: 100, rule: "<w:keepLines/>", expected: [5, 2, 4] },
+  { rows: 17, spare: 2, group: [2, 3, 5, 5], room: 160, rule: "<w:keepLines/>", expected: [7, 5, 5] },
+  { rows: 69, spare: 1, group: [16, 17, 17, 18], room: 697.9, rule: "<w:keepLines/>", expected: [34, 17, 18] },
   { rows: 7, spare: 1, group: 3, room: 100, rule: "<w:keepLines/>", expected: [4, 3] },
   { rows: 8, spare: 2, group: 3, room: 100, rule: "<w:keepLines/>", expected: [5, 3] },
   { rows: 17, spare: 1, group: 4, room: 220, rule: "<w:keepLines/>", expected: [9, 8] },
@@ -455,8 +458,14 @@ it.each([
   rows, group, room, rule, expected, spare = 0,
 }) => {
   const labels = Array.from({ length: rows - spare }, (_, i) => "Label" + i);
-  const content = Array.from({ length: labels.length / group }, (_, i) =>
-    paragraph(run(labels.slice(i * group, (i + 1) * group).join("</w:t><w:br/><w:t>")), rule)).join("");
+  const groups = Array.isArray(group) ? group : Array.from({ length: labels.length / group }, () => group);
+  let start = 0;
+  const content = groups.map(size => {
+    const lines = labels.slice(start, start + size);
+    start += size;
+    return paragraph(run(lines.join("</w:t><w:br/><w:t>")), rule);
+  }).join("");
+  expect(start).toBe(labels.length);
   const sides = Array.from({ length: rows }, (_, i) => "Right" + i);
   const body = sides.map((s, i) =>
     '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
@@ -466,11 +475,14 @@ it.each([
     expect(tables.map(t => t.rowCount)).toEqual(expected);
     expect(xml.match(/Label\d+/g)).toEqual(labels);
     expect(xml.match(/Right\d+/g)).toEqual(sides);
+    let first = 0;
     for (const [page, t] of tables.entries()) {
       const cell = t.cells[0][0];
       expect(cell.rowSpan ?? 1).toBe(t.rowCount);
       expect(cell.heightPt).toBe(t.rowCount * 20);
-      expect(cell.textRuns.map(r => r.text).join("").split("\n")).toHaveLength(t.rowCount - (page ? 0 : spare));
+      const last = first + t.rowCount - (page ? 0 : spare);
+      expect(cell.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels.slice(first, last));
+      first = last;
     }
   }
 });

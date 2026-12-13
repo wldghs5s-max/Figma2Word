@@ -488,6 +488,8 @@ function alignFixedRows(
     largest.set(source, Math.max(largest.get(source) ?? 0, room));
   }
   const spare = new Map<CanvasTableCell, number>();
+  const spent = new Map<CanvasTableCell, number>();
+  const limits = new Map<number, { cell: CanvasTableCell; maxSpent: number }[]>();
   const blocked = new Set<number>();
   for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
     if (!table.fixedRows.has(r)) return;
@@ -508,7 +510,17 @@ function alignFixedRows(
         // Any extra space can sit before or after a cut. Find the first
         // paragraph boundary whose suffix still fits below this row.
         while (i < parts.length && text + slack < rows - fitTolerancePt) text += parts[i++].heightPt;
-        if (text <= rows + fitTolerancePt) continue;
+        if (text <= rows + fitTolerancePt) {
+          // A cut that works at the start may no longer fit after earlier
+          // sheets have left some of the merge empty. Record only cuts
+          // whose paragraph prefix needs part of that remaining space.
+          if (rows - text < slack - fitTolerancePt) {
+            const list = limits.get(end) ?? [];
+            list.push({ cell, maxSpent: rows - text });
+            limits.set(end, list);
+          }
+          continue;
+        }
         // A paragraph taller than every original slot already needs line
         // cuts. Let measure check just the selected cut with its real cursor
         // and widow rules, without laying out every possible row prefix.
@@ -528,13 +540,17 @@ function alignFixedRows(
     while (end < part.end && table.rowHeightsPt[end] <= free + fitTolerancePt) {
       free -= table.rowHeightsPt[end++];
     }
-    while (end > start && blocked.has(end)) end--;
+    while (end > start && (blocked.has(end) ||
+      limits.get(end)?.some(({ cell, maxSpent }) => (spent.get(cell) ?? 0) > maxSpent + fitTolerancePt))) end--;
     if (end <= Math.max(start, table.headerRowCount)) return;
     const next = measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
       undefined, headingRows, tracked);
-    if (next.extent > space + fitTolerancePt || next.carryLastRow ||
-        next.pieces?.some(p => p.widow || p.overfull ||
-          p.room - p.used > (spare.get(p.source) ?? 0) + fitTolerancePt)) return;
+    if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
+    for (const p of next.pieces ?? []) {
+      const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used);
+      if (p.widow || p.overfull || empty > (spare.get(p.source) ?? 0) + fitTolerancePt) return;
+      spent.set(p.source, empty);
+    }
     replacement.push({ ...next, newPage: part.newPage, continuation: 0 });
     cursors = next.nextMerged;
     start = end;
