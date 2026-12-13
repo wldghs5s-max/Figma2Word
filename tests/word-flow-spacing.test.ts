@@ -830,6 +830,24 @@ it.each(["body", "cell"])("uses a hanging label stop and a second centered tab t
   }
 });
 
+it.each([["center", 237], ["right", 239]] as const)(
+  "preserves the %s alignment anchor at %ipt after rounding the textbox allowance", async (align, width) => {
+    const props = '<w:jc w:val="' + align + '"/><w:ind w:right="' + (360 - width) * 20 + '"/>';
+    const { canvasDocument, xml } = await convert(paragraph("OK", 0, 0, props, 20));
+    const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+    const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+    const saved = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    const anchor = (s: string) => {
+      const box = s.match(/<hp:rect\b[\s\S]*?<\/hp:rect>/)![0];
+      const x = Number(box.match(/horzOffset="(\d+)"/)![1]);
+      const w = Number(box.match(/<hp:sz width="(\d+)"/)![1]);
+      return x + (align === "right" ? w : w / 2);
+    };
+    expect(anchor(xml)).toBe(3000 + (align === "right" ? 100 : 50) * width);
+    expect(anchor(saved)).toBe(anchor(xml));
+  }
+);
+
 it("wraps before a tab when only the first line has insufficient width", async () => {
   const props = '<w:tabs><w:tab w:val="left" w:pos="1640"/></w:tabs>' +
     '<w:ind w:left="360" w:firstLine="250" w:right="4580"/>';

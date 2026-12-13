@@ -1029,6 +1029,12 @@ export class DocxCanvasRenderer {
         elem.paragraphAlign === "center" ? 2 * Math.min(left, right) : right;
       buffer = Math.max(0, Math.min(buffer, room));
     }
+    // HWPX rounds the box origin and width separately to hundredths of a
+    // point. Give each side a whole unit so their shared anchor survives.
+    if (buffer > 0 && (flowParagraph || elem.wordStory)) {
+      if (elem.paragraphAlign === "center") buffer = Math.floor(buffer * 50) / 50;
+      if (elem.paragraphAlign === "right") buffer = Math.floor(buffer * 100) / 100;
+    }
     // Body layout absorbs the left indent into the box. Restore it inside
     // the paragraph so the default Word grid still starts at the margin.
     // Reimported boxes and table cells already have a paragraph inset.

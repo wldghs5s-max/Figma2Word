@@ -446,8 +446,17 @@ function fitsInlineLines(xml: string, style: PartialParagraphStyle): boolean {
   return true;
 }
 
-function hasManualLines(xml: string) {
-  return /<w:(?:br|cr)\b|<w:t\b[^>]*>[^<]*[\r\n]/.test(xml);
+/** Oversized pictures stay separate, but paragraph indents and tab stops
+ * still apply across the whole line in the body, header and footer. */
+function inlineParagraphLayout(xml: string, style: PartialParagraphStyle, inline: boolean, label?: WordListLabel) {
+  const anchored = /<wp:anchor\b|<w:pict\b/.test(xml);
+  const fits = inline && fitsInlineLines(xml, style);
+  const indented = !!(style.leftTwips || style.rightTwips || style.firstLineTwips);
+  const separatePictures = inline && !fits && !anchored && !label &&
+    (/<w:tab\s*\/?>/.test(xml) ? !!leftTabStops(style) : indented);
+  const reflow = fits || separatePictures;
+  const splitLines = reflow && /<w:(?:br|cr)\b|<w:t\b[^>]*>[^<]*[\r\n]/.test(xml);
+  return { anchored, reflow, separatePictures, splitLines };
 }
 
 function paragraphMark(pXml: string) {
@@ -1746,15 +1755,9 @@ export class DocxCanvasParser {
           let partIdx = 0;
           const nextPartId = () => `inline_${bIdx}_${segIdx}_${partIdx++}`;
 
-          const fits = !hasInlineVml && fitsInlineLines(pStr, pStyle);
-          const anchored = /<wp:anchor\b|<w:pict\b/.test(pStr);
-          // Oversized pictures need separate objects, but each tab still
-          // measures all the text and pictures on its hard line.
-          const separatePictures = !fits && !hasInlineVml && !anchored && !listLabel &&
-            /<w:tab\s*\/?>/.test(pStr) && !!leftTabStops(pStyle);
-          const splitLines = (fits || separatePictures) && hasManualLines(pStr);
+          const { anchored, reflow, separatePictures, splitLines } = inlineParagraphLayout(pStr, pStyle, !hasInlineVml, listLabel);
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
-          const pending: InlineRow[] | undefined = (fits || separatePictures) && !anchored ? [] : undefined;
+          const pending: InlineRow[] | undefined = reflow && !anchored ? [] : undefined;
           if (!pending) kept = undefined;
           const initialIndent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
           let indent = initialIndent;
@@ -2748,18 +2751,18 @@ export class DocxCanvasParser {
       }
       if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
       let row: CanvasElement[] = [];
-      const fits = inline && fitsInlineLines(block.xml, style);
-      const splitLines = fits && hasManualLines(block.xml);
-      const initialIndent = fits ? wordIndent(style, label, width) : undefined;
+      const { anchored, reflow, separatePictures, splitLines } = inlineParagraphLayout(block.xml, style, inline, label);
+      const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
-      const tabTokens = fits && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
-      const fixedRows: InlineRow[] | undefined = splitLines && tabTokens && !label && style.lineHeightRule === "exact" &&
-        !/<wp:anchor\b|<w:pict\b/.test(block.xml) ? [] : undefined;
+      const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
+      const fixedRows: InlineRow[] | undefined = splitLines && tabTokens && !label && !anchored &&
+        !separatePictures && style.lineHeightRule === "exact" ? [] : undefined;
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
         const rows = [...measureInlineRows(row, margin.left, width, style, {
-          id: `${kind}_${i}_${line++}`, indent, reflow: fits, manual: splitLines, emptyHeight, tabTokens,
+          id: separatePictures ? undefined : `${kind}_${i}_${line++}`, indent, reflow, manual: splitLines,
+          emptyHeight, tabTokens, separatePictures,
         })];
         setPageSpacing(rows, 0, rows.length);
         for (const measured of rows) {
@@ -2774,7 +2777,7 @@ export class DocxCanvasParser {
         indent = continuedIndent(indent);
         row = [];
       };
-      for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines, fits, indent?.firstLinePt, tabTokens)) {
+      for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines, reflow, indent?.firstLinePt, tabTokens)) {
         if (part.kind === "drawing") {
           const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles, part.inlinePictureStyle);
           if (part.xml.includes("<wp:inline")) row.push(...pictures);

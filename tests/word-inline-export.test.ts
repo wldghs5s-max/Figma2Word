@@ -1766,6 +1766,65 @@ it.each([12, 15])("preserves Word compatibility mode %i for body wrapping only",
   expect(await read()).not.toContain("compatibilityMode");
 });
 
+it.each([
+  ["header", "pre", 40], ["header", "follow", 20], ["header", "single", 20],
+  ["footer", "pre", 438], ["footer", "follow", 418], ["footer", "single", 438],
+] as const)("measures tabs beside an independent tall %s picture (%s)", async (kind, mode, top) => {
+  const zip = await JSZip.loadAsync(await makeInlineStoryReport());
+  const name = "word/" + kind + "1.xml";
+  const original = await zip.file(name)!.async("string");
+  const icon = original.match(/<w:drawing>[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="228600"').replaceAll('cy="152400"', 'cy="279400"');
+  const imageLine = "<w:t>AB</w:t><w:tab/>" + icon;
+  const textLine = "<w:tab/><w:t>XYZ</w:t>";
+  const content = mode === "pre" ? textLine + "<w:br/>" + imageLine :
+    mode === "follow" ? imageLine + "<w:cr/>" + textLine : imageLine;
+  const p = '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="2000" w:leader="dot"/></w:tabs>' +
+    '<w:spacing w:line="400" w:lineRule="exact"/><w:ind w:left="240" w:firstLine="120"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>' + content + '</w:r></w:p>';
+  zip.file(name, original.replace(/<w:p>[\s\S]*?<\/w:p>/, p));
+  const { direct, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    const pictures = doc.pages[0].elements.filter(e => e.type === "image" && e.bounds.height === 22);
+    expect(pictures).toHaveLength(1);
+    // The right edge meets the 100pt stop measured from a 30pt page margin.
+    expect(pictures[0].bounds).toEqual({ x: 112, y: top, width: 18, height: 22 });
+    expect(pictures[0].inlineRow).toBeUndefined();
+  }
+  for (const bytes of hwpx) {
+    const xml = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+    const tabs = Array.from(xml.matchAll(/<hp:tab width="(\d+)" leader="3" type="2"/g), m => Number(m[1]));
+    expect(tabs).toEqual(mode === "pre" ? [6400, 5800] : mode === "follow" ? [5200, 7000] : [5200]);
+  }
+});
+
+it.each([
+  ["body", "left", true, 54], ["body", "right", false, 352],
+  ["header", "center", false, 206], ["header", "left", true, 54],
+  ["footer", "center", true, 203], ["footer", "left", false, 60],
+] as const)("keeps the %s indent beside an oversized %s picture (break first=%s)", async (kind, align, pre, x) => {
+  const zip = await JSZip.loadAsync(await makeInlineStoryReport());
+  const name = kind === "body" ? "word/document.xml" : "word/" + kind + "1.xml";
+  const original = await zip.file(name)!.async("string");
+  const icon = original.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="228600"').replaceAll('cy="152400"', 'cy="279400"');
+  const imageLine = "<w:t>AB</w:t>" + icon;
+  const textLine = "<w:t>XYZ</w:t>";
+  const p = '<w:p><w:pPr><w:jc w:val="' + align + '"/><w:spacing w:line="400" w:lineRule="exact"/>' +
+    '<w:ind w:left="240" w:right="400" w:firstLine="120"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>' +
+    (pre ? textLine + "<w:br/>" + imageLine : imageLine + "<w:br/>" + textLine) + '</w:r></w:p>';
+  zip.file(name, kind === "body" ? original.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + p + "<w:sectPr>") :
+    original.replace(/<w:p>[\s\S]*?<\/w:p>/, p));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  // Text and image occupy 12 + 18pt. The right boundary is 370pt on both lines.
+  for (const doc of [direct, via]) {
+    const picture = doc.pages[0].elements.find(e => e.type === "image" && e.bounds.height === 22)!;
+    expect(picture.bounds.x).toBe(x);
+    expect(picture.inlineRow).toBeUndefined();
+  }
+});
+
 it.each(["header", "footer"])("keeps each fixed tab ruler with its own manual break in the %s", async kind => {
   const zip = await JSZip.loadAsync(await makeInlineStoryReport());
   const name = "word/" + kind + "1.xml";
