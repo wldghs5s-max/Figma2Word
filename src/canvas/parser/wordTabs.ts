@@ -66,14 +66,22 @@ export function measureLeftTabs(
     runs = runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" + r.text } : r);
   }
   let cursor = stops.firstLinePt;
+  let carry: CanvasTextRun[] = [];
+  let from = 0;
   for (const [index, run] of runs.entries()) {
     if (tabs.has(index)) {
-      // A soft wrap starts a new tab ruler just like a manual break.
-      if (width && width > 0 && cursor > width) {
-        const prefix = runs.slice(0, index);
-        const firstWidth = Math.max(1, width - stops.firstLinePt);
-        const last = wordTextLines(prefix, width, firstWidth, splitHangul).at(-1)!;
-        cursor = (last.start ? 0 : stops.firstLinePt) + wordTextWidth(wordRunSlicer(prefix)(last.start, last.end));
+      // Tabs alone never start a new line. Once a wrap is confirmed,
+      // only its last line can affect a later tab in this paragraph.
+      if (width && width > 0 && cursor > width && !tabs.has(index - 1)) {
+        const prefix = carry.concat(runs.slice(from, index));
+        const inset = from ? 0 : stops.firstLinePt;
+        const last = wordTextLines(prefix, width, Math.max(1, width - inset), splitHangul).at(-1)!;
+        const line = wordRunSlicer(prefix)(last.start, last.end);
+        cursor = (last.start ? 0 : inset) + wordTextWidth(line);
+        if (last.start) {
+          carry = line;
+          from = index;
+        }
       }
       const explicit = stops.positions.find(pt => pt > cursor + 1e-6);
       let next = explicit;

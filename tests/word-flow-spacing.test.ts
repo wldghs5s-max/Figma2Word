@@ -3,6 +3,8 @@ import {
   makeInlineWrapReport, makeListIndentReport, makeMixedIndentReport, makeWordFlowReport, makeWrappedHeaderReport,
 } from "./fixtures/generalization/wordFlowReport.js";
 import JSZip from "jszip";
+import { measureLeftTabs } from "../src/canvas/parser/wordTabs.js";
+import type { CanvasTextRun } from "../src/canvas/types.js";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
@@ -570,6 +572,23 @@ it("recognizes a left tab after a label in merged and separate Word runs", async
 const leftStops = '<w:tabs><w:tab w:val="left" w:pos="2880"/><w:tab w:pos="1440" w:val="left"/></w:tabs>';
 const tabFont = '<w:rFonts w:ascii="Arial" w:eastAsia="맑은 고딕"/>';
 const tabToken = "</w:t><w:tab/><w:t>";
+
+it.each(["", "가나"])("does not rescan completed lines for successive tabs separated by %j", separator => {
+  // Count visits rather than timing a machine-dependent performance threshold.
+  let reads = 0;
+  const runs: CanvasTextRun[] = [{ get text() { reads++; return "Start"; }, fontFamily: "Courier New" }];
+  const tabs = new Set<number>();
+  for (let i = 0; i < 128; i++) {
+    if (i && separator) runs.push({ text: separator, fontSizePt: 12, fontFamily: "맑은 고딕" });
+    tabs.add(runs.length);
+    runs.push({ text: "    " });
+  }
+  measureLeftTabs(runs, tabs, { positions: [], intervalPt: 36, leftPt: 0, firstLinePt: 0 }, 60);
+  const widths = [...tabs].map(i => runs[i].listTabWidthPt);
+  expect(widths[0]).toBeCloseTo(36 - 5 * 10 * 1229 / 2048);
+  expect(widths.slice(1)).toEqual(Array(127).fill(separator ? 12 : 36));
+  expect(reads).toBeLessThan(40);
+});
 
 it.each(["body", "table"])("uses the 36pt Word grid when the tab interval is omitted in the %s", async where => {
   const p = paragraph("가나다" + tabToken + tabToken + "끝")

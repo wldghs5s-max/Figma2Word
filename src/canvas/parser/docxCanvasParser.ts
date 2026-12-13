@@ -2545,13 +2545,12 @@ export class DocxCanvasParser {
       const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|tab|noBreakHyphen|softHyphen)\b[^>]*>/g;
       let text = "";
       let tokenMatch: RegExpExecArray | null;
-      let hasContent = false;
+      let style: ReturnType<typeof wordRunStyle> | undefined;
       while ((tokenMatch = tokenRegex.exec(rXml)) !== null) {
-        hasContent = true;
         if (tokenMatch[1] !== undefined) {
           const field = tokenMatch[0].match(/^<w:t f2wPageField="(\d+)">/);
           if (field) {
-            const style = wordRunStyle(rXml, paragraphStyle, styleSheet);
+            style ??= wordRunStyle(rXml, paragraphStyle, styleSheet);
             if (text) out.push({ text, ...style });
             out.push(bodyFieldRun({ text: tokenMatch[1], ...style }, Number(field[1])));
             text = "";
@@ -2564,7 +2563,7 @@ export class DocxCanvasParser {
           text += "\u00ad";
         } else if (tokenMatch[0].startsWith("<w:tab")) {
           if (tabs) {
-            const style = wordRunStyle(rXml, paragraphStyle, styleSheet);
+            style ??= wordRunStyle(rXml, paragraphStyle, styleSheet);
             if (text) out.push({ text, ...style });
             tabs.add(out.length);
             const token = { text: tabSpaces, ...style };
@@ -2580,9 +2579,7 @@ export class DocxCanvasParser {
         }
       }
 
-      if (!hasContent || text.length === 0) continue;
-
-      out.push({ text, ...wordRunStyle(rXml, paragraphStyle, styleSheet) });
+      if (text) out.push({ text, ...(style ?? wordRunStyle(rXml, paragraphStyle, styleSheet)) });
     }
 
     if (!tabTokens && tabs?.size && stops) measureLeftTabs(out, tabs, stops, width, breakHangulWords(paragraphStyle, out));
