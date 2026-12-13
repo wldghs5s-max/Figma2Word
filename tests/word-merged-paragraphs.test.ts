@@ -621,3 +621,45 @@ it("accounts for space spent deferring a linked group before choosing the next s
 it("retains the row cuts for an unprotected link that fits without clipping", async () => {
   await checkLinkedRows(5, [5, 2], [{ sizes: [3, 2, 2], links: [1], canSplit: true }], [[5, 2]]);
 });
+
+it.each([
+  { pages: 2, marked: "all", linked: false, counts: [4, 4] },
+  { pages: 2, marked: "all", linked: true, counts: [4, 4] },
+  { pages: 2, marked: "5", linked: false, counts: [4, 4] },
+  { pages: 2, marked: "4", linked: true, counts: [5, 3] },
+  { pages: 3, marked: "all", linked: true, counts: [4, 4, 4] },
+  { pages: 3, marked: "9", linked: false, counts: [5, 3, 4] },
+  { pages: 3, marked: "5,9", linked: false, counts: [4, 4, 4] },
+  { pages: 4, marked: "all", linked: false, counts: [4, 4, 4, 4] },
+])("reserves the visible merge margins on $pages sheets ($marked, linked $linked)", async ({
+  pages, marked, linked, counts,
+}) => {
+  const labels = Array.from({ length: pages * 3 }, (_, i) => "Label" + i);
+  const block = (lines: string[], keepNext = false) => paragraph(run(lines.join("</w:t><w:br/><w:t>")),
+    (keepNext ? "<w:keepNext/>" : "") + "<w:keepLines/>");
+  const content = Array.from({ length: pages }, (_, i) => {
+    const lines = labels.slice(i * 3, i * 3 + 3);
+    return linked && i ? block(lines.slice(0, 1), true) + block(lines.slice(1)) : block(lines);
+  }).join("");
+  const top = (i: number) => marked === "all" || marked.split(",").includes(String(i)) ? 5 : 0;
+  const bottom = marked === "all" ? 5 : 0;
+  const neighbors = Array.from({ length: pages * 4 }, (_, i) => "Row" + i);
+  const rows = neighbors.map((id, i) =>
+    '<w:tr><w:trPr><w:trHeight w:val="' + (20 - bottom) * 20 + '" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') +
+    '<w:tcMar><w:top w:type="dxa" w:w="' + top(i) * 20 + '"/><w:bottom w:type="dxa" w:w="' + bottom * 20 +
+    '"/></w:tcMar></w:tcPr>' + (i ? "<w:p/>" : content) +
+    "</w:tc><w:tc>" + paragraph(run(id), "", 10) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, 100)) {
+    expect(tables.map(t => t.rowCount)).toEqual(counts);
+    expect(xml.match(/Label\d+/g)).toEqual(labels);
+    expect(xml.match(/Row\d+/g)).toEqual(neighbors);
+    let first = 0;
+    for (const [i, t] of tables.entries()) {
+      const cell = t.cells[0][0];
+      expect(cell.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels.slice(i * 3, i * 3 + 3));
+      expect(cell.heightPt - top(first) - bottom).toBeGreaterThanOrEqual(60);
+      first += t.rowCount;
+    }
+  }
+});

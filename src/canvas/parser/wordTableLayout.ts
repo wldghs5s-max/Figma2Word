@@ -486,6 +486,51 @@ interface BufferedPage {
   headingRows?: RepeatedHeader;
 }
 
+/** The first and last rows of each piece contribute padding. Work
+ * backwards to find how much text must already have been placed at
+ * each row, even if every future sheet has the largest body height. */
+function paddedMergePrefixes(
+  table: WordTableSource, start: number, span: number, parts: MeasuredCellParagraph[], room: number, body: number
+) {
+  const offsets = [0];
+  for (let r = start; r < start + span; r++) offsets.push(offsets[offsets.length - 1] + table.rowHeightsPt[r]);
+  const breaks = [0];
+  let height = 0;
+  let groupEnd = 0;
+  for (const part of parts) {
+    // For a label requiring internal line cuts, use the measured line
+    // path instead of treating a partial paragraph as a whole one.
+    if (part.takeLines && !part.keepLines && part.heightPt > room + fitTolerancePt) return;
+    if (part.keepHeightPt && part.keepHeightPt <= room + fitTolerancePt) groupEnd = height + part.keepHeightPt;
+    height += part.heightPt;
+    if (height >= groupEnd - fitTolerancePt) breaks.push(height);
+  }
+  const needed = new Array<number>(span + 1);
+  needed[span] = height;
+  const candidates: { end: number; cost: number }[] = [];
+  let first = 0;
+  for (let i = span - 1; i > 0; i--) {
+    // Each possible end needs its suffix plus the bottom margin. The
+    // top margin depends only on i. A sliding minimum visits each end
+    // once, without trying every pair of physical rows.
+    const end = i + 1;
+    const cost = needed[end] - offsets[end] + table.rowMarginsPt[start + i].bottom;
+    while (candidates.length > first && candidates[candidates.length - 1].cost >= cost) candidates.pop();
+    candidates.push({ end, cost });
+    while (first < candidates.length && offsets[candidates[first].end] - offsets[i] > body + fitTolerancePt) first++;
+    const min = offsets[i] + table.rowMarginsPt[start + i].top + (candidates[first]?.cost ?? Infinity);
+    let low = 0;
+    let high = breaks.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (breaks[mid] < min - fitTolerancePt) low = mid + 1;
+      else high = mid;
+    }
+    needed[i] = breaks[low] ?? Infinity;
+  }
+  return needed;
+}
+
 /** A protected paragraph can prevent line-level recovery. Intersect the
  * allowed row boundaries across fixed columns, then verify a complete
  * replacement on the original sheets. */
@@ -502,8 +547,15 @@ function alignFixedRows(
   for (const { part } of frames) for (const { source, room } of part.pieces ?? []) {
     largest.set(source, Math.max(largest.get(source) ?? 0, room));
   }
+  let maxBody = 0;
+  for (let { part, space, repeat, headingRows } of frames) {
+    for (let r = 0; r < repeat; r++) space -= headingRows?.rowHeightsPt[r] ?? table.rowHeightsPt[r];
+    for (let r = part.start; r < table.headerRowCount; r++) space -= table.rowHeightsPt[r];
+    maxBody = Math.max(maxBody, space);
+  }
   const spare = new Map<CanvasTableCell, number>();
   const spent = new Map<CanvasTableCell, number>();
+  const paddedCells = new Set<CanvasTableCell>();
   const limits = new Map<number, { cell: CanvasTableCell; maxSpent: number }[]>();
   const blocked = new Set<number>();
   for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
@@ -514,33 +566,48 @@ function alignFixedRows(
       if (!parts) return;
       const capacity = largest.get(cell) ?? 0;
       let height = 0;
-      for (let j = r; j < r + cell.rowSpan; j++) height += table.rowHeightsPt[j];
-      const slack = height - parts.reduce((sum, p) => sum + p.heightPt, 0);
+      let padded = false;
+      const stop = r + cell.rowSpan;
+      for (let j = r; j < stop; j++) {
+        height += table.rowHeightsPt[j];
+        const margin = table.rowMarginsPt[j];
+        if (margin.top || margin.bottom) padded = true;
+      }
+      const needed = padded ? paddedMergePrefixes(table, r, cell.rowSpan, parts, capacity, maxBody) : undefined;
+      if (needed) paddedCells.add(cell);
+      const top = needed ? table.rowMarginsPt[r].top : 0;
+      const bottom = needed ? table.rowMarginsPt[stop - 1].bottom : 0;
+      const slack = height - top - bottom - parts.reduce((sum, p) => sum + p.heightPt, 0);
       if (slack < -fitTolerancePt) return;
       spare.set(cell, Math.max(0, slack));
       let i = 0;
       let text = 0;
       let groupEnd = 0;
       let rows = 0;
-      for (let end = r + 1; end <= r + cell.rowSpan; end++) {
+      for (let end = r + 1; end < stop; end++) {
         rows += table.rowHeightsPt[end - 1];
+        const prefix = rows - top - (needed ? table.rowMarginsPt[end - 1].bottom : 0);
         // Find the first boundary whose suffix fits below this row.
         // A linked group that fits a slot counts as a single paragraph.
         // Larger groups still permit ordinary paragraph cuts.
-        while (i < parts.length && (text + slack < rows - fitTolerancePt || text < groupEnd - fitTolerancePt)) {
-          const part = parts[i++];
-          if (part.keepHeightPt && part.keepHeightPt <= capacity + fitTolerancePt) {
-            groupEnd = text + part.keepHeightPt;
+        if (needed) {
+          text = needed[end - r];
+        } else {
+          while (i < parts.length && (text + slack < rows - fitTolerancePt || text < groupEnd - fitTolerancePt)) {
+            const part = parts[i++];
+            if (part.keepHeightPt && part.keepHeightPt <= capacity + fitTolerancePt) {
+              groupEnd = text + part.keepHeightPt;
+            }
+            text += part.heightPt;
           }
-          text += part.heightPt;
         }
-        if (text <= rows + fitTolerancePt) {
+        if (text <= prefix + fitTolerancePt) {
           // A cut that works at the start may no longer fit after earlier
           // sheets have left some of the merge empty. Record only cuts
           // whose paragraph prefix needs part of that remaining space.
-          if (rows - text < slack - fitTolerancePt) {
+          if (prefix - text < slack - fitTolerancePt) {
             const list = limits.get(end) ?? [];
-            list.push({ cell, maxSpent: rows - text });
+            list.push({ cell, maxSpent: prefix - text });
             limits.set(end, list);
           }
           continue;
@@ -548,7 +615,7 @@ function alignFixedRows(
         // A paragraph taller than every original slot already needs line
         // cuts. Let measure check just the selected cut with its real cursor
         // and widow rules, without laying out every possible row prefix.
-        const part = parts[i - 1];
+        const part = needed ? undefined : parts[i - 1];
         if (!part?.takeLines || part.keepLines ||
             part.heightPt <= (largest.get(cell) ?? Infinity) + fitTolerancePt) blocked.add(end);
       }
@@ -571,7 +638,9 @@ function alignFixedRows(
       undefined, headingRows, tracked, largest);
     if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
     for (const p of next.pieces ?? []) {
-      const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used);
+      const inner = paddedCells.has(p.source) && p.more && end < limit
+        ? table.rowMarginsPt[end - 1].bottom + table.rowMarginsPt[end].top : 0;
+      const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used) + inner;
       if (p.widow || p.overfull || empty > (spare.get(p.source) ?? 0) + fitTolerancePt) return;
       spent.set(p.source, empty);
     }
