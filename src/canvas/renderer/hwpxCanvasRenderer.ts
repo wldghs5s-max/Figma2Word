@@ -2207,14 +2207,25 @@ ${paraPrEntries}
           offsets[i] = i > 0 && i === paragraphs.length - 1 && previous !== undefined
             ? Math.min(0, height - (layout.fontSizePt ?? 10)) : previous;
         }
+        let rounding = 0;
         for (const [index, para] of paragraphs.entries()) {
           const layout = cell.paragraphLayouts?.[index];
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
           const adjusted = cellSpacing(cell, offsets, index);
           const metrics = offsets[index] === undefined ? undefined : layout?.autoLines?.metrics;
+          // Carry only the fractional part lost when serializing the signed
+          // offset between consecutive measured picture paragraphs.
+          if (metrics && (metrics.nextBeforePt !== undefined || rounding)) {
+            const before = adjusted.before + rounding;
+            adjusted.before = ptToHwpu(before) / 100;
+            rounding = before - adjusted.before;
+          } else {
+            rounding = 0;
+          }
           const maxFs = para.reduce((max, run) => Math.max(max, textFontSize(run)), 10);
           const paraId = (line: number, count: number) => p.getParaPrId(
-            layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule,
+            layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt,
+            metrics && spacing?.lineHeightRule === "atLeast" ? "auto" : spacing?.lineHeightRule,
             metrics?.spacingPct[line] ?? spacing?.lineHeightPct,
             para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : metrics?.beforePt?.[line],
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0,

@@ -696,7 +696,7 @@ function markCaptionBreak(runs: CanvasTextRun[], text: CanvasTextRun) {
 function measurePictureParagraph(
   runs: CanvasTextRun[], style: PartialParagraphStyle, width: number, indent: CanvasParagraphIndent,
   target: "cell" | "flow" = "cell", pictureMark?: CanvasTextRun,
-  continuation?: CaptionContinuation
+  continuation?: CaptionContinuation, hasNextParagraph = false
 ) {
   const box = wordTextBox(0, width, indent);
   // The enclosing run can carry an arbitrary editing font. Measure the
@@ -719,7 +719,7 @@ function measurePictureParagraph(
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
   const unmeasured = continuation?.start === "unmeasured" || continuation?.end === "unmeasured";
   const autoLines = unmeasured ? undefined
-    : pictureMark && !continuation ? wordBarePictureLines(pictureMark, measured, lines)
+    : pictureMark && !continuation ? wordBarePictureLines(pictureMark, measured, lines, hasNextParagraph)
     : style.lineHeightRule === "auto"
       ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split,
         pictureMark && continuation ? { ...continuation, mark: pictureMark } : continuation)
@@ -3676,8 +3676,12 @@ export class DocxCanvasParser {
           const { fontFamily, eastAsiaFontFamily, highAnsiFontFamily } = lineMark;
           pictureFonts = { fontFamily, eastAsiaFontFamily, highAnsiFontFamily };
         }
+        // A paragraph minimum fixes the baseline of bare pictures without
+        // using the editing font. Keep the original Word rule in the layout.
+        const minimum = bare && pStyle.lineHeightRule === "atLeast" && pStyle.lineHeightPt;
         const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent, target,
-          auto ? lineMark : undefined, continuation);
+          auto ? lineMark : minimum ? { ...pStyle, text: "" } : undefined, continuation,
+          last && pIdx + 1 < tcParaXmls.length);
         if (last && captionMark && layout.autoLines?.metrics) runs = measuredRuns;
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;

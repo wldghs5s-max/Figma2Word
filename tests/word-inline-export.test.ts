@@ -2506,3 +2506,74 @@ it.each([false, true])("keeps different fonts at both ends of a cell fragment (r
     expect(middle.paragraphLayouts![0].pictureFonts?.fontFamily).toBe(reverse ? "Calibri" : "Arial");
   }
 });
+
+async function pictureOnlyCell(rows: (number | string)[][], rule: "auto" | "atLeast", line: number, room = 950) {
+  const pkg = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const picture = xml.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0].replaceAll('cx="152400"', 'cx="863600"');
+  const paragraphs = rows.map(row => '<w:p><w:pPr><w:widowControl w:val="0"/><w:spacing w:line="' +
+    line + '" w:lineRule="' + rule + '" w:before="0" w:after="0"/></w:pPr>' +
+    row.map(item => typeof item === "number"
+      ? "<w:r>" + picture.replaceAll('cy="152400"', 'cy="' + item * 12700 + '"') + "</w:r>" : item).join("") +
+    "</w:p>").join("");
+  const table = '<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/>' +
+    '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2200"/></w:tblGrid><w:tr><w:tc>' +
+    paragraphs + '</w:tc></w:tr></w:tbl>';
+  pkg.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + table + "<w:sectPr>")
+    .replace('w:h="9800"', 'w:h="' + (1200 + room * 20) + '"'));
+  pkg.file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr>' +
+    '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="20"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
+  return roundtrip(await pkg.generateAsync({ type: "nodebuffer" }));
+}
+
+// The 110pt cell fits one 68pt picture on each line. Read the exported
+// paragraph rules independently of the line heights reported by the parser.
+async function pictureTops(bytes: Buffer) {
+  const pkg = await JSZip.loadAsync(bytes);
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  const section = await pkg.file("Contents/section0.xml")!.async("string");
+  const cell = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+  const styles = new Map(Array.from(header.matchAll(/<hh:paraPr id="(\d+)"[\s\S]*?<\/hh:paraPr>/g), m => [m[1], m[0]]));
+  let top = Number(cell.match(/<hp:cellMargin\b[^>]* top="(\d+)"/)![1]) / 100;
+  const result: number[] = [];
+  for (const p of cell.matchAll(/<hp:p [^>]*paraPrIDRef="(\d+)"[\s\S]*?<\/hp:p>/g)) {
+    const style = styles.get(p[1])!;
+    const [, rule, value] = style.match(/<hh:lineSpacing type="(\w+)" value="(\d+)"/)!;
+    top += Number(style.match(/<hc:prev value="(-?\d+)"/)![1]) / 200;
+    for (const image of p[0].matchAll(/<hp:pic\b[\s\S]*?<hp:sz [^>]*height="(\d+)"/g)) {
+      const height = Number(image[1]) / 100;
+      result.push(top);
+      top += rule === "BETWEEN_LINES" ? height + Number(value) / 200 : height * Number(value) / 100;
+    }
+  }
+  return result;
+}
+
+it.each(["wrap", "break", "paragraph"])("respects a Word minimum on image-only lines separated by %s", async mode => {
+  for (const [size, minimum, first] of [[5, 20, 11], [24, 30, 0], [24, 12, 0]]) {
+    const images = [size, size, size, size];
+    const rows = mode === "paragraph" ? images.map(h => [h]) : mode === "wrap" ? [images] :
+      [images.flatMap((h, i) => i ? ["<w:r><w:br/></w:r>", h] : [h])];
+    const { direct, word, hwpx } = await pictureOnlyCell(rows, "atLeast", minimum * 20);
+    const pitch = Math.max(minimum, size);
+    expect(direct.pages[0].elements[0].tableData!.rowHeightsPt![0]).toBeCloseTo(4 * pitch, 2);
+    expect(word.match(/w:lineRule="atLeast"/g)).toHaveLength(rows.length);
+    for (const bytes of hwpx) expect(await pictureTops(bytes)).toEqual(images.map((_, i) => first + i * pitch));
+  }
+});
+
+it.each(["separate", "combined"])("carries fractional picture advances across %s paragraphs", async mode => {
+  const images = Array.from({ length: 20 }, () => 24);
+  const rows = mode === "separate" ? images.map(h => [h]) :
+    [images.flatMap((h, i) => i && i !== 10 ? ["<w:r><w:br/></w:r>", h] : [h])];
+  const { hwpx } = await pictureOnlyCell(rows, "auto", 240);
+  for (const bytes of hwpx) {
+    const tops = await pictureTops(bytes);
+    expect(tops).toHaveLength(images.length);
+    for (const [i, top] of tops.entries()) {
+      // Calibri 10pt has a 550-unit descent. The paragraph percentage
+      // alone would lose about 0.046pt after every 24pt picture.
+      expect(Math.abs(top - i * (24 + 10 * 550 / 2048))).toBeLessThan(0.011);
+    }
+  }
+});

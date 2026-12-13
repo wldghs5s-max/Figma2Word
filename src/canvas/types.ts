@@ -309,7 +309,7 @@ export interface CanvasCellParagraph {
   wrappedLines?: { count: number; firstLineLeadingPt: number; boxes?: CanvasCellLineBox[] };
   /** A soft-wrapped caption continues across this cell's page boundary. */
   captionContinuation?: CaptionContinuation;
-  /** Text with automatic spacing. heightPt is the last line's pitch. */
+  /** Measured automatic lines or picture lines with a minimum height. heightPt is the last pitch. */
   autoLines?: {
     count: number;
     heightPt: number;

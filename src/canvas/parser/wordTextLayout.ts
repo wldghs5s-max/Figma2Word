@@ -725,8 +725,11 @@ function wrappedPictureSpacing(rows: ManualLine[], start: number, end: number, o
 /** Each hard break becomes a new HWPX paragraph. Use the actual picture
  * height as its em and put the first baseline offset in the cell margin. */
 export function wordBarePictureLines(
-  mark: CanvasTextRun, measured: CanvasTextRun[], lines: TextLine[]
+  mark: CanvasTextRun, measured: CanvasTextRun[], lines: TextLine[], hasNextParagraph = false
 ): CanvasCellParagraph["autoLines"] {
+  const minimum = mark.lineHeightRule === "atLeast" ? mark.lineHeightPt : undefined;
+  // Blank lines have their own font minimum. Keep their existing layout.
+  if (minimum && lines.some(line => line.start === line.end)) return;
   const take = wordRunSlicer(measured);
   const rows: ManualLine[] = [];
   for (const [i, line] of lines.entries()) {
@@ -744,22 +747,23 @@ export function wordBarePictureLines(
     const span = take(line.start, line.end);
     const em = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
     if (!em) continue;
-    const { height, baseline } = wordBarePictureLine(mark, em);
+    const { height, baseline } = minimum
+      ? { height: Math.max(minimum, em), baseline: wordInlineBaseline(minimum, em) }
+      : wordBarePictureLine(mark, em);
     line.height = height;
     rows.push({ height, leading: baseline - em, em });
   }
   if (!rows.length || rows.length !== lines.length) return;
   const spacing = manualLineSpacing(rows).spacingPct;
-  // Independent hard lines can carry rounding across the entire paragraph.
-  // For soft wraps preserve the first inset used by the group fit.
-  const manualOnly = lines.every((line, i) => !i || line.start !== lines[i - 1].end);
   const spacingPct: number[] = [], gaps: number[] = [], before: number[] = [];
   let residual = 0;
   for (let i = 0; i < lines.length;) {
     let end = i + 1;
     while (end < lines.length && lines[end].start === lines[end - 1].end) end++;
     const wrap = end > i + 1 ? wrappedPictureSpacing(rows, i, end, mark.lineHeightPct ?? 120) : undefined;
-    const applied = manualOnly ? Math.round(residual * 100) / 100 : residual;
+    // The next hard line can absorb only a whole HWPUNIT. Carry the
+    // remaining fraction even when a later line wraps automatically.
+    const applied = Math.round(residual * 100) / 100;
     before.push(applied);
     residual -= applied;
     const pct = wrap?.pct ?? spacing[i];
@@ -770,11 +774,9 @@ export function wordBarePictureLines(
     // At a manual break include the next line's inset. At a real
     // paragraph boundary stop at the line box edge; the next paragraph
     // supplies its own inset, if known.
-    if (manualOnly || wrap || (i > 0 && end === rows.length)) {
-      residual += (rows[end]?.leading ?? 0) - rows[i].leading;
-      for (let j = i; j < end; j++) {
-        residual += rows[j].height - rows[j].em * pct / 100 - gap;
-      }
+    residual += (rows[end]?.leading ?? 0) - rows[i].leading;
+    for (let j = i; j < end; j++) {
+      residual += rows[j].height - rows[j].em * pct / 100 - gap;
     }
     i = end;
   }
@@ -784,7 +786,9 @@ export function wordBarePictureLines(
       spacingPct, totalHeightPt: wordTextHeight(lines),
       wrappedGapsPt: gaps.some(Boolean) ? gaps : undefined,
       beforePt: before.some(Boolean) ? before : undefined,
-      nextBeforePt: rows.length > 1 ? residual : undefined,
+      // Even a single picture can lose a fraction of a point when the
+      // advance is stored as an integer percentage of its height.
+      nextBeforePt: rows.length > 1 || hasNextParagraph ? residual : undefined,
       firstLeadingPt: rows[0].leading, lastTrailingPt: last.height - last.leading - last.em,
     },
   };
