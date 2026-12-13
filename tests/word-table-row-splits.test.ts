@@ -667,3 +667,94 @@ it("holds an inferred table extent to every visible cell edge in any row order",
     expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([90, 90, 90, 90]);
   }
 });
+
+const absoluteTotal = '<w:tblW w:type="dxa" w:w="5400"/>';
+const percentCell = (width: number, label = "A", span = 1) =>
+  sizedCell(width, label, span).replace('w:type="dxa"', 'w:type="pct"');
+
+it.each([{ widths: [] }, { widths: [1080] }, { widths: [0, 0, 0] }])("uses percentage cells in a fixed absolute table before paging (grid %#)", async ({ widths }) => {
+  const body = Array.from({ length: 9 }, (_, i) => "<w:tr><w:trPr><w:cantSplit/>" +
+    (i ? "" : "<w:tblHeader/>") + "</w:trPr>" + percentCell(1000, "R" + i) +
+    percentCell(1250, i ? "가나다라마바사 아자차카타파하 가나다라 라인 테스트 텍스트" : "H") +
+    percentCell(2750, "C" + i) + "</w:tr>").join("");
+  const result = await measuredGrid(widths, body, absoluteTotal);
+  const expected = await measuredGrid([1080, 1350, 2970], body, absoluteTotal);
+  const geometry = (doc: typeof result) => doc.canvasDocument.pages.map(page =>
+    page.elements.map(e => [e.bounds.y, e.tableData!.colWidthsPt, e.tableData!.rowHeightsPt,
+      e.tableData!.cells.map(row => row[0].textRuns[0].text)]));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  for (const route of [result, await new CanvasPipeline().convertDocxToHwpx(docx)]) {
+    expect(geometry(route)).toEqual(geometry(expected));
+    expect(route.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([54, 67.5, 148.5]);
+  }
+});
+
+it("combines percentage spans, omitted tracks and absolute widths in either row order", async () => {
+  const full = "<w:tr>" + sizedCell(0).repeat(3) + "</w:tr>";
+  const left = "<w:tr>" + percentCell(2250, "AB", 2) + sizedCell(0) + "</w:tr>";
+  const right = "<w:tr>" + sizedCell(0) + percentCell(4000, "BC", 2) + "</w:tr>";
+  const ends = '<w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/>' +
+    '<w:wBefore w:type="pct" w:w="1000"/><w:wAfter w:type="pct" w:w="2750"/></w:trPr>' +
+    sizedCell(0) + "</w:tr>";
+  for (const rows of [left + right, right + left, full + ends, left + "<w:tr>" + sizedCell(1080) + sizedCell(0).repeat(2) + "</w:tr>"]) {
+    const result = await measuredGrid([], rows, absoluteTotal);
+    expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([54, 67.5, 148.5]);
+  }
+});
+
+it("preserves absolute fallback widths when percentages contradict each other or a known track", async () => {
+  const row = (n: number) => "<w:tr>" + percentCell(n) + percentCell(1250) + percentCell(2750) + "</w:tr>";
+  for (const rows of [row(1000) + row(1200), row(1200) + row(1000), row(1200)]) {
+    const result = await measuredGrid([], rows, absoluteTotal);
+    expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([90, 90, 90]);
+  }
+  const partial = await measuredGrid([1000], row(1000), absoluteTotal);
+  expect(partial.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([50, 110, 110]);
+  const auto = await measuredGrid([], row(1000));
+  expect(auto.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([120, 120, 120]);
+});
+
+it("resolves a fixed percentage table against the available width when each row partitions the whole", async () => {
+  const total = '<w:tblW w:type="pct" w:w="3750"/>';
+  const left = "<w:tr>" + percentCell(2250, "AB", 2) + percentCell(2750) + "</w:tr>";
+  const right = "<w:tr>" + percentCell(1000) + percentCell(4000, "BC", 2) + "</w:tr>";
+  for (const body of [left + right, right + left]) {
+    const result = await measuredGrid([], body, total);
+    const table = result.canvasDocument.pages[0].elements[0];
+    expect(table.bounds.width).toBe(270);
+    expect(table.tableData!.colWidthsPt).toEqual([54, 67.5, 148.5]);
+  }
+});
+
+it("keeps prior estimates for ambiguous percentage totals and inexact cell hints", async () => {
+  const total = '<w:tblW w:type="pct" w:w="3750"/>';
+  const row = "<w:tr>" + percentCell(1000) + percentCell(1250) + percentCell(2750) + "</w:tr>";
+  for (const props of [total + '<w:tblInd w:type="dxa" w:w="240"/>', total + '<w:tblpPr w:tblpX="200"/>',
+    total + '<w:tblCellSpacing w:type="dxa" w:w="60"/>', total.replace("3750", "3751"), total.replace("3750", "5500")]) {
+    const result = await measuredGrid([], row, props);
+    expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([120, 120, 120]);
+  }
+  const incomplete = await measuredGrid([], row.replace(/<w:tcW[^>]*>/, ""), total);
+  expect(incomplete.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([120, 120, 120]);
+  const fractional = await measuredGrid([], row.replace("1000", "1001").replace("2750", "2749"), absoluteTotal);
+  expect(fractional.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([90, 90, 90]);
+});
+
+it.each(['<w:tblW w:type="pct" w:w="80%"/>', '<w:tblW w:type="dxa" w:w="5760"/>'])(
+  "reads literal percentages and fiftieths of a percent on the same row (case %#)", async total => {
+    const row = "<w:tr>" + percentCell(1250) + percentCell(3125).replace("3125", "62.5%") +
+      percentCell(625).replace("625", "12.50%") + "</w:tr>";
+    const doc = await measuredGrid([1440], row, total);
+    expect(doc.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([72, 180, 36]);
+  });
+
+it("recovers exact twips after subtracting fractional A4 margins for a percentage table", async () => {
+  // 11906 - 2 * 1701 = 8504 twips, which can be a fraction below an integer after converting to points.
+  const input = "<w:document><w:body><w:tbl><w:tblPr>" +
+    '<w:tblW w:type="pct" w:w="5000"/><w:tblLayout w:type="fixed"/></w:tblPr><w:tr>' +
+    percentCell(1250) + percentCell(2500) + percentCell(1250) + "</w:tr></w:tbl>" +
+    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:left="1701" w:right="1701"/></w:sectPr></w:body></w:document>';
+  const bytes = await new JSZip().file("word/document.xml", input).generateAsync({ type: "nodebuffer" });
+  const doc = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  expect(doc.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([106.3, 212.6, 106.3]);
+});

@@ -1609,17 +1609,61 @@ function wordTableGrid(tblXml: string) {
   return { tblPrXml, rows, colCount, rawColWidthsPt };
 }
 
+type WordGrid = NonNullable<ReturnType<typeof wordTableGrid>>;
+
+function tableWidthHint(xml: string, tag: string) {
+  const element = xml.match(new RegExp("<w:" + tag + "\\b[^>]*>"))?.[0];
+  return element && parseXmlAttributes(element);
+}
+
+// OOXML accepts both fiftieths of a percent and literal percentages.
+// Use integer arithmetic and decline the hint if it would require rounding.
+function percentTwips(value: string, basis: number) {
+  const literal = value.match(/^(\d+)(?:\.(\d{1,2}))?%$/);
+  const units = literal ? Number(literal[1]) * 100 + Number((literal[2] ?? "").padEnd(2, "0"))
+    : /^\d+$/.test(value) ? Number(value) * 2 : 0;
+  // Page width and margins arrive in points. Only tolerate round-off
+  // from subtracting whole twip measurements before converting back.
+  const twips = Math.round(basis);
+  if (Math.abs(basis - twips) > 1e-6) return;
+  const product = units * twips;
+  if (units > 0 && units <= 10000 && Number.isSafeInteger(product) && product % 10000 === 0) return product / 10000;
+}
+
+function absoluteTwips(value: string) {
+  return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : 0;
+}
+
 /** For fixed tables an absolute width gives the distance between two grid
  * boundaries, even when the cell spans several columns. Resolve the boundaries
  * in integer twips before wrapping text. Only unmeasured tracks between
  * known boundaries need an estimate. */
-function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
+function fixedGridWidths(grid: WordGrid, availablePt: number) {
   const { colCount, rows, rawColWidthsPt } = grid;
   if (rawColWidthsPt.length === colCount && rawColWidthsPt.every(w => w > 0 && Number.isFinite(w))) return;
   const properties = grid.tblPrXml.split(/<w:tblPrChange\b/, 1)[0];
   const layout = properties.match(/<w:tblLayout\b[^>]*>/)?.[0] ?? "";
   if (parseXmlAttributes(layout)["w:type"] !== "fixed") return;
 
+  const declared = tableWidthHint(properties, "tblW");
+  const total = declared && declared["w:type"] === "dxa" ? absoluteTwips(declared["w:w"]) : 0;
+  // A conflict between preferred percentages must not discard usable
+  // absolute widths. Retry with just those constraints if necessary.
+  if (total && rows.some(r => r.trPr.includes("pct") || r.cells.some(c => c.tcPr.includes("pct")))) {
+    const mixed = solveFixedGrid(grid, total, "mixed");
+    if (mixed) return mixed;
+  } else if (declared && declared["w:type"] === "pct" && !/<w:(?:tblInd|tblpPr|tblCellSpacing)\b/.test(properties)) {
+    const relative = percentTwips(declared["w:w"] ?? "", availablePt * 20);
+    if (relative) {
+      const partition = solveFixedGrid(grid, relative, "partition");
+      if (partition) return partition;
+    }
+  }
+  return solveFixedGrid(grid, total, "absolute");
+}
+
+function solveFixedGrid(grid: WordGrid, total: number, mode: "absolute" | "mixed" | "partition") {
+  const { colCount, rows, rawColWidthsPt } = grid;
   const edges = new Map<number, Map<number, number>>();
   function link(from: number, to: number, distance: number) {
     let adjacent = edges.get(from);
@@ -1632,22 +1676,20 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
     adjacent.set(to, distance);
     return true;
   }
-  function add(start: number, span: number, twips: number) {
-    return !twips || (link(start, start + span, twips) && link(start + span, start, -twips));
+  function add(start: number, span: number, twips: number | undefined) {
+    return twips === 0 || (twips !== undefined && link(start, start + span, twips) && link(start + span, start, -twips));
   }
   function width(xml: string, tag: string) {
-    const element = xml.match(new RegExp("<w:" + tag + "\\b[^>]*>"))?.[0];
-    if (!element) return 0;
-    const attrs = parseXmlAttributes(element);
-    const w = Number(attrs["w:w"]);
-    return attrs["w:type"] === "dxa" && /^\d+$/.test(attrs["w:w"]) && Number.isSafeInteger(w) ? w : 0;
+    const attrs = tableWidthHint(xml, tag);
+    if (mode !== "absolute" && attrs && attrs["w:type"] === "pct") return percentTwips(attrs["w:w"] ?? "", total);
+    if (mode === "partition") return;
+    return attrs && attrs["w:type"] === "dxa" ? absoluteTwips(attrs["w:w"]) : 0;
   }
 
   for (const [i, pt] of rawColWidthsPt.entries()) {
     const twips = Math.round(pt * 20);
     if (pt > 0 && (twips / 20 !== pt || !add(i, 1, twips))) return;
   }
-  const total = width(properties, "tblW");
   if (!add(0, colCount, total)) return;
   for (const row of rows) {
     const trPr = row.trPr.split(/<w:trPrChange\b/, 1)[0];
@@ -1659,6 +1701,9 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
       col += cell.span;
     }
     if (row.after && !add(col, row.after, width(trPr, "wAfter"))) return;
+    // A percentage table total is only a basis for complete partitions.
+    // The final boundary also enforces a sum of exactly 100% on each row.
+    if (mode === "partition" && (row.before || row.after || col !== colCount)) return;
   }
   if (!edges.has(0) || !edges.has(colCount)) return;
 
@@ -1684,8 +1729,8 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
   if (!total && positions.size !== colCount + 1) {
     // Without an absolute total, infer the extent only if every visible
     // cell edge is known. Another row may expose a merged interior.
-    const declared = properties.match(/<w:tblW\b[^>]*>/)?.[0];
-    if (declared && parseXmlAttributes(declared)["w:type"] !== "auto") return;
+    const declared = tableWidthHint(grid.tblPrXml, "tblW");
+    if (declared && declared["w:type"] !== "auto") return;
     for (const row of rows) {
       let col = row.before;
       if (!positions.has(col)) return;
@@ -3997,7 +4042,7 @@ export class DocxCanvasParser {
     if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
     const knownWidths = rawColWidthsPt.filter(w => Number.isFinite(w) && w > 0);
     const typicalWidth = knownWidths.length ? knownWidths.reduce((a, b) => a + b, 0) / knownWidths.length : maxWidthPt / colCount;
-    const widths = fixedGridWidths(grid) ??
+    const widths = fixedGridWidths(grid, maxWidthPt) ??
       Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
     const totalRawW = widths.reduce((a, b) => a + b, 0);
     const colWidthsPt = gridTrackSizes(widths, totalRawW > maxWidthPt ? maxWidthPt / totalRawW : 1);
