@@ -241,6 +241,43 @@ async function convertedLabel(shape: string) {
 
 const savedParagraph = savedLabel.replace('id="label"', 'id="s_0_0" alt="flow_p_1_0"');
 
+it.each([true, false])("preserves wrapping on a short paragraph with a retained title, Word save = %s", async saved => {
+  const shape = savedParagraph.replace('o:spid="_x0000_s1028"', (saved ? 'o:spid="_x0000_s1028" ' : "") + 'o:title="Flow Paragraph 0"')
+    .replace('w:wordWrap w:val="0"', 'w:wordWrap w:val="1"');
+  let input = await labelDocument(shape);
+  for (let i = 0; i < 2; i++) {
+    const { via, word } = await roundtrip(input);
+    expect(word).not.toContain('<w:wordWrap w:val="0"');
+    expect(word.includes('id="s_0_0_flow"')).toBe(saved);
+    expect(via.pages[0].elements[0].singleLine).toBeUndefined();
+    input = await new DocxCanvasRenderer().renderToBuffer(via);
+  }
+});
+
+it.each([true, false])("keeps tight two-line Hangul text editable with wordWrap=%s", async wrap => {
+  const text = "가나다라마바사 확인하시고";
+  const paragraph = '<w:p><w:pPr><w:ind w:right="4900"/><w:wordWrap w:val="' + (wrap ? 1 : 0) + '"/>' +
+    '<w:spacing w:line="180" w:lineRule="exact"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/><w:sz w:val="24"/></w:rPr>' +
+    '<w:t>' + text + '</w:t></w:r></w:p>';
+  const section = '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr>';
+  const zip = new JSZip().file("word/document.xml", "<w:document><w:body>" + paragraph + section + "</w:body></w:document>");
+  let input = await zip.generateAsync({ type: "nodebuffer" });
+  for (let i = 0; i < 2; i++) {
+    const { direct, via, word } = await roundtrip(input);
+    expect(word).toContain("mso-wrap-style:square");
+    expect(word.includes('<w:wordWrap w:val="0"')).toBe(!wrap);
+    for (const doc of [direct, via]) {
+      const box = doc.pages[0].elements[0];
+      expect(box.bounds.height).toBe(18);
+      const lines = wordTextLines(box.textRuns!, 115, 115, box.breakHangulWords);
+      expect(lines).toHaveLength(2);
+      expect(text.slice(0, lines[0].end)).toBe(wrap ? "가나다라마바사 " : "가나다라마바사 확인");
+    }
+    input = await new DocxCanvasRenderer().renderToBuffer(via);
+  }
+});
+
 it.each([
   ["left", "flow_p_1_0"], ["center", "flow_p_1_0"], ["right", "flow_p_1_0"],
   ["center", "inline_0_0_3"], ["right", "inline_1_0_2_span_1"],
@@ -318,6 +355,7 @@ it("limits Word paragraph recovery to exported text boxes", async () => {
   const shape = implicitFlowBox("square");
   for (const other of [
     shape.replace(' o:spid="_x0000_s1028"', ""), shape.replace("s_0_0", "label"),
+    shape.replace(' o:spid="_x0000_s1028"', ' o:title="Flow Paragraph 9"'),
     shape.replace("flow_p_1_0_part_2", "Artwork"), shape.replace('filled="f"', 'filled="t"'),
     shape.replace("mso-fit-shape-to-text:t", "mso-fit-shape-to-text:f"), shape.replace("position:absolute", "rotation:5;position:absolute"),
     shape.replace("0,0,0,0", "2pt,0,0,0"), shape.replace('mso-wrap-style:square', 'mso-wrap-style:tight'),

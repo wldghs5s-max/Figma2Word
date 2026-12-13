@@ -401,8 +401,10 @@ export interface CanvasElement {
   autoLineGapPt?: number;
   /** The picture wraps to a new line without taking the preceding Korean word. */
   breakBeforePicture?: boolean;
-  /** A saved Word paragraph box already has its final width and VML wrapping mode. */
+  /** A reimported Word paragraph box already has its final width and VML wrapping mode. */
   wordBoxWrap?: "none" | "square";
+  /** Paragraph w:wordWrap before Word fits the box. Independent of VML wrapping. */
+  unfittedWordWrap?: boolean;
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
   singleLine?: boolean;
   contentHeightPt?: number;

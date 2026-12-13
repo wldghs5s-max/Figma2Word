@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { lineFromEndpoints } from "../geometry/lineGeometry.js";
 import { tableEdges } from "../geometry/tableEdges.js";
+import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -1714,13 +1715,18 @@ export class DocxCanvasParser {
     const savedCell = savedRect && cellShape && altText.match(cellIdPattern);
     // Word omits single spacing in both the paragraph and document defaults
     // on save. Restore native flow defaults only for our exported text.
-    const savedExport = savedRect && /^s_\d+_\d+$/.test(attrs.id ?? "");
+    const exportedShapeId = /^s_\d+_\d+$/.test(attrs.id ?? "");
+    const savedExport = savedRect && exportedShapeId;
     const inlineLabel = /^inline_\d+_\d+_\d+(?:_span_\d+)?$/.test(altText ?? "");
     const savedInline = savedExport && inlineLabel;
     // Word assigns o:spid when saving our VML. On subsequent exports
     // the shape id records that Word has already sized the paragraph.
-    const savedParagraph = (inlineLabel || /^flow_p_\d+_\d+(?:_part_\d+)?$/.test(altText ?? "")) &&
+    const paragraphTitle = wordParagraphTitle(altText);
+    const savedParagraph = (inlineLabel || paragraphTitle !== undefined) &&
       (savedExport || /^s_\d+_\d+_flow$/.test(attrs.id ?? ""));
+    // Our unedited export still has the matching title and its width
+    // allowance, but Word has not fitted the text to that width yet.
+    const exportedParagraph = exportedShapeId && paragraphTitle !== undefined && titleText === paragraphTitle;
     const elementName = titleText || attrs["name"] ||
       (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
 
@@ -1966,7 +1972,7 @@ export class DocxCanvasParser {
     const plainBox = tag === "rect" && !filled && !stroked && verticalAlign === "top" &&
       !innerPaddingPt?.top && !innerPaddingPt?.bottom;
     const wrap = styleMap["mso-wrap-style"]?.toLowerCase();
-    const wordBoxWrap = savedParagraph && plainBox && autoFit && !rotation && !innerPaddingPt?.left &&
+    const wordBoxWrap = (savedParagraph || exportedParagraph) && plainBox && autoFit && !rotation && !innerPaddingPt?.left &&
       !innerPaddingPt?.right && paragraphs.length === 1 && !/<wp:inline\b/.test(shapeXml) &&
       (wrap === "none" || wrap === "square") ? wrap : undefined;
     const textRuns: CanvasTextRun[] = [];
@@ -1979,17 +1985,22 @@ export class DocxCanvasParser {
     let splitHangul: boolean | undefined;
     let hwpxFitSingleLine: boolean | undefined;
     let singleLine: boolean | undefined;
+    let unfittedWordWrap: boolean | undefined;
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap);
+      if (wordBoxWrap && !savedParagraph) unfittedWordWrap = pStyle.wordWrap ?? true;
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, width, relsMap);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
-      if (parasToProcess.length === 1 && pRuns.some(r => r.listTabWidthPt)) {
+      // A real paragraph indent survives even if the box was resized and
+      // the measured height can no longer establish the first baseline.
+      if (parasToProcess.length === 1 && (pRuns.some(r => r.listTabWidthPt) || (wordBoxWrap && /<w:ind\b/.test(pXml)))) {
         paragraphIndent = wordIndent(pStyle, undefined, width);
       }
-      const plainLineBox = plainBox && (pStyle.lineHeightRule === "exact" || pStyle.lineHeightRule === "auto");
+      const plainLineBox = plainBox && (pStyle.lineHeightRule === "exact" || pStyle.lineHeightRule === "auto" ||
+        (wordBoxWrap && pStyle.lineHeightRule === "atLeast"));
       if (parasToProcess.length === 1 && (hasPicture || plainLineBox)) {
         // Restore leading on plain text boxes only if their height matches
         // the measured paragraph. Keep arbitrary shape geometry intact.
@@ -2007,7 +2018,8 @@ export class DocxCanvasParser {
           breakBeforePicture = layout.autoLines?.metrics?.breakBeforePicture;
           // Word saves fitted labels at their actual text width. A viewer
           // with slightly wider glyphs can wrap the last word out of the box.
-          if ((savedRect || wordBoxWrap) && plainLineBox && !rotation && !hasPicture && autoFit && layout.singleLineOffsetPt !== undefined &&
+          if ((savedRect || (savedParagraph && wordBoxWrap)) && plainLineBox && !rotation && !hasPicture &&
+              autoFit && layout.singleLineOffsetPt !== undefined &&
               wrap === "none" && isWordToggleEnabled(pXml, "w:wordWrap") === false) {
             singleLine = true;
           }
@@ -2086,6 +2098,7 @@ export class DocxCanvasParser {
       breakHangulWords: splitHangul,
       hwpxFitSingleLine,
       wordBoxWrap,
+      unfittedWordWrap,
       singleLine,
       verticalAlign,
       vectorPath,

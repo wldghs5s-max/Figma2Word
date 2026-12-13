@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
+import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import { inlineParagraphs } from "./inlineParagraphs.js";
 import {
@@ -732,6 +733,7 @@ export class DocxCanvasRenderer {
           pIdx,
           eIdx++,
           elem,
+          pageWidthPt,
           imageRelMap,
           nextDrawingId,
           doc.resources
@@ -886,6 +888,7 @@ export class DocxCanvasRenderer {
     pageIdx: number,
     elemIdx: number,
     elem: CanvasElement,
+    pageWidthPt: number,
     imageRelMap: Map<string, string>,
     nextDrawingId: () => number,
     resources?: Record<string, CanvasResource>,
@@ -906,6 +909,7 @@ export class DocxCanvasRenderer {
 
     const hasText = !!elem.textRuns?.length || !!layouts?.length;
     const inline = !!elem.inlineRow || !!elem.textRuns?.some(run => run.inlinePicture);
+    const flowParagraph = !elem.sourceNodeId && !!elem.name && elem.name === wordParagraphTitle(elem.id);
 
     // Precision typography wrapping:
     // Only elements designed as multi-line paragraphs or containing explicit newlines should auto-wrap.
@@ -946,17 +950,23 @@ export class DocxCanvasRenderer {
     // Adding a minor 2.5-5pt buffer avoids accidental single-word wrapping without altering visible design layout.
     // Optical center / right edge compensation: When widening the bounding box, adjust x so the optical
     // anchor (center or right) remains completely invariant in Word's paragraph flow.
-    let effectiveWidth = width;
     let adjustedX = x;
     let buffer = 0;
     if (!elem.wordBoxWrap && elem.type === "text" && elem.textAutoResize === "WIDTH_AND_HEIGHT") {
-      buffer = Math.max(3, effectiveWidth * 0.03);
-      effectiveWidth += buffer;
+      buffer = Math.max(3, width * 0.03);
     } else if (hasText && !elem.wordBoxWrap && wrapStyle === "mso-wrap-style:none") {
-      buffer = Math.max(2, Math.min(8, effectiveWidth * 0.025));
-      effectiveWidth += buffer;
+      buffer = Math.max(2, Math.min(8, width * 0.025));
     }
 
+    if (flowParagraph && buffer > 0) {
+      // Spend only the spare paper on the expanding side(s) of the anchor.
+      // Never shrink the source paragraph, even for negative Word margins.
+      const right = pageWidthPt - x - width;
+      const room = elem.paragraphAlign === "right" ? x :
+        elem.paragraphAlign === "center" ? 2 * Math.min(x, right) : right;
+      buffer = Math.max(0, Math.min(buffer, room));
+    }
+    const effectiveWidth = width + buffer;
     if (buffer > 0) {
       if (elem.paragraphAlign === "center") {
         adjustedX -= buffer / 2;
@@ -1072,7 +1082,7 @@ export class DocxCanvasRenderer {
           };
           // A positioned table has no w:tblHeader. Mark just the first cell of each fragment.
           renderedCells.push(this.renderElement(
-            pageIdx, elemIdx * 100 + subIdx, cellElem, imageRelMap, nextDrawingId, resources, cell,
+            pageIdx, elemIdx * 100 + subIdx, cellElem, pageWidthPt, imageRelMap, nextDrawingId, resources, cell,
             subIdx === 0 ? td.headerRowCount : undefined
           ));
           if (borders) {
@@ -1549,6 +1559,7 @@ export class DocxCanvasRenderer {
         !hasHardNewline &&
         (elem.singleLine === true ||
           (!elem.wordBoxWrap && elem.singleLine !== false &&
+            !(flowParagraph && wrapStyle === "mso-wrap-style:square") &&
             (elem.textAutoResize === "WIDTH_AND_HEIGHT" ||
               (elem.bounds.height > 0 &&
                 firstLineHeight &&
@@ -1582,8 +1593,9 @@ export class DocxCanvasRenderer {
 
       const isTightLine = !!(firstLineHeight && firstLineHeight < maxFontSize * 1.25);
       const isVerticallyCenteredSingleLine = elem.verticalAlign === "center" && isSingleLine;
+      const useWordSpacing = inline || flowParagraph || elem.wordBoxWrap;
       const spacingRun = !isTableCell
-        ? elem.textRuns.find(run => (inline || elem.wordBoxWrap) ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
+        ? elem.textRuns.find(run => useWordSpacing ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
       const lineRule = spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
 
       const spacingXml = lineRule === "auto"
@@ -1596,7 +1608,7 @@ export class DocxCanvasRenderer {
       // In OpenXML ECMA-376 Part 1 §17.3.1.44, disabling word wrap in paragraph properties is <w:wordWrap w:val="0"/>
       // (Note: <w:noWrap/> is only valid in table cell properties w:tcPr per §17.4.38 and causes Word corruption dialogs)
       const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph) => {
-        const wordWrapXml = isSingleLine || layout?.breakHangulWords || elem.breakHangulWords
+        const wordWrapXml = isSingleLine || elem.unfittedWordWrap === false || layout?.breakHangulWords || elem.breakHangulWords
           ? '<w:wordWrap w:val="0"/>\n              ' : "";
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
         const indent = paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent, runs.some(r => !!r.listTabWidthPt));
@@ -1662,9 +1674,9 @@ export class DocxCanvasRenderer {
     // separately from the header count so that margin edits survive reimport.
     const inset = insetCorrection ? `_inset${insetCorrection}` : "";
     const header = headerRowCount !== undefined && headerRowCount >= 0 && Number.isSafeInteger(headerRowCount) ? `_hdr${headerRowCount}` : "";
-    // Preserve Word's measured width on reimport. Reapplying the initial
-    // font tolerance would move both the edge and the aligned text anchor.
-    const rectId = shapeId + inset + header + (elem.wordBoxWrap ? "_flow" : "");
+    // Reserve the marker for Word-saved boxes, even if the title survived.
+    const savedBox = elem.wordBoxWrap && elem.unfittedWordWrap === undefined;
+    const rectId = shapeId + inset + header + (savedBox ? "_flow" : "");
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"

@@ -23,6 +23,75 @@ function paragraph(text: string, before = 0, after = 0, props = "", line = 18) {
     (text ? '<w:r><w:t>' + text + '</w:t></w:r>' : "") + '</w:p>';
 }
 
+it("applies the font substitution allowance only on the first export of a positioned paragraph", async () => {
+  const body = ["left", "center", "right"].map(align =>
+    paragraph("Evening session", 0, 4, '<w:jc w:val="' + align + '"/>')).join("");
+  const start = await convert(body);
+  const writer = new DocxCanvasRenderer();
+  const pipeline = new CanvasPipeline();
+  let doc = start.canvasDocument;
+  for (let i = 0; i < 5; i++) {
+    const bytes = await writer.renderToBuffer(doc);
+    const result = await pipeline.convertDocxToHwpx(bytes);
+    doc = result.canvasDocument;
+    const boxes = doc.pages[0].elements;
+    expect(boxes.map(b => [b.bounds.x, b.bounds.width])).toEqual([[30, 368], [26, 368], [22, 368]]);
+    expect(boxes.map(b => b.paragraphAlign)).toEqual(["left", "center", "right"]);
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(section.match(/lastWidth="36800"/g)).toHaveLength(3);
+  }
+});
+
+it("limits the first width allowance to available paper without moving the text anchor", async () => {
+  const body = ["left", "center", "right"].map(align =>
+    paragraph("Briefing", 0, 4, '<w:jc w:val="' + align + '"/>')).join("");
+  const section = '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="40" w:right="60"/></w:sectPr>';
+  const zip = new JSZip().file("word/document.xml", "<w:document><w:body>" + body + section + "</w:body></w:document>");
+  const writer = new DocxCanvasRenderer();
+  const pipeline = new CanvasPipeline();
+  let { canvasDocument } = await pipeline.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  for (let i = 0; i < 2; i++) {
+    const bytes = await writer.renderToBuffer(canvasDocument);
+    canvasDocument = (await pipeline.convertDocxToHwpx(bytes)).canvasDocument;
+    const boxes = canvasDocument.pages[0].elements;
+    expect(boxes.map(b => [b.bounds.x, b.bounds.width])).toEqual([[2, 418], [0, 419], [0, 417]]);
+  }
+});
+
+it.each([["exact", 12], ["exact", 14], ["atLeast", 14], ["atLeast", 20]] as const)(
+  "keeps first-line and hanging indents with %s %ipt spacing through positioned Word paragraphs", async (rule, height) => {
+    const run = (s: string) => '<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/>' +
+      '<w:sz w:val="24"/></w:rPr><w:t>' + s + '</w:t></w:r>';
+    const sentence = "Bring the draft and check all details by noon.";
+    const body = ["firstLine", "hanging"].map(kind => '<w:p><w:pPr><w:ind w:left="360" w:' + kind +
+      '="360"/><w:spacing w:lineRule="' + rule + '" w:line="' + height * 20 + '"/></w:pPr>' +
+      (kind === "hanging" ? run("Agenda") + '<w:r><w:br/></w:r>' : "") + run(sentence) + '</w:p>').join("");
+    const start = await convert(body);
+    const writer = new DocxCanvasRenderer();
+    let doc = start.canvasDocument;
+    for (let i = 0; i < 3; i++) {
+      const bytes = await writer.renderToBuffer(doc);
+      const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+      expect(word.match(/<w:ind\b/g)).toHaveLength(2);
+      const parsed = await new CanvasPipeline().convertDocxToHwpx(bytes);
+      doc = parsed.canvasDocument;
+      const boxes = doc.pages[0].elements;
+      expect(boxes.map(b => b.paragraphIndent?.firstLinePt)).toEqual([18, -18]);
+      expect(boxes.map(b => b.textRuns![0].lineHeightRule)).toEqual([rule, rule]);
+      expect(boxes.map(b => b.textRuns![0].lineHeightPt)).toEqual([height, height]);
+      for (const [index, box] of boxes.entries()) {
+        for (const key of ["x", "y", "width", "height"] as const) {
+          expect(box.bounds[key]).toBeCloseTo(start.pages[0].elements[index].bounds[key], 5);
+        }
+      }
+      const pkg = await JSZip.loadAsync(parsed.hwpxBuffer!);
+      const header = await pkg.file("Contents/header.xml")!.async("string");
+      expect(header).toMatch(/<hc:intent value="3600"/);
+      expect(header).toMatch(/<hc:intent value="-3600"/);
+      expect(header).toMatch(/<hc:left value="3600"/);
+    }
+  });
+
 it("collapses adjacent paragraph gaps and drops them at automatic page boundaries", async () => {
   const body = Array.from({ length: 42 }, (_, i) => paragraph("ROW " + (i + 1), i ? 8 : 0, 10)).join("");
   const { pages, xml } = await convert(body);
