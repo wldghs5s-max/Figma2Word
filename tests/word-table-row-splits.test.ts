@@ -1,0 +1,94 @@
+import JSZip from "jszip";
+import { expect, it } from "vitest";
+import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
+
+const paragraph = (text: string, height = 20) =>
+  `<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="${height * 20}"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`;
+const labels = (n: number, prefix = "A") => Array.from({ length: n }, (_, i) => prefix + (i + 1));
+const lines = (n: number, prefix?: string) => labels(n, prefix).map(s => paragraph(s)).join("");
+const row = (a: string, b: string, props = "") =>
+  `<w:tr><w:trPr>${props}</w:trPr><w:tc>${a}</w:tc><w:tc>${b}</w:tc></w:tr>`;
+
+// The printable area is 430pt high, enough for 21 complete 20pt paragraphs.
+async function convert(rows: string, props = "", before = "") {
+  const pkg = new JSZip().file("word/document.xml",
+    `<w:document><w:body>${before}<w:tbl><w:tblPr>${props}</w:tblPr>` +
+    '<w:tblGrid><w:gridCol w:w="3600"/><w:gridCol w:w="3600"/></w:tblGrid>' + rows +
+    '</w:tbl>' + paragraph("End") + '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>');
+  return new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+}
+
+async function bothPaths(rows: string, props = "") {
+  const direct = await convert(rows, props);
+  expect(direct.canvasDocument.diagnostics.warnings.filter(s => s.includes("indivisible"))).toEqual([]);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  return [direct, await new CanvasPipeline().convertDocxToHwpx(docx)];
+}
+
+it("continues the columns of an oversized row independently and places subsequent rows after the final part", async () => {
+  const rows = row(lines(46), lines(24, "B")) + row(paragraph("Last"), paragraph("Cell"));
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {
+    const tables = canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData));
+    expect(tables.map(t => t.tableData!.rowHeightsPt)).toEqual([[420], [420], [80, 20]]);
+    expect(new Set(tables.map(t => t.id)).size).toBe(3);
+    const cells = tables.map(t => t.tableData!.cells[0]);
+    for (const [col, names] of [labels(46), labels(24, "B")].entries()) {
+      expect(cells.flatMap(r => r[col].textRuns.map(s => s.text.trim()))).toEqual(names);
+    }
+    expect(canvasDocument.pages.at(-1)!.elements.find(e => e.type === "text")!.bounds.y).toBe(130);
+    const xml = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/<hp:tbl\b/g)).toHaveLength(3);
+    expect(xml.match(/A\d+(?=<\/hp:t>)/g)).toEqual(labels(46));
+    expect(xml.match(/B\d+(?=<\/hp:t>)/g)).toEqual(labels(24, "B"));
+  }
+});
+
+it("budgets for the shared cell padding and repeated heading on every page", async () => {
+  const props = '<w:tblCellMar><w:top w:w="120" w:type="dxa"/><w:bottom w:w="120" w:type="dxa"/></w:tblCellMar>';
+  const rows = row(paragraph("Name"), paragraph("Value"), "<w:tblHeader/>") +
+    row(lines(22), paragraph("Once"), '<w:trHeight w:val="1000" w:hRule="atLeast"/>');
+  for (const { canvasDocument } of await bothPaths(rows, props)) {
+    const tables = canvasDocument.pages.map(p => p.elements[0].tableData!);
+    expect(tables.map(t => t.rowHeightsPt)).toEqual([[32, 392], [32, 72]]);
+    expect(tables.map(t => t.cells[0][0].textRuns[0].text)).toEqual(["Name", "Name"]);
+    expect(tables.map(t => t.cells[1][1].textRuns.map(r => r.text).join(""))).toEqual(["Once", ""]);
+  }
+});
+
+it("moves a row that fits an empty page intact", async () => {
+  const { canvasDocument } = await convert(row(lines(20), paragraph("Once")), "", paragraph("Before", 60));
+  expect(canvasDocument.pages.map(p => p.elements.map(e => e.type))).toEqual([["text"], ["table", "text"]]);
+  expect(canvasDocument.pages[1].elements[0].bounds.height).toBe(400);
+});
+
+it.each(["<w:cantSplit/>", '<w:trHeight w:val="10400" w:hRule="exact"/>', '<w:trHeight w:val="12000" w:hRule="atLeast"/>'])(
+  "preserves an indivisible row with %s", async props => {
+    const { canvasDocument } = await convert(row(lines(26), paragraph("Once"), props));
+    expect(canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData))).toHaveLength(1);
+    expect(canvasDocument.diagnostics.warnings.some(s => s.includes("indivisible"))).toBe(true);
+  }
+);
+
+it("keeps a row that fits without the repeated header intact", async () => {
+  const rows = row(paragraph("Name"), paragraph("Value"), "<w:tblHeader/>") + row(lines(21), paragraph("Once"));
+  const { canvasDocument } = await convert(rows);
+  expect(canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData).map(e => e.bounds.height))).toEqual([20, 420]);
+});
+
+it("reserves the outer horizontal rules and keeps an empty paragraph at the cut", async () => {
+  const borders = '<w:tblBorders><w:top w:val="double" w:sz="16"/><w:bottom w:val="double" w:sz="16"/></w:tblBorders>';
+  const rows = row(lines(20) + paragraph("") + paragraph("Final"), paragraph("Once"));
+  for (const { canvasDocument } of await bothPaths(rows, borders)) {
+    const tables = canvasDocument.pages.map(p => p.elements[0]);
+    expect(tables.map(t => [t.bounds.y, t.bounds.height])).toEqual([[33, 406], [33, 46]]);
+    expect(tables[1].tableData!.cells[0][0].paragraphs?.map(p => p.map(run => run.text).join(""))).toEqual(["", "Final"]);
+  }
+});
+
+it("does not split around a paragraph that cannot fit even on its own", async () => {
+  const { canvasDocument } = await convert(row(paragraph("First") + paragraph("Too tall", 450), paragraph("Once")));
+  expect(canvasDocument.pages[0].elements[0].bounds.height).toBe(470);
+  expect(canvasDocument.diagnostics.warnings.some(s => s.includes("indivisible"))).toBe(true);
+});

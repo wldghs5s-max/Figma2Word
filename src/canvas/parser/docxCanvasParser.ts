@@ -1116,7 +1116,8 @@ function wordTableElement(table: WordTableSource, part: WordTableFragment,
   block: number, y: number, zIndex: number): CanvasElement {
   const first = part.data.cells[0][0];
   return {
-    id: `flow_tbl_${block}` + (part.start ? `_row_${part.start}` : ""),
+    id: `flow_tbl_${block}` + (part.start ? `_row_${part.start}` : "") +
+      (part.continuation ? `_part_${part.continuation}` : ""),
     name: `Table ${block}`,
     type: "table",
     bounds: { x: table.x, y: y + part.above, width: table.width, height: part.height },
@@ -1124,6 +1125,18 @@ function wordTableElement(table: WordTableSource, part: WordTableFragment,
     style: { strokeColor: first?.borderColor, strokeWidth: first?.borderWidth },
     tableData: part.data,
   };
+}
+
+interface PageTotals {
+  pages: number;
+  sections: number[];
+}
+
+interface PageStart {
+  number: number;
+  index: number;
+  displayed: number;
+  first: boolean;
 }
 
 export class DocxCanvasParser {
@@ -1170,6 +1183,10 @@ export class DocxCanvasParser {
       }
     }
 
+    return this.layoutDocument(zip);
+  }
+
+  private async layoutDocument(zip: JSZip, totals?: PageTotals, pass = 1): Promise<CanvasDocument> {
     const docXmlFile = zip.file("word/document.xml");
     if (!docXmlFile) {
       throw new Error("Invalid DOCX package: word/document.xml missing.");
@@ -1198,7 +1215,7 @@ export class DocxCanvasParser {
     let stylesPart = "word/styles.xml";
     let themePart: string | undefined;
     const runningParts = new Map<string, string>();
-    const readRelationships = async (sourcePart: string) => {
+    const readRelationships = async (sourcePart: string, measureOnly = false) => {
       const relsMap = new Map<string, string>();
       const folder = sourcePart.slice(0, sourcePart.lastIndexOf("/") + 1);
       const filename = sourcePart.slice(folder.length);
@@ -1215,7 +1232,7 @@ export class DocxCanvasParser {
         if (attrs.Id && attrs.Target) {
           // Security & Scope: Skip external relationships
           if (attrs.TargetMode === "External") {
-            notices.push(`Skipped external relationship: ${attrs.Id} -> ${attrs.Target}`);
+            if (!measureOnly) notices.push(`Skipped external relationship: ${attrs.Id} -> ${attrs.Target}`);
             continue;
           }
           const target = unescapeXmlEntities(attrs.Target).replace(/\\/g, "/");
@@ -1237,6 +1254,12 @@ export class DocxCanvasParser {
           }
           if (kind !== "image" && !(attrs.Type === undefined && target.includes("media/"))) continue;
           const file = zip.file(part);
+          if (measureOnly) {
+            // Measuring a possible even/first page needs only the picture extents.
+            // Do not import resources from stories that never appear in the document.
+            if (file) relsMap.set(attrs.Id, attrs.Id);
+            continue;
+          }
           if (!file) {
             warnings.push(`Missing embedded image part for relationship ${attrs.Id}.`);
             continue;
@@ -1296,7 +1319,9 @@ export class DocxCanvasParser {
     const finalProperties = bodyBlocks.at(-1)?.kind === "sectPr" ? bodyBlocks.pop()!.xml : "";
     let inherited = { size: defaultSize, margin: defaultMargin };
     let running: RunningContent | undefined;
-    const sections = [];
+    const sections: (typeof inherited & {
+      end: number; running: RunningContent; startType: ReturnType<typeof sectionStartType>;
+    })[] = [];
     for (const [end, block] of bodyBlocks.entries()) {
       if (block.kind !== "p") continue;
       const properties = block.xml.match(/^<w:p\b[^>]*>\s*<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1];
@@ -1312,50 +1337,114 @@ export class DocxCanvasParser {
     const bodyFlow: CanvasWordParagraph[] = [];
     const canFlow = sections.length === 1 && !runningParts.size && bodyBlocks.length > 1 &&
       bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin);
+    const evenOdd = isWordToggleEnabled(settings ?? "", "w:evenAndOddHeaders");
+    const stories = new Map<string, { blocks: BodyBlock[]; images: Map<string, string> }>();
+    const kinds = ["header", "footer"] as const;
+    for (const { running } of sections) {
+      for (const kind of kinds) {
+        for (const [variant, id] of Object.entries(running[kind])) {
+          if ((variant === "even" && !evenOdd) || (variant === "first" && !running.firstPageDifferent)) continue;
+          const part = runningParts.get(id);
+          if (!part || stories.has(part)) continue;
+          const file = zip.file(part);
+          if (file) stories.set(part, {
+            blocks: extractTopLevelBodyBlocks(await file.async("string")), images: await readRelationships(part, true),
+          });
+        }
+      }
+    }
+
+    // Measure and render the same variant. A continuous section shares its
+    // opening sheet with the preceding section, including both running stories.
+    const variantOf = (start: PageStart) => start.first && sections[start.index].running.firstPageDifferent
+      ? "first" : evenOdd && start.displayed % 2 === 0 ? "even" : "default";
+    const layoutPage = (start: PageStart, counts?: PageTotals, page?: CanvasPage) => {
+      const { index, displayed, number } = start;
+      const { size, running, margin } = sections[index];
+      const fields = { PAGE: displayed, NUMPAGES: counts?.pages ?? 1, SECTION: index + 1, SECTIONPAGES: counts?.sections[index] ?? 1 };
+      const variant = variantOf(start);
+      let top = Math.abs(margin.top);
+      let bottom = Math.abs(margin.bottom);
+      for (const kind of kinds) {
+        const id = running[kind][variant];
+        if (!id) continue;
+        const story = stories.get(runningParts.get(id) ?? "");
+        if (!story) {
+          if (page && start.first) warnings.push("Missing " + kind + " part for relationship " + id);
+          continue;
+        }
+        const blocks = story.blocks.map(b => ({ ...b, xml: expandPageFields(b.xml, fields, running.format) }));
+        const { elements, extent } = this.layoutRunningContent(
+          blocks, number, size, margin, kind, running, styleSheet, numberingXml, story.images
+        );
+        page?.elements.push(...elements);
+        // Negative Word margins specify an exact inset and permit overlap.
+        if (kind === "header" && margin.top >= 0) top = Math.max(top, extent);
+        if (kind === "footer" && margin.bottom >= 0) bottom = Math.max(bottom, extent);
+      }
+      return { top, bottom: size.height - bottom, height: Math.max(0, size.height - top - bottom) };
+    };
+    const measured = new Map<number, { index: number; area: ReturnType<typeof layoutPage> }>();
+    const areaFor = (start: PageStart) => {
+      const cached = measured.get(start.number);
+      if (cached?.index === start.index) return cached.area;
+      const area = layoutPage(start, totals);
+      measured.set(start.number, { index: start.index, area });
+      return area;
+    };
     let sectionIndex = 0;
     let section = sections[sectionIndex];
 
-    let pageNumber = 1;
+    let pageStart: PageStart = { number: 1, index: 0, first: true, displayed: section.running.start ?? 1 };
+    const pageStarts: (PageStart | undefined)[] = [];
+    const sectionPageCounts = sections.map(() => 0);
+    const continuation = (start: PageStart, offset = 1): PageStart => ({
+      number: start.number + offset, displayed: start.displayed + offset, index: sectionIndex, first: false,
+    });
+    const bodyArea = () => areaFor(pageStart);
+    const nextHeight = () => areaFor(continuation(pageStart)).height;
+    // The iterator asks about later pages before the caller flushes the current one.
+    const lineHeights = (start: PageStart) => (offset: number) => areaFor(continuation(start, offset)).height;
     let currentElements: CanvasElement[] = [];
     let currentBgColor: string | undefined;
-    let flowCursorY = section.margin.top;
+    let flowCursorY = bodyArea().top;
     // Keep the cursor at the content bottom until we know the next block and its page.
     let previousParagraph: PartialParagraphStyle | undefined;
     let kept: KeptGroup | undefined;
     let nextFlowZ = 10;
-    let firstSectionOnPage = 0;
-    const pageSections: { first: number; last: number; blank: boolean }[] = [];
 
-    const getActivePageSpec = () => ({ ...section.size, margin: section.margin });
+    // Page-relative anchors use the declared margins even when the body moves.
+    const getActivePageSpec = () => ({ ...section.size, margin: {
+      ...section.margin, top: Math.abs(section.margin.top), bottom: Math.abs(section.margin.bottom),
+    } });
 
     const flushPage = (forceEmpty = false, blank = false) => {
       kept = undefined;
       if (forceEmpty || currentElements.length > 0 || currentBgColor || pages.length === 0) {
         const reconstructed = this.reconstructVmlTables(currentElements);
-        pageSections.push({ first: firstSectionOnPage, last: sectionIndex, blank });
-        firstSectionOnPage = sectionIndex;
+        pageStarts.push(blank ? undefined : pageStart);
+        if (!blank) for (let i = pageStart.index; i <= sectionIndex; i++) sectionPageCounts[i]++;
         pages.push({
-          pageNumber,
+          pageNumber: pageStart.number,
           bounds: { x: 0, y: 0, ...section.size },
           backgroundColor: currentBgColor,
           elements: [...reconstructed].sort((a, b) => a.zIndex - b.zIndex),
         });
         currentElements = [];
         currentBgColor = undefined;
-        flowCursorY = section.margin.top;
+        pageStart = continuation(pageStart);
+        flowCursorY = bodyArea().top;
         previousParagraph = undefined;
         nextFlowZ = 10;
-        pageNumber++;
       }
     };
 
     const ensureVerticalSpace = (blockHeightPt: number) => {
-      const spec = getActivePageSpec();
-      const maxBottom = Math.max(spec.margin.top + 40, spec.height - spec.margin.bottom);
+      const maxBottom = bodyArea().bottom;
       if (currentElements.length > 0 && flowCursorY + blockHeightPt > maxBottom + 1e-6) {
         // Move only the measured suffix. Replaying source paragraphs here
         // would advance list counters and table numbering a second time.
-        if (kept && kept.index > 0 && flowCursorY - kept.top + blockHeightPt <= maxBottom - spec.margin.top + 1e-6) {
+        if (kept && kept.index > 0 && flowCursorY - kept.top + blockHeightPt <= nextHeight() + 1e-6) {
           const { index, top, split } = kept;
           const moving = currentElements.splice(index);
           const tail = split?.();
@@ -1395,20 +1484,18 @@ export class DocxCanvasParser {
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
-        const pageBottom = spec.height - spec.margin.bottom;
-        const available = pageBottom - spec.margin.top;
         const remaining = (minimum: number) => {
-          if (!kept) return pageBottom - flowCursorY;
+          if (!kept) return bodyArea().bottom - flowCursorY;
           ensureVerticalSpace(minimum);
           kept = undefined;
           // Subtracting a caption in twips can leave the first row a
           // fraction of a twip short even when the group fits exactly.
-          const space = pageBottom - flowCursorY;
+          const space = bodyArea().bottom - flowCursorY;
           return Math.abs(space - minimum) < 1e-6 ? minimum : space;
         };
-        for (const part of wordTableFragments(table, remaining, available)) {
+        for (const part of wordTableFragments(table, remaining, next => next ? nextHeight() : bodyArea().height)) {
           if (part.newPage && currentElements.length) flushPage();
-          if (part.extent > available) {
+          if (part.extent > bodyArea().height + 1e-6) {
             warnings.push(`Table ${bIdx}, rows ${part.start + 1}–${part.end} exceed the page height as an indivisible row group.`);
           }
           currentElements.push(wordTableElement(table, part, bIdx, flowCursorY, nextFlowZ++));
@@ -1516,7 +1603,7 @@ export class DocxCanvasParser {
                   if (attrs.fillcolor && attrs.filled !== "f") currentBgColor = vmlColor(attrs.fillcolor);
                   continue;
                 }
-                const element = this.parseVmlShape(shape, relsMap, pageNumber, partIdx++, styleSheet);
+                const element = this.parseVmlShape(shape, relsMap, pageStart.number, partIdx++, styleSheet);
                 if (!element) continue;
                 if (isInlineVmlShape(shape)) addInline(element);
                 else currentElements.push(element);
@@ -1525,17 +1612,15 @@ export class DocxCanvasParser {
           }
           finishRow();
           if (pending?.length) {
-            const bottom = spec.height - spec.margin.bottom;
-            const printable = bottom - spec.margin.top;
-            if (ensureVerticalSpace(before + wordMinimumHeight(pending, printable, pStyle))) before = 0;
-            const available = bottom - flowCursorY - before;
+            if (ensureVerticalSpace(before + wordMinimumHeight(pending, nextHeight(), pStyle))) before = 0;
+            const available = bodyArea().bottom - flowCursorY - before;
             // Keep the original gaps when pagination could leave an isolated
             // blank line or require a paragraph mark at the end of a box.
             if (splitLines && pStyle.lineHeightRule === "auto" &&
                 (!pending.some(r => r.emptyRun) || (!pStyle.keepNext && wordTextHeight(pending) <= available))) {
               linkManualRows(pending, nextPartId);
             }
-            for (const { first, end } of wordLinePages(pending, available, printable, pStyle.widowControl ?? true)) {
+            for (const { first, end } of wordLinePages(pending, available, lineHeights(pageStart), pStyle.widowControl ?? true)) {
               if (first > 0) flushPage(true);
               setPageSpacing(pending, first, end);
               const cut = pStyle.keepNext && end === pending.length ? keptLineStart(pStyle, first, end) : end;
@@ -1567,7 +1652,7 @@ export class DocxCanvasParser {
               }
               continue;
             }
-            const elem = this.parseVmlShape(sStr, relsMap, pageNumber, currentElements.length, styleSheet);
+            const elem = this.parseVmlShape(sStr, relsMap, pageStart.number, currentElements.length, styleSheet);
             if (elem) {
               currentElements.push(elem);
             }
@@ -1594,21 +1679,20 @@ export class DocxCanvasParser {
             flowCursorY,
             nextFlowZ,
             styleSheet,
-            pageNumber,
+            pageStart.number,
             bIdx * 100 + segIdx,
             listLabel, segIdx > 0
           );
           if (parsedFlow.element) {
             const element = parsedFlow.element;
-            const bottom = spec.height - spec.margin.bottom;
-            const printable = bottom - spec.margin.top;
             const height = element.bounds.height;
             const widowControl = paragraphStyle.widowControl ?? true;
             const lines = parsedFlow.lines;
             let firstOnPage = 0;
-            const minimum = wordMinimumHeight(lines, printable, paragraphStyle);
+            const minimum = wordMinimumHeight(lines, nextHeight(), paragraphStyle);
             if (ensureVerticalSpace(before + minimum)) before = 0;
-            if (flowCursorY + before + height <= bottom || lines.length === 1) {
+            const bottom = bodyArea().bottom;
+            if (flowCursorY + before + height <= bottom + 1e-6 || lines.length === 1) {
               element.bounds.y = flowCursorY + before;
               element.zIndex = nextFlowZ++;
               currentElements.push(element);
@@ -1616,7 +1700,7 @@ export class DocxCanvasParser {
             } else {
               flowCursorY += before;
               let index = 0;
-              for (const part of wordTextPages(element.textRuns!, lines, bottom - flowCursorY, printable, widowControl)) {
+              for (const part of wordTextPages(element.textRuns!, lines, bottom - flowCursorY, lineHeights(pageStart), widowControl)) {
                 if (index > 0) flushPage();
                 firstOnPage = part.first;
                 currentElements.push({
@@ -1662,10 +1746,10 @@ export class DocxCanvasParser {
         if (!continuous) {
           flushPage(true);
           // A facing-page section may need an entirely blank sheet, including its running content.
-          if ((next.startType === "evenPage" && pageNumber % 2 === 1) ||
-              (next.startType === "oddPage" && pageNumber % 2 === 0)) flushPage(true, true);
-          flowCursorY = next.margin.top;
-          firstSectionOnPage = sectionIndex + 1;
+          if ((next.startType === "evenPage" && pageStart.number % 2 === 1) ||
+              (next.startType === "oddPage" && pageStart.number % 2 === 0)) flushPage(true, true);
+          pageStart = { ...pageStart, index: sectionIndex + 1, first: true, displayed: next.running.start ?? pageStart.displayed };
+          flowCursorY = bodyArea().top;
         }
         sectionIndex++;
         section = next;
@@ -1676,45 +1760,28 @@ export class DocxCanvasParser {
     flushPage(true);
 
     if (runningParts.size > 0) {
-      const evenOdd = isWordToggleEnabled(settings ?? "", "w:evenAndOddHeaders");
-      const cache = new Map<string, { blocks: BodyBlock[]; images: Map<string, string> }>();
-      const sectionPageCounts = sections.map(() => 0);
-      const firstPageForSection: number[] = [];
-      for (const [i, span] of pageSections.entries()) {
-        if (span.blank) continue;
-        for (let s = span.first; s <= span.last; s++) {
-          sectionPageCounts[s]++;
-          firstPageForSection[s] ??= i;
-        }
-      }
-      let displayedPage = 0;
+      const actual = { pages: pages.length, sections: sectionPageCounts };
+      const loaded = new Set<string>();
+      let changed = false;
       for (const [i, page] of pages.entries()) {
-        if (pageSections[i].blank) {
-          displayedPage++;
-          continue;
+        const start = pageStarts[i];
+        if (!start) continue;
+        for (const kind of kinds) {
+          const part = runningParts.get(sections[start.index].running[kind][variantOf(start)]);
+          if (!part || loaded.has(part)) continue;
+          const story = stories.get(part);
+          if (story) story.images = await readRelationships(part);
+          loaded.add(part);
         }
-        const index = pageSections[i].first;
-        const first = firstPageForSection[index] === i;
-        const { running, margin } = sections[index];
-        displayedPage = first && running.start !== undefined ? running.start : displayedPage + 1;
-        const variant = first && running.firstPageDifferent ? "first" : evenOdd && displayedPage % 2 === 0 ? "even" : "default";
-        for (const kind of ["header", "footer"] as const) {
-          const id = running[kind][variant];
-          if (!id) continue;
-          const part = runningParts.get(id);
-          if (!part || !zip.file(part)) {
-            if (first) warnings.push("Missing " + kind + " part for relationship " + id);
-            continue;
-          }
-          if (!cache.has(part)) {
-            cache.set(part, { blocks: extractTopLevelBodyBlocks(await zip.file(part)!.async("string")), images: await readRelationships(part) });
-          }
-          const story = cache.get(part)!;
-          const fields = { PAGE: displayedPage, NUMPAGES: pages.length, SECTION: index + 1, SECTIONPAGES: sectionPageCounts[index] };
-          const blocks = story.blocks.map(b => ({ ...b, xml: expandPageFields(b.xml, fields, running.format) }));
-          const elements = this.layoutRunningContent(blocks, page, margin, kind, running, styleSheet, numberingXml, story.images);
-          page.elements.push(...elements);
-        }
+        const area = layoutPage(start, actual, page);
+        const original = areaFor(start);
+        changed ||= area.top !== original.top || area.bottom !== original.bottom;
+      }
+      // NUMPAGES / SECTIONPAGES can wrap a line when the final count gains
+      // a digit. Retry only for a geometry change, with a bound for cycles.
+      if (changed) {
+        if (pass < 4) return this.layoutDocument(zip, actual, pass + 1);
+        warnings.push("Page count fields changed the running area after repeated pagination.");
       }
     }
 
@@ -2352,13 +2419,14 @@ export class DocxCanvasParser {
   }
 
   private layoutRunningContent(
-    blocks: BodyBlock[], page: CanvasPage, margin: Required<CanvasPadding>, kind: "header" | "footer",
+    blocks: BodyBlock[], pageNumber: number, size: { width: number; height: number },
+    margin: Required<CanvasPadding>, kind: "header" | "footer",
     running: RunningContent, styles: WordStyleSheet, numberingXml: string, images: Map<string, string>
-  ): CanvasElement[] {
+  ) {
     const elements: CanvasElement[] = [];
-    const width = Math.max(24, page.bounds.width - margin.left - margin.right);
+    const width = Math.max(24, size.width - margin.left - margin.right);
     const numbering = new WordNumbering(numberingXml);
-    const spec = { width: page.bounds.width, height: page.bounds.height, margin };
+    const spec = { ...size, margin: { ...margin, top: Math.abs(margin.top), bottom: Math.abs(margin.bottom) } };
     const fixed = new Set<CanvasElement>();
     let cursor = 0;
     let previous: PartialParagraphStyle | undefined;
@@ -2382,7 +2450,7 @@ export class DocxCanvasParser {
       const inline = block.xml.includes("<wp:inline");
       const top = cursor + paragraphGap(previous, style);
       if (!inline) {
-        const flow = this.parseFlowParagraph(paragraph, style, margin.left, width, top, 0, styles, page.pageNumber, i, label);
+        const flow = this.parseFlowParagraph(paragraph, style, margin.left, width, top, 0, styles, pageNumber, i, label);
         if (flow.element) {
           elements.push(flow.element);
           bottom = flow.element.bounds.y + flow.element.bounds.height;
@@ -2434,13 +2502,14 @@ export class DocxCanvasParser {
       placeRow();
     }
     // Word anchors the bottom of the footer after its final paragraph gap.
-    const offset = kind === "header" ? running.headerPt :
-      page.bounds.height - running.footerPt - bottom - (previous?.spaceAfterPt ?? 0);
+    const height = bottom + (previous?.spaceAfterPt ?? 0);
+    const offset = kind === "header" ? running.headerPt : size.height - running.footerPt - height;
     for (const [index, element] of elements.entries()) {
-      element.id = kind + "_" + page.pageNumber + "_" + index;
+      element.id = kind + "_" + pageNumber + "_" + index;
       if (!fixed.has(element)) element.bounds.y += offset;
     }
-    return elements;
+    const inset = kind === "header" ? running.headerPt : running.footerPt;
+    return { elements, extent: height > 0 ? inset + height : 0 };
   }
 
   private parseFlowParagraph(
@@ -2701,7 +2770,7 @@ export class DocxCanvasParser {
 
     const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
     const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();
-    const mergeParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
+    const splitParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
     const rowMarginsPt: WordTableSource["rowMarginsPt"] = [];
@@ -2715,6 +2784,7 @@ export class DocxCanvasParser {
       const explicitRowHPt = trHeight["w:hRule"] !== "auto" && Number.isFinite(requested) && requested > 0
         ? requested : 0;
       if (explicitRowHPt && trHeight["w:hRule"] === "exact") fixedRows.add(r);
+      const allowSplit = !fixedRows.has(r) && !isWordToggleEnabled(trPrXml, "w:cantSplit");
 
       const rowCells: CanvasTableCell[] = [];
       let colCursor = row.before;
@@ -2778,7 +2848,9 @@ export class DocxCanvasParser {
           verticalAlign,
         };
 
-        if (vMergeVal === "restart" && parts.length > 1) mergeParagraphs.set(cellObj, parts);
+        if ((vMergeVal === "restart" && parts.length > 1) || (!vMergeMatch && allowSplit)) {
+          splitParagraphs.set(cellObj, parts);
+        }
         rowCells.push(cellObj);
         for (let dc = 0; dc < colSpan && colCursor + dc < colCount; dc++) {
           activeVMerge[colCursor + dc] = vMergeVal === "restart" ? cellObj : null;
@@ -2813,7 +2885,7 @@ export class DocxCanvasParser {
     return {
       x: tableX, width: tableTotalW,
       headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
-      colWidthsPt, rowHeightsPt, rowMarginsPt, cells, fixedRows, borders, mergeBorders, mergeParagraphs,
+      colWidthsPt, rowHeightsPt, rowMarginsPt, cells, fixedRows, borders, mergeBorders, splitParagraphs,
     };
   }
 

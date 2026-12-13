@@ -903,22 +903,28 @@ export function wordMinimumHeight(
   return fitHeight(lines.slice(0, count));
 }
 
+/** Offset 1 denotes the first continuation page, whose running stories may differ. */
+type ContinuationHeight = number | ((offset: number) => number);
+
 /** Paginate measured rows before deciding how to represent their content. */
-export function* wordLinePages(lines: PageLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
+export function* wordLinePages(lines: PageLine[], firstHeight: number, fullHeight: ContinuationHeight, widowControl: boolean) {
+  const heightAt = (offset: number) => typeof fullHeight === "number" ? fullHeight : fullHeight(offset);
   let first = 0;
+  let page = 0;
   while (first < lines.length) {
-    const available = first === 0 ? firstHeight : fullHeight;
+    const available = page === 0 ? firstHeight : heightAt(page);
     let end = first;
     let height = 0;
     do {
       height += lines[end++].height;
     } while (end < lines.length && height + lines[end].height - (lines[end].extraAfterPt ?? 0) <= available + 1e-6);
     if (widowControl && end - first > 2 && end === lines.length - 1 &&
-        fitHeight(lines.slice(end - 1, end + 1)) <= fullHeight) {
+        fitHeight(lines.slice(end - 1, end + 1)) <= heightAt(page + 1)) {
       height -= lines[--end].height;
     }
     yield { first, end, height };
     first = end;
+    page++;
   }
 }
 
@@ -978,7 +984,7 @@ export function wordTextRange(
   };
 }
 
-export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHeight: number, fullHeight: number, widowControl: boolean) {
+export function* wordTextPages(runs: CanvasTextRun[], lines: TextLine[], firstHeight: number, fullHeight: ContinuationHeight, widowControl: boolean) {
   const takeRuns = wordRunSlicer(runs);
   for (const { first, end, height } of wordLinePages(lines, firstHeight, fullHeight, widowControl)) {
     const { textRuns: runs, ...spacing } = wordTextRange(takeRuns, lines, first, end);
