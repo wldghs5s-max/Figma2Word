@@ -63,11 +63,13 @@ function withoutHiddenDrawings(xml: string) {
   });
 }
 
-/** A hidden group suppresses its children even when an individual child has
- * no visibility style. Remove it before looking for shapes or image usage. */
-export function withoutHiddenVmlGroups(xml: string, hidden: (style: string) => boolean) {
-  if (!xml.includes("<v:group")) return xml;
-  return omitSubtrees(xml, /<(\/?)v:(group)\b[^>]*>/g, (_, after, end, start) =>
+/** A hidden group or shape suppresses all its descendants. A hidden
+ * child, however, must leave the enclosing text box and siblings intact. */
+export function withoutHiddenVmlObjects(xml: string, hidden: (style: string) => boolean) {
+  // Style property names can contain XML character references.
+  if (!xml.includes("<v:")) return xml;
+  const objects = /<(\/?)v:(group|rect|roundrect|shape|line|oval|polyline)\b[^>]*>/g;
+  return omitSubtrees(xml, objects, (_, after, end, start) =>
     !end && hidden(parseXmlAttributes(xml.slice(start, after)).style ?? ""));
 }
 

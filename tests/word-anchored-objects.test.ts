@@ -223,3 +223,61 @@ it.each(["header", "footer"])("places an inline VML picture in the %s paragraph"
     expect(items.flatMap(e => e.textRuns?.map(r => r.text) ?? []).join("").replace(/\uFFFC/g, "")).toContain("FirstLast");
   }
 });
+
+function pictureBox(kind: string, picture: string) {
+  const content = '<w:txbxContent>' + paragraph("Pre</w:t>" + picture + "<w:t>Post") + '</w:txbxContent>';
+  if (kind === "drawing") return anchor('<wps:wsp><wps:spPr><a:prstGeom prst="rect"/></wps:spPr>' +
+    '<wps:txbx>' + content + '</wps:txbx><wps:bodyPr/></wps:wsp>');
+  return '<w:pict><v:' + kind + ' style="position:absolute;width:80pt;height:30pt;' +
+    'margin-left:10pt;margin-top:20pt;' + relative + '"><v:textbox>' + content + '</v:textbox></v:' + kind + '></w:pict>';
+}
+
+it.each(["drawing", "rect", "shape"])("distinguishes a %s text box from its inner VML picture", async kind => {
+  const picture = inlineVmlImage.replace("<v:imagedata", '<v:shadow on="t"/><v:imagedata');
+  for (const { canvasDocument, hwpxBuffer } of await paths("header", pictureBox(kind, picture))) {
+    const page = canvasDocument.pages[0].elements;
+    expect(page.find(e => e.tableData)!.tableData!.cells[0][0].textRuns.map(r => r.text).join("")).toBe("FirstLast");
+    const boxes = page.filter(e => e.textRuns?.some(r => r.inlinePicture));
+    expect(boxes).toHaveLength(1);
+    const box = boxes[0];
+    expect(box.bounds).toEqual({ x: 35, y: 60, width: 80, height: 30 });
+    expect(box.style?.shadow).toBeFalsy();
+    expect(box.textRuns!.map(r => r.inlinePicture ? "*" : r.text).join("")).toBe("Pre*Post");
+    const image = box.textRuns!.find(r => r.inlinePicture)!.inlinePicture!;
+    expect(image).toMatchObject({ widthPt: 12, heightPt: 8 });
+    expect(Buffer.from(canvasDocument.resources[image.imageRef].data)).toEqual(pixel);
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    expect((await output.file("Contents/section0.xml")!.async("string")).match(/<hp:pic\b/g)).toHaveLength(1);
+  }
+});
+
+it.each(["rect", "shape"])("drops only the hidden child of a %s without losing its siblings", async kind => {
+  const hidden = inlineVmlImage.replace("width:", "visibility:hidden;width:");
+  for (const { canvasDocument } of await paths("body", pictureBox(kind, hidden))) {
+    const items = canvasDocument.pages[0].elements;
+    expect(items.some(e => e.textRuns?.map(r => r.text).join("") === "PrePost")).toBe(true);
+    expect(Object.keys(canvasDocument.resources)).toHaveLength(0);
+  }
+  for (const { canvasDocument } of await paths("body", pictureBox(kind, hidden) + inlineVmlImage)) {
+    const items = canvasDocument.pages[0].elements;
+    const runs = items.find(e => e.tableData)!.tableData!.cells[0][0].textRuns;
+    expect(runs.map(r => r.inlinePicture ? "*" : r.text).join("")).toBe("First*Last");
+    expect(items.some(e => e.textRuns?.map(r => r.text).join("") === "PrePost")).toBe(true);
+    expect(Object.keys(canvasDocument.resources)).toHaveLength(1);
+  }
+});
+
+it.each(["visibili&#116;y:hidden", "displa&#x79;:none"])("decodes VML style names before filtering %s", async style => {
+  const group = vml.replace("<w:pict>", '<w:pict><v:group style="' + style + '">')
+    .replace("</w:pict>", "</v:group></w:pict>");
+  const hide = (s: string) => s.replace("position:absolute", "position:absolute;" + style);
+  for (const xml of [hide(vml), group, hide(pictureBox("rect", inlineVmlImage))]) {
+    for (const { canvasDocument, hwpxBuffer } of await paths("body", xml, false)) {
+      expect(canvasDocument.pages[0].elements.some(e => e.imageRef)).toBe(false);
+      expect(Object.keys(canvasDocument.resources)).toHaveLength(0);
+      const hwpx = await JSZip.loadAsync(hwpxBuffer!);
+      const docx = await JSZip.loadAsync(await new DocxCanvasRenderer().renderToBuffer(canvasDocument));
+      for (const pkg of [docx, hwpx]) expect(pkg.file(/\.png$/i)).toHaveLength(0);
+    }
+  }
+});

@@ -30,7 +30,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMarkup } from "./wordXml.js";
 import { wordDocumentTitle } from "./wordDocumentTitle.js";
 import { WordCellTextBoxes } from "./wordCellTextBoxes.js";
-import { currentWordProperties, visibleWordContent, withoutHiddenVmlGroups } from "./wordVisibleContent.js";
+import { currentWordProperties, visibleWordContent, withoutHiddenVmlObjects } from "./wordVisibleContent.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
@@ -56,8 +56,11 @@ function vmlColor(color: string): string {
     : color;
 }
 
-const vmlShapePattern =
-  /<v:(rect|roundrect|shape|line|oval|polyline)\b[^>]*\/>|<v:(rect|roundrect|shape|line|oval|polyline)\b[\s\S]*?<\/v:\2>/g;
+/** A text box may contain a picture with the very same VML tag. Each
+ * paragraph owns only the outer shapes, including any adjacent siblings. */
+function outerVmlShapes(xml: string) {
+  return outerWordElements(xml, /<\/?v:(rect|roundrect|shape|line|oval|polyline)(?:\s[^>]*?)?\/?>/g);
+}
 
 function isInlineVmlShape(shapeXml: string): boolean {
   if (/^<v:line\b/i.test(shapeXml)) return false;
@@ -1393,19 +1396,14 @@ function imageReferences(xml: string) {
 /** Track relationship IDs within their own part. A header and the body can
  * use the same ID for different files, or different IDs for one file. */
 function readWordStory(bodyContent: string, styles: WordStyleSheet) {
-  const selected = withoutHiddenVmlGroups(selectWordShapeChoices(bodyContent), style => hiddenVml(parseVmlStyle(style)));
+  const selected = withoutHiddenVmlObjects(selectWordShapeChoices(bodyContent), style => hiddenVml(parseVmlStyle(style)));
   const visible = visibleWordContent(selected, styles,
     styles.hasTableVisibility ? xml => wordCellVisibility(xml, styles) : undefined);
   const blocks = outerWordElements<BodyBlock["kind"]>(visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
   // Read the original markup too. Selecting a shape can discard its entire
   // alternate representation, including references in a hidden fallback.
   const references = imageReferences(bodyContent);
-  // VML display rules are otherwise applied only at shape parsing time.
-  const shown = references.size && visible.includes("<v:") ? visible.replace(vmlShapePattern, shape => {
-    const attrs = parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "");
-    return hiddenVml(parseVmlStyle(attrs.style ?? "")) ? "" : shape;
-  }) : visible;
-  return { blocks, references, visibleImages: shown === bodyContent ? references : imageReferences(shown) };
+  return { blocks, references, visibleImages: !references.size || visible === bodyContent ? references : imageReferences(visible) };
 }
 
 function sectionStartType(xml: string): string {
@@ -1602,26 +1600,31 @@ function floatingVmlObject(shape: string) {
   return shape.startsWith("<v:line") || shape.includes("<v:imagedata") || shape.includes("<v:textbox");
 }
 
-/** Only detach floating objects with page coordinates. A VML picture
- * can contain several shapes, including ones that still belong to the run. */
+/** A VML picture can contain several shapes. Inside a text box there is
+ * no table to own floating shapes, but inline images still belong to the run. */
 function collectCellBoxes(
-  xml: string, kind: "pict" | "drawing", runs: CanvasTextRun[], boxes: CellBox[], inline: (shape: string) => void
+  xml: string, kind: "pict" | "drawing", runs: CanvasTextRun[], boxes: CellBox[] | undefined, inline: (shape: string) => void
 ) {
   if (kind === "pict") {
     if (xml.includes("<v:group")) return xml;
-    return xml.replace(vmlShapePattern, shape => {
-      if (!floatingVmlObject(shape)) return shape;
+    let rest = "", cursor = 0;
+    for (const { xml: shape, start } of outerVmlShapes(xml)) {
+      if (!floatingVmlObject(shape)) continue;
       if (isInlineVmlShape(shape)) {
-        if (!shape.includes("<v:textbox") && !vmlPicture(shape)) return shape;
+        if (!vmlPicture(shape) && !(boxes && shape.includes("<v:textbox"))) continue;
         inline(shape);
-        return "";
+      } else {
+        if (!boxes) continue;
+        const st = parseVmlStyle(parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "").style ?? "");
+        if (!pageAxis(vmlAxis(st, "horizontal")) || !pageAxis(vmlAxis(st, "vertical"))) continue;
+        boxes.push({ xml: shape, run: runs.length, behind: Number(st["z-index"]) < 0 });
       }
-      const st = parseVmlStyle(parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "").style ?? "");
-      if (!pageAxis(vmlAxis(st, "horizontal")) || !pageAxis(vmlAxis(st, "vertical"))) return shape;
-      boxes.push({ xml: shape, run: runs.length, behind: Number(st["z-index"]) < 0 });
-      return "";
-    });
+      rest += xml.slice(cursor, start);
+      cursor = start + shape.length;
+    }
+    return rest + xml.slice(cursor);
   }
+  if (!boxes) return xml;
   const anchor = xml.match(/<wp:anchor\b[^>]*>/)?.[0];
   if (!anchor || inlineDrawing(xml) || xml.includes("<wpg:wgp")) return xml;
   if (!xml.includes("<wps:txbx") && !xml.includes("<pic:pic") && !isWordLine(xml)) return xml;
@@ -2064,7 +2067,7 @@ export class DocxCanvasParser {
         const pStr = pSegments[segIdx];
         let before = segIdx === 0 ? paragraphGap(previousParagraph, paragraphStyle) : 0;
         const segment = pStr === rawParagraph ? outer : paragraphContent(pStr);
-        const shapes = Array.from(segment.picts.matchAll(vmlShapePattern), m => m[0]);
+        const shapes = outerVmlShapes(segment.picts).map(s => s.xml);
         const hasInlineVml = shapes.some((s) => !s.includes('id="bg_') && isInlineVmlShape(s));
 
         if (hasInlineVml || segment.inline) {
@@ -2150,7 +2153,7 @@ export class DocxCanvasParser {
                 }
               }
             } else {
-              for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
+              for (const { xml: shape } of outerVmlShapes(part.xml)) {
                 if (shape.includes('id="bg_')) {
                   const attrs = parseXmlAttributes(shape);
                   if (attrs.fillcolor && attrs.filled !== "f") currentBgColor = vmlColor(attrs.fillcolor);
@@ -2445,8 +2448,10 @@ export class DocxCanvasParser {
       (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
 
     const zIndex = parseInt(styleMap["z-index"] || "1", 10);
-    const strokeDashed =
-      shapeXml.includes('dashstyle="dash"') || shapeXml.includes('dashstyle="dot"') || undefined;
+    // Child pictures have their own styles and relationships. Read the
+    // frame separately, and keep the original paragraphs for the text runs.
+    const frame = shapeXml.includes("<w:pict") ? paragraphContent(shapeXml).text : shapeXml;
+    const strokeDashed = frame.includes('dashstyle="dash"') || frame.includes('dashstyle="dot"') || undefined;
 
     const position = (width: number, height: number, left = 0, top = 0) => {
       const h = vmlAxis(styleMap, "horizontal", left);
@@ -2481,7 +2486,7 @@ export class DocxCanvasParser {
         wordStory,
         name: elementName || "Line",
         type: "line",
-        gridBorder: gridLine ? readGridBorder(shapeXml, strokeColor!, strokeWidth) : undefined,
+        gridBorder: gridLine ? readGridBorder(frame, strokeColor!, strokeWidth) : undefined,
         bounds: { ...bounds, ...origin }, lineDirection,
         zIndex,
         style: {
@@ -2515,7 +2520,7 @@ export class DocxCanvasParser {
     if (wordCell) {
       if (cellShape[3]) cellInfo.tableGrid = cellShape[3];
       cellInfo.cellOutline = strokeWidth && strokeWidth > 0
-        ? readGridBorder(shapeXml, strokeColor ?? "#000000", strokeWidth)
+        ? readGridBorder(frame, strokeColor ?? "#000000", strokeWidth)
         : { color: "#000000", widthPt: 0, style: "NONE" };
     }
 
@@ -2533,7 +2538,7 @@ export class DocxCanvasParser {
 
     // 1b. Shadow (<v:shadow>)
     let shadow: CanvasStyle["shadow"] = undefined;
-    const shadowMatch = shapeXml.match(/<v:shadow\b[^>]*>/);
+    const shadowMatch = frame.match(/<v:shadow\b[^>]*>/);
     if (shadowMatch) {
       const sAttrs = parseXmlAttributes(shadowMatch[0]);
       if (sAttrs["on"] === "t" || sAttrs["on"] === "true") {
@@ -2563,7 +2568,7 @@ export class DocxCanvasParser {
 
     let fillOpacity: number | undefined;
     let gradient: CanvasStyle["gradient"];
-    const vFillMatch = shapeXml.match(/<v:fill\b[^>]*>/);
+    const vFillMatch = frame.match(/<v:fill\b[^>]*>/);
     if (vFillMatch) {
       const fAttrs = parseXmlAttributes(vFillMatch[0]);
       if (filled && fAttrs.type === "gradient") {
@@ -2605,7 +2610,7 @@ export class DocxCanvasParser {
     };
 
     // 2. Check imagedata
-    const imgTagMatch = shapeXml.match(/<v:imagedata\b[\s\S]*?>/);
+    const imgTagMatch = frame.match(/<v:imagedata\b[^>]*>/);
     if (imgTagMatch) {
       const imgAttrs = parseXmlAttributes(imgTagMatch[0]);
       const rId = imgAttrs["r:id"] || imgAttrs["id"];
@@ -2647,7 +2652,7 @@ export class DocxCanvasParser {
     // 3. Check textbox, padding & vertical alignment
     let innerPaddingPt: CanvasPadding | undefined;
     let verticalAlign: "top" | "center" | "bottom" | undefined;
-    const textboxTagMatch = shapeXml.match(/<v:textbox\b[\s\S]*?>/);
+    const textboxTagMatch = frame.match(/<v:textbox\b[^>]*>/);
     let autoFit: boolean | undefined;
     if (textboxTagMatch) {
       const tbAttrs = parseXmlAttributes(textboxTagMatch[0]);
@@ -2934,7 +2939,9 @@ export class DocxCanvasParser {
     xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>,
     tabTokens?: Set<CanvasTextRun>, boxes?: CellBox[], inline?: WordCellTextBoxes
   ): CanvasTextRun[] {
-    if (!xml.includes("<w:drawing") && !tabTokens && !boxes) return this.extractRunsFromParagraphXml(xml, style, sheet, width);
+    if (!boxes && !tabTokens && !xml.includes("<w:drawing") && !xml.includes("<v:imagedata")) {
+      return this.extractRunsFromParagraphXml(xml, style, sheet, width);
+    }
     if (xml.includes("<w:tab")) tabTokens ??= new Set();
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
@@ -2955,7 +2962,7 @@ export class DocxCanvasParser {
       }
     };
     for (const part of paragraphParts(xml, style, sheet)) {
-      const content = boxes && part.kind !== "text"
+      const content = part.kind !== "text"
         ? collectCellBoxes(part.xml, part.kind, runs, boxes, shape => addVml(shape, part.inlinePictureStyle)) : part.xml;
       if (!content) continue;
       if (part.kind !== "drawing") {
@@ -3131,7 +3138,7 @@ export class DocxCanvasParser {
       const style = this.resolveParagraphStyle(paragraph, styles);
       const label = numbering.next(style);
       const shapes = outer.picts && !outer.picts.includes("<v:group")
-        ? Array.from(outer.picts.matchAll(vmlShapePattern), m => m[0]) : [];
+        ? outerVmlShapes(outer.picts).map(s => s.xml) : [];
       const inlineObject = (shape: string) => {
         if (inlineVmlTextBox(shape)) return true;
         if (!vmlPicture(shape) || !isInlineVmlShape(shape)) return false;
@@ -3196,7 +3203,7 @@ export class DocxCanvasParser {
         } else if (part.kind === "pict" && !part.xml.includes("<v:group")) {
           // Floating objects have their own coordinates. They neither
           // reserve space for the story nor move with its final offset.
-          for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
+          for (const { xml: shape } of outerVmlShapes(part.xml)) {
             if (!floatingVmlObject(shape) || (isInlineVmlShape(shape) && !inlineObject(shape))) continue;
             const box = this.parseVmlShape(shape, images, pageNumber, elements.length, styles, spec);
             if (!box || (box.type === "image" && !box.imageRef)) continue;
