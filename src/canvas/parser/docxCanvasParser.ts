@@ -1502,7 +1502,8 @@ export class DocxCanvasParser {
       if (block.kind === "tbl") {
         const spec = getActivePageSpec();
         const contentW = Math.max(100, spec.width - spec.margin.left - spec.margin.right);
-        const table = this.parseNativeWordTable(content, spec.margin.left, contentW, styleSheet, numbering, relsMap);
+        const table = this.parseNativeWordTable(content, spec.margin.left, contentW, styleSheet, numbering, relsMap,
+          bodyFields.present ? run => bodyFields.repeatedRun(run, pageStart.displayed + 1) : undefined);
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
@@ -2737,7 +2738,11 @@ export class DocxCanvasParser {
   /** Native table cells and their VML representation use the same paragraph and baseline rules. */
   private parseCellParagraphs(
     tcParaXmls: string[], innerWidth: number, styleSheet: WordStyleSheet, images: Map<string, string>,
-    native?: { numbering: WordNumbering; tableTextStyle?: PartialParagraphStyle }
+    native?: {
+      numbering: WordNumbering;
+      tableTextStyle?: PartialParagraphStyle;
+      repeatRun?: (run: CanvasTextRun) => CanvasTextRun;
+    }
   ) {
     const parts: MeasuredCellParagraph[] = [];
     let previous: PartialParagraphStyle | undefined;
@@ -2779,6 +2784,11 @@ export class DocxCanvasParser {
         return { part, lines: layout.lines };
       };
       const { part, lines } = measure(pRuns, true, true);
+      const repeat = native?.repeatRun;
+      if (repeat && pXml.includes("f2wPageField=")) {
+        // Reuse the original list labels and picture runs without advancing numbering.
+        part.repeat = () => measure(pRuns.map(repeat), true, true).part;
+      }
       if (native && lines.length > 1) {
         // Match the offsets used by measurePictureParagraph without replacing
         // the original picture run's formatting. Each trial can revisit a cut.
@@ -2800,7 +2810,8 @@ export class DocxCanvasParser {
     maxWidthPt: number,
     styleSheet: WordStyleSheet,
     numbering: WordNumbering,
-    images: Map<string, string>
+    images: Map<string, string>,
+    repeatRun?: (run: CanvasTextRun) => CanvasTextRun
   ): WordTableSource | null {
     const firstRow = tblXml.search(/<w:tr\b/);
     if (firstRow < 0) return null;
@@ -2847,6 +2858,10 @@ export class DocxCanvasParser {
     const splitParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
+    const firstBodyRow = rows.findIndex(row => !isWordToggleEnabled(row.trPr, "w:tblHeader"));
+    const headerRowCount = firstBodyRow < 0 ? rows.length : firstBodyRow;
+    const headerMinima: number[] = [];
+    const dynamicCells = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const rowMarginsPt: WordTableSource["rowMarginsPt"] = [];
     const fixedRows = new Set<number>();
     const splittableRows = new Set<number>();
@@ -2858,6 +2873,7 @@ export class DocxCanvasParser {
       const requested = Number(trHeight["w:val"]) / 20;
       const explicitRowHPt = trHeight["w:hRule"] !== "auto" && Number.isFinite(requested) && requested > 0
         ? requested : 0;
+      if (r < headerRowCount) headerMinima.push(explicitRowHPt);
       if (explicitRowHPt && trHeight["w:hRule"] === "exact") fixedRows.add(r);
       if (!fixedRows.has(r) && !isWordToggleEnabled(trPrXml, "w:cantSplit")) splittableRows.add(r);
 
@@ -2905,7 +2921,9 @@ export class DocxCanvasParser {
         const verticalAlign = wordCellAlign(tcPrXml) ?? styledAlign ?? "top";
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
-        const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, { numbering, tableTextStyle });
+        const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, {
+          numbering, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
+        });
         const neededCellH = Math.max(1, height);
         if (!fixedRows.has(r) && !vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH);
 
@@ -2926,6 +2944,7 @@ export class DocxCanvasParser {
         if (vMergeVal === "restart" || splittableRows.has(r)) {
           splitParagraphs.set(cellObj, parts);
         }
+        if (parts.some(part => part.repeat)) dynamicCells.set(cellObj, parts);
         rowCells.push(cellObj);
         for (let dc = 0; dc < colSpan && colCursor + dc < colCount; dc++) {
           activeVMerge[colCursor + dc] = vMergeVal === "restart" ? cellObj : null;
@@ -2956,10 +2975,28 @@ export class DocxCanvasParser {
       tableX = marginLeftPt + (maxWidthPt - tableTotalW);
     }
 
-    const firstBodyRow = rows.findIndex(row => !isWordToggleEnabled(row.trPr, "w:tblHeader"));
     return {
       x: tableX, width: tableTotalW,
-      headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
+      headerRowCount,
+      repeatHeader: !dynamicCells.size ? undefined : () => {
+        const heights = rowHeightsPt.slice(0, headerRowCount);
+        const rows = cells.slice(0, headerRowCount).map((row, r) => {
+          const updated = row.map(cell => {
+            const original = dynamicCells.get(cell);
+            if (!original) return cell;
+            const parts = original.map(part => part.repeat?.() ?? part);
+            const heightPt = Math.max(1, parts.reduce((sum, p) => sum + p.heightPt, 0));
+            return { ...cell, ...wordCellContent(parts), heightPt };
+          });
+          if (!fixedRows.has(r) && row.some(cell => dynamicCells.has(cell))) {
+            const height = updated.reduce((h, cell) => cell.rowSpan ? h : Math.max(h, cell.heightPt), headerMinima[r]);
+            const { top, bottom } = rowMarginsPt[r];
+            heights[r] = (height || (styleSheet.defaults.fontSizePt ?? 10) * 1.2) + top + bottom;
+          }
+          return updated;
+        });
+        return { cells: rows, rowHeightsPt: heights };
+      },
       colWidthsPt, rowHeightsPt, rowMarginsPt, cells, fixedRows, splittableRows, borders, mergeBorders, splitParagraphs,
     };
   }

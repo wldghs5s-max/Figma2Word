@@ -406,3 +406,37 @@ it("preserves literal text surrounding two fields in the same run on subsequent 
   expect(pages.map(pageText)).toEqual(pages.map((_, i) => ("(" + (i + 1) + "/10)").repeat(i === 9 ? 1 : 8)));
   expect(xml).not.toContain("f2wPageField");
 });
+
+async function numberedHeader(format: string, start: number, rowHeight = 110, headerHeight = "") {
+  const style = '<w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/><w:b/><w:sz w:val="32"/></w:rPr>';
+  const label = (s: string) => '<w:r>' + style + '<w:t xml:space="preserve">' + s + '</w:t></w:r>';
+  const heading = bodyFields(label("Page ") + '<w:fldSimple w:instr="PAGE">' + label("88") + '</w:fldSimple>');
+  const row = (properties: string, contents: string) => '<w:tr><w:trPr><w:cantSplit/>' + properties +
+    '</w:trPr><w:tc>' + contents + '</w:tc></w:tr>';
+  const rows = Array.from({ length: rowHeight === 110 ? 4 : 8 }, (_, i) =>
+    row('<w:trHeight w:hRule="exact" w:val="' + rowHeight * 20 + '"/>', paragraph("R" + (i + 1))));
+  const table = '<w:tbl><w:tblPr><w:tblCellMar><w:left w:type="dxa" w:w="0"/><w:right w:type="dxa" w:w="0"/>' +
+    '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="1240"/></w:tblGrid>' +
+    row("<w:tblHeader/>" + headerHeight, heading) + rows.join("") + "</w:tbl>";
+  const props = '<w:pgNumType w:start="' + start + '" w:fmt="' + format + '"/>';
+  return convert(table + paragraph("End") + section(props).replace('w:h="4000"', 'w:h="4600"'), {});
+}
+
+it.each([
+  ["decimal", 8, "", [20, 20, 40, 40]],
+  ["upperRoman", 7, "", [40, 40, 40, 20]],
+  ["decimal", 8, '<w:trHeight w:hRule="atLeast" w:val="600"/>', [30, 30, 40, 40]],
+  ["decimal", 8, '<w:trHeight w:hRule="exact" w:val="1000"/>', [50, 50, 50, 50]],
+] as const)("remeasures repeated %s fields starting at %i with row height '%s'", async (format, start, height, expected) => {
+  const { pages } = await numberedHeader(format, start, 110, height);
+  expect(pages.map(p => p.elements[0].tableData!.rowHeightsPt![0])).toEqual(expected);
+  expect(pages.map(p => p.elements[0].tableData!.cells[0][0].heightPt)).toEqual(expected);
+  expect(pages.at(-1)!.elements.at(-1)!.bounds.y).toBe(130 + expected[3]);
+});
+
+it("uses the new heading height when fitting body rows and advancing to the next sheet", async () => {
+  const { pages } = await numberedHeader("decimal", 8, 80);
+  expect(pages.map(pageText)).toEqual([
+    "Page 8R1R2", "Page 9R3R4", "Page 10R5", "Page 11R6", "Page 12R7", "Page 13R8End",
+  ]);
+});

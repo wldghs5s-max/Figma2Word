@@ -121,6 +121,12 @@ export function bodyFieldRun(run: CanvasTextRun, index: number): FieldRun {
   return { ...run, [fieldIndex]: index };
 }
 
+function resolvedFieldRun(run: FieldRun, measured: string, value: string): CanvasTextRun {
+  const { [fieldIndex]: _, ...copy } = run;
+  if (copy.text.startsWith(measured)) copy.text = value + copy.text.slice(measured.length);
+  return copy;
+}
+
 export class BodyPageFields {
   private readonly fields: { key: keyof PageFields; format: string; section: number; measured: string }[] = [];
   readonly values: string[] = [];
@@ -140,6 +146,16 @@ export class BodyPageFields {
     });
   }
 
+  // A repeat has its own displayed PAGE value. Keep the source field for
+  // the first occurrence and let the normal totals pass handle NUMPAGES.
+  repeatedRun(run: FieldRun, displayed: number): CanvasTextRun {
+    const index = run[fieldIndex];
+    const field = index === undefined ? undefined : this.fields[index];
+    return field?.key === "PAGE"
+      ? resolvedFieldRun(run, field.measured, formatWordCounter(displayed, field.format))
+      : run;
+  }
+
   resolve(page: CanvasPage, displayed: number, totals: { pages: number; sections: number[] }) {
     const resolveRun = (run: FieldRun): CanvasTextRun => {
       const index = run[fieldIndex];
@@ -149,15 +165,12 @@ export class BodyPageFields {
       const { key, section, format, measured } = field;
       const number = { PAGE: displayed, NUMPAGES: totals.pages, SECTION: section, SECTIONPAGES: totals.sections[section - 1] }[key];
       const value = formatWordCounter(number, format);
-      // Repeated headers share a single source row. Measure it once, but
-      // materialize the appropriate number separately on each sheet.
+      // Both the flat cell text and its paragraph runs may reference this field.
       if (this.values[index] === undefined) {
         this.values[index] = value;
         this.changed ||= value !== measured;
       }
-      const { [fieldIndex]: _, ...copy } = run;
-      if (copy.text.startsWith(measured)) copy.text = value + copy.text.slice(measured.length);
-      return copy;
+      return resolvedFieldRun(run, measured, value);
     };
     for (const element of page.elements) {
       if (element.textRuns) element.textRuns = element.textRuns.map(resolveRun);

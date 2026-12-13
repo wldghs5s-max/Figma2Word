@@ -8,6 +8,7 @@ export interface MeasuredCellParagraph {
   layout: CanvasCellParagraph;
   heightPt: number;
   firstLineLeadingPt?: number;
+  repeat?: () => MeasuredCellParagraph;
   takeLines?: (first: number, available: number) => {
     part: MeasuredCellParagraph; nextLine: number; orphan: boolean;
   };
@@ -66,7 +67,10 @@ export function wordCellContent(parts: MeasuredCellParagraph[]) {
   };
 }
 
+type RepeatedHeader = { cells: CanvasTableCell[][]; rowHeightsPt: number[] };
+
 export interface WordTableSource {
+  repeatHeader?: () => RepeatedHeader;
   x: number;
   width: number;
   cells: CanvasTableCell[][];
@@ -214,13 +218,14 @@ function sliceRow(table: WordTableSource, row: number, available: number, cursor
 }
 
 function measure(table: WordTableSource, start: number, end: number, repeat: number,
-  consumed: ReadonlyMap<CanvasTableCell, CellCursor>, page: number, continued?: CanvasTableCell[], slice?: RowSlice) {
+  consumed: ReadonlyMap<CanvasTableCell, CellCursor>, page: number, continued?: CanvasTableCell[], slice?: RowSlice,
+  headingRows?: RepeatedHeader) {
   const split: { source: CanvasTableCell; copy: CanvasTableCell; more: boolean }[] = [];
   const nextMerged = new Map<CanvasTableCell, CellCursor>();
   let carryLastRow = false;
-  const select = <T>(rows: T[]) => [...rows.slice(0, repeat), ...rows.slice(start, end)];
-  const rows = select(table.cells);
-  const heights = select(table.rowHeightsPt);
+  const select = <T>(rows: T[], heading = rows) => [...heading.slice(0, repeat), ...rows.slice(start, end)];
+  const rows = select(table.cells, headingRows?.cells);
+  const heights = select(table.rowHeightsPt, headingRows?.rowHeightsPt);
   if (slice) {
     const index = repeat + slice.row - start;
     rows[index] = slice.cells;
@@ -346,7 +351,7 @@ export function* wordTableFragments(
   const plan = rowGroups(table);
   let groups = plan.groups;
   const header = table.headerRowCount;
-  const headerMinimum = table.rowHeightsPt.slice(0, header).reduce((a, b) => a + b, 0);
+  const initialHeaderHeight = table.rowHeightsPt.slice(0, header).reduce((a, b) => a + b, 0);
   const body = groups.findIndex(group => group.start === header);
   let first = 0;
   let cursors: CellCursor[] | undefined;
@@ -355,9 +360,12 @@ export function* wordTableFragments(
   while (first < groups.length) {
     const start = groups[first].start;
     let newPage = first > 0 || continuation > 0;
+    // Measure the next heading once before trying row cuts on that sheet.
+    const headingRows = body > 0 && first >= body ? table.repeatHeader?.() : undefined;
+    const headerMinimum = headingRows?.rowHeightsPt.reduce((a, b) => a + b, 0) ?? initialHeaderHeight;
     const trialGroup = (page: number, low: number, repeat: number) => {
       let slice: RowSlice | undefined;
-      const candidate = (last: number) => measure(table, start, groups[last].end, repeat, consumed, page, groups[first].continued, slice);
+      const candidate = (last: number) => measure(table, start, groups[last].end, repeat, consumed, page, groups[first].continued, slice, headingRows);
       let best = candidate(low);
       const group = groups[low];
       if ((cursors || best.extent > page) && group.end === group.start + 1) {
