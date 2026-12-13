@@ -2,14 +2,24 @@
  * element scanners. CDATA is literal character data, even if it looks like
  * markup. Consume each whole section before looking for the next one. */
 export function wordXmlMarkup(xml: string): string {
-  const start = /<!--|<\?|<!\[CDATA\[/g;
+  // Match quotes as complete units: '>' inside an attribute does not end
+  // the tag. Other scanners can then use a literal '>' as their boundary.
+  const start = /<!--|<\?|<!\[CDATA\[|<\/([^\s<>/]+)[ \t\r\n]+>|<(?:[^<>"']|"[^"<]*"|'[^'<]*')*>/g;
   let from = 0;
   const parts: string[] = [];
   for (let match; (match = start.exec(xml));) {
-    const cdata = match[0] === "<![CDATA[";
-    const terminator = cdata ? "]]>" : match[0] === "<?" ? "?>" : "-->";
+    const [token, closingName] = match;
+    if (token.endsWith(">")) {
+      if (!closingName && token.indexOf(">") === token.length - 1) continue;
+      parts.push(xml.slice(from, match.index),
+        closingName ? "</" + closingName + ">" : token.slice(0, -1).replace(/>/g, "&gt;") + ">");
+      from = start.lastIndex;
+      continue;
+    }
+    const cdata = token === "<![CDATA[";
+    const terminator = cdata ? "]]>" : token === "<?" ? "?>" : "-->";
     const end = xml.indexOf(terminator, start.lastIndex);
-    if (end < 0) throw new Error("Invalid DOCX XML: unterminated " + match[0]);
+    if (end < 0) throw new Error("Invalid DOCX XML: unterminated " + token);
     parts.push(xml.slice(from, match.index));
     if (cdata) {
       parts.push(xml.slice(start.lastIndex, end).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));

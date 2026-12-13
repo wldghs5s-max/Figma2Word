@@ -42,6 +42,24 @@ const pageBreak = '<w:br w:type="page"/>';
 const secret = '<w:rStyle w:val="Child"/>';
 const wrap = (kind: string, content: string) => '<w:' + kind + ' w:id="2">' + content + '</w:' + kind + '>';
 
+it.each([" ", "\t", "\r\n"])("honors XML end tags with trailing whitespace %j", async space => {
+  const visible = text("Keep > 0");
+  const item = paragraph(visible + text("Private", secret));
+  const spaced = item.replace(/<\/w:(t|rPr|pPr|r)>/g, "</w:$1" + space + ">");
+  const expected = paragraph(visible);
+  expect(await read(spaced + table(row(spaced)), spaced))
+    .toEqual(await read(expected + table(row(expected)), expected));
+});
+
+it.each(['"', "'"])("recognizes greater-than signs inside %s-quoted style attributes", async quote => {
+  const definitions = styles.replace('Id="Secret"', "Id=" + quote + "A>B>C" + quote)
+    .replace('val="Secret"', 'val="A&gt;B&gt;C"');
+  const item = paragraph(text("A > B") + text("Private", secret));
+  const expected = paragraph(text("A &gt; B"));
+  expect(await read(item + table(row(item)), item, definitions))
+    .toEqual(await read(expected + table(row(expected)), expected));
+});
+
 it.each(["<!-- note -->", "<?note flag?>"])("ignores %s before visibility and row properties", async note => {
   const props = text("Private", secret).replace("<w:r>", "<w:r>" + note);
   const item = paragraph(text("Shown") + props);
