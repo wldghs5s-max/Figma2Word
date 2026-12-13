@@ -474,17 +474,19 @@ it.each([
 it.each([
   { middle: 4, expected: [6, 9] },
   { middle: 7, expected: [10, 5] },
+  { middle: 15, expected: [9, 6] },
 ])("checks the paragraph cuts of both merged columns around a $middle-line label", async ({ middle, expected }) => {
-  const labels = (prefix: string, groups: number[]) => {
+  const labels = (prefix: string, groups: number[], rule = "<w:keepLines/>") => {
     let index = 0;
     return groups.map(n => paragraph(run(Array.from({ length: n }, () => prefix + index++)
-      .join("</w:t><w:br/><w:t>")), "<w:keepLines/>")).join("");
+      .join("</w:t><w:br/><w:t>")), rule)).join("");
   };
   const merged = (start: boolean, content: string) => "<w:tc><w:tcPr>" +
     (start ? '<w:vMerge w:val="restart"/>' : "<w:vMerge/>") + "</w:tcPr>" +
     (start ? content : "<w:p/>") + "</w:tc>";
   const left = labels("Left", [3, 3, 3, 3, 3]);
-  const right = labels("Right", middle === 4 ? [3, 3, 4, 2, 3] : [3, 7, 2, 3]);
+  const right = middle === 15 ? labels("Right", [15], "<w:widowControl/>") :
+    labels("Right", middle === 4 ? [3, 3, 4, 2, 3] : [3, 7, 2, 3]);
   const rows = Array.from({ length: 15 }, (_, i) =>
     '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr>' +
     merged(!i, left) + merged(!i, right) + "</w:tr>").join("");
@@ -493,8 +495,38 @@ it.each([
     for (const key of ["Left", "Right"]) {
       expect(xml.match(new RegExp(key + "\\d+", "g"))).toEqual(Array.from({ length: 15 }, (_, i) => key + i));
     }
-    if (middle === 4) for (const table of tables) {
+    if (middle !== 7) for (const table of tables) {
       for (const cell of table.cells[0]) expect(cell.textRuns.map(r => r.text).join("").split("\n")).toHaveLength(table.rowCount);
+    }
+  }
+});
+
+it.each([
+  { capacity: 5, total: 13, rule: "<w:widowControl/>", expected: [3, 5, 5] },
+  { capacity: 34, total: 100, rule: "<w:widowControl/>", expected: [32, 34, 34] },
+  { capacity: 5, total: 13, rule: '<w:widowControl w:val="0"/>', expected: [5, 5, 3] },
+  { capacity: 5, total: 14, rule: "<w:widowControl/>", expected: [5, 5, 4] },
+])("keeps a short label whole before a long one in $total rows with $rule", async ({
+  capacity, total, rule, expected,
+}) => {
+  const labels = Array.from({ length: total }, (_, i) => "Item" + i);
+  const cuts = [0, capacity - 2, capacity + 1, total];
+  const content = cuts.slice(1).map((end, i) =>
+    paragraph(run(labels.slice(cuts[i], end).join("</w:t><w:br/><w:t>")), rule)).join("");
+  const rows = labels.map((_, i) =>
+    '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') + "</w:tcPr>" + (i ? "<w:p/>" : content) +
+    "</w:tc><w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, capacity * 20)) {
+    expect(tables.map(t => t.rowCount)).toEqual(expected);
+    expect(xml.match(/Item\d+/g)).toEqual(labels);
+    expect(xml.match(/Side\d+/g)).toEqual(labels.map((_, i) => "Side" + i));
+    let index = 0;
+    for (const t of tables) {
+      const cell = t.cells[0][0];
+      expect(cell.heightPt).toBe(t.rowCount * 20);
+      expect(cell.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels.slice(index, index + t.rowCount));
+      index += t.rowCount;
     }
   }
 });

@@ -256,6 +256,7 @@ interface MergePiece {
   room: number;
   more: boolean;
   splitLine: boolean;
+  used: number;
   overfull: boolean;
   widow: boolean;
 }
@@ -277,6 +278,7 @@ function fitFixedLines(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
     const height = cell.heightPt;
     const { start, fragment } = placements[i];
     pieces[i].overfull = false;
+    pieces[i].used = fragment.used;
     // Keep a complete fit as the fallback if there is no shared row cut
     // that also avoids leaving a single final line on the next sheet.
     pieces[i].widow = fragment.widow;
@@ -409,7 +411,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     // the other column's height. Repack only the selected rectangles.
     const fragment = cellFragment(paragraphs, cursor, room, capacity, !more);
     if (tracked?.has(source)) {
-      (pieces ??= []).push({ source, cell: copy, room: available, more: more || fragment.more,
+      (pieces ??= []).push({ source, cell: copy, room: available, used: fragment.used, more: more || fragment.more,
         splitLine: !!cursor?.line || !!fragment.next.line, widow: fragment.widow,
         overfull: fragment.used > available + fitTolerancePt &&
           heights.slice(copy.row, stop).every((_, i) => fixed(copy.row + i)) });
@@ -470,9 +472,8 @@ interface BufferedPage {
 }
 
 /** A protected paragraph can prevent line-level recovery. When the text
- * fills exactly the fixed rows it spans, each legal cut is a shared row
- * and paragraph boundary. Intersect those boundaries across columns, then
- * verify a complete replacement on the same sheets before emitting it. */
+ * fills exactly the fixed rows it spans, intersect the allowed boundaries
+ * across columns. Verify a complete replacement on the original sheets. */
 function alignFixedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
   tracked: ReadonlySet<CanvasTableCell>
@@ -482,6 +483,10 @@ function alignFixedRows(
   const begin = frames[0].part.start;
   const limit = frames[frames.length - 1].part.end;
   if (plan.singleRow(begin).continued || (limit < table.cells.length && plan.singleRow(limit).continued)) return;
+  const largest = new Map<CanvasTableCell, number>();
+  for (const { part } of frames) for (const { source, room } of part.pieces ?? []) {
+    largest.set(source, Math.max(largest.get(source) ?? 0, room));
+  }
   const blocked = new Set<number>();
   for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
     if (!table.fixedRows.has(r)) return;
@@ -495,7 +500,13 @@ function alignFixedRows(
       for (let end = r + 1; end <= r + cell.rowSpan; end++) {
         rows += table.rowHeightsPt[end - 1];
         while (i < parts.length && text < rows - fitTolerancePt) text += parts[i++].heightPt;
-        if (Math.abs(rows - text) > fitTolerancePt) blocked.add(end);
+        if (Math.abs(rows - text) <= fitTolerancePt) continue;
+        // A paragraph taller than every original slot already needs line
+        // cuts. Let measure check just the selected cut with its real cursor
+        // and widow rules, without laying out every possible row prefix.
+        const part = parts[i - 1];
+        if (!part?.takeLines || part.keepLines ||
+            part.heightPt <= (largest.get(cell) ?? Infinity) + fitTolerancePt) blocked.add(end);
       }
       if (i !== parts.length || Math.abs(rows - text) > fitTolerancePt) return;
     }
@@ -515,7 +526,7 @@ function alignFixedRows(
     const next = measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
       undefined, headingRows, tracked);
     if (next.extent > space + fitTolerancePt || next.carryLastRow ||
-        next.pieces?.some(p => p.overfull || p.splitLine)) return;
+        next.pieces?.some(p => p.widow || Math.abs(p.room - p.used) > fitTolerancePt)) return;
     replacement.push({ ...next, newPage: part.newPage, continuation: 0 });
     cursors = next.nextMerged;
     start = end;
