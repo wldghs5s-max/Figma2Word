@@ -1447,7 +1447,8 @@ ${paraPrEntries}
         spacingRun?.lineHeightRule,
         elem.autoLineSpacingPct?.[line] ?? spacingRun?.lineHeightPct,
         maxFs, elem.autoLineBeforePt?.[line], 0, elem.paragraphIndent, line > 0,
-        { gapPt: elem.autoLineGapPt, breakBeforePicture: elem.breakBeforePicture, breakHangulWords: elem.breakHangulWords }
+        { gapPt: elem.autoLineGapsPt?.[line] ?? elem.autoLineGapPt,
+          breakBeforePicture: elem.breakBeforePicture, breakHangulWords: elem.breakHangulWords }
       );
 
       const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&

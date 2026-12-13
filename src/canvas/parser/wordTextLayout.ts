@@ -566,11 +566,36 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   return { boxes, autoLines, pageMetrics };
 }
 
+/** A compressed wrap can be too tight for the measured ascent and descent.
+ * For uniform text below one em, keep the original nominal line advance
+ * and picture bounds. Only use this when joining whole, uncut hard lines. */
+export function compactPictureWrap(runs: CanvasTextRun[], lines: TextLine[], pct: number) {
+  if (pct <= 0 || pct >= 100 || lines.length < 2 || lines.some(line => line.breakBeforePicture)) return;
+  const text = runs.filter(r => !r.inlinePicture && r.text);
+  const font = text[0]?.fontSizePt;
+  if (!font || text.some(r => r.fontSizePt !== font || !runLineMetrics(r, false, true))) return;
+  const rows = pictureRowSizes(runs, lines, font, false);
+  if (!rows) return;
+  const boxes = rows.map(({ picture }) => ({ em: Math.max(font, picture), heightPt: Math.max(font * pct / 100, picture) }));
+  const last = boxes.at(-1)!;
+  // Preserve the distance to the final line even when a picture in
+  // the middle is taller than the nominal compressed text advance.
+  const totalHeightPt = boxes.reduce((sum, line) => sum + line.heightPt, 0);
+  const beforeLast = boxes.slice(0, -1).reduce((sum, line) => sum + line.em, 0);
+  const percent = Math.max(1, Math.round(100 * (totalHeightPt - last.heightPt) / beforeLast));
+  return { boxes, autoLines: { metrics: {
+    spacingPct: [percent], firstLeadingPt: 0, lastTrailingPt: last.heightPt - last.em,
+    totalHeightPt, breakBeforePicture: undefined,
+  } } };
+}
+
 interface ManualLine {
   height: number;
   leading: number;
   em: number;
   plain?: TextLine;
+  /** Visual lines in the same picture wrap share one set of metrics. */
+  picture?: { spacingPct: number[]; gapPt?: number; lastTrailingPt: number };
 }
 
 /** Each hard line becomes one HWPX paragraph. A wrapped paragraph has
@@ -578,29 +603,36 @@ interface ManualLine {
 export function manualLineSpacing(lines: ManualLine[]) {
   const spacingPct: number[] = [];
   const beforePt: number[] = [];
+  const gaps: number[] = [];
   let offset = 0;
   for (let i = 0; i < lines.length;) {
     beforePt.push(offset);
     offset = 0;
     const first = lines[i];
     let end = i + 1;
-    while (lines[end]?.plain?.auto?.hardStart === false) end++;
+    const picture = first.picture;
+    // Offset only the distance left after the gap is serialized in 0.01pt units.
+    const gap = Math.round((picture?.gapPt ?? 0) * 100) / 100;
+    gaps.push(gap);
+    while (picture ? lines[end]?.picture === picture : lines[end]?.plain?.auto?.hardStart === false) end++;
     const next = lines[end];
     const shift = (next?.leading ?? first.leading) - first.leading;
     if (end === i + 1) {
       spacingPct.push(Math.max(1, Math.round((first.height + shift) * 100 / first.em)));
     } else {
-      const group = lines.slice(i, end).map(line => line.plain!);
-      const [pct] = flowSpacing(group);
+      const group = lines.slice(i, end);
+      const pct = picture?.spacingPct[0] ?? flowSpacing(group.map(line => line.plain!))[0];
       spacingPct.push(pct);
       if (next) {
-        const delta = group.reduce((d, line) => d + line.height - line.auto!.size * pct / 100, shift);
+        const delta = group.reduce((d, line) => d + line.height -
+          (gap ? line.em + gap : line.em * pct / 100), shift);
         if (Math.abs(delta) >= 0.005) offset = delta;
       }
     }
     i = end;
   }
-  return { spacingPct, beforePt: beforePt.some(Boolean) ? beforePt : undefined };
+  return { spacingPct, beforePt: beforePt.some(Boolean) ? beforePt : undefined,
+    wrappedGapsPt: gaps.some(Boolean) ? gaps : undefined };
 }
 
 function markPitch(run: CanvasTextRun, box: ReturnType<typeof autoLineBox>) {
@@ -761,24 +793,24 @@ function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: numbe
     if (i && lines[i - 1].start !== lines[i - 1].end) measuredRuns.push(...take(lines[i - 1].end, start));
     const span = terminal ? [mark!] : take(start, empty ? lines[end].start : lines[end - 1].end);
     const picture = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
+    const group = lines.slice(i, end).map(line => ({ ...line, start: line.start - start, end: line.end - start }));
     if (picture) {
-      if (end > i + 1) return;
-      const text = span.filter(r => !r.inlinePicture);
-      const measured = wordPictureLine(text, picture, pct)?.autoLines.metrics;
-      if (!measured) return;
-      const em = text.reduce((max, r) => Math.max(max, r.fontSizePt ?? 10), picture);
-      metrics.push({ height: measured.totalHeightPt, leading: measured.firstLeadingPt, em });
-      totalHeightPt += measured.totalHeightPt;
+      const wrap = wordPictureLine(span, picture, pct, group) ?? compactPictureWrap(span, group, pct);
+      if (!wrap || wrap.autoLines.metrics.breakBeforePicture) return;
+      const layout = wrap.autoLines.metrics;
+      for (const box of wrap.boxes) {
+        metrics.push({ height: box.heightPt, leading: layout.firstLeadingPt, em: box.em, picture: layout });
+      }
+      totalHeightPt += layout.totalHeightPt;
     } else {
-      const group = lines.slice(i, end).map(line => ({ ...line, start: line.start - start, end: line.end - start }));
       const measured = measureWordAutoLines(span, group, pct, "flow", splitHangul)?.metrics;
       if (!measured) return;
       for (const plain of group) {
         metrics.push({ height: plain.height, leading: plain.auto!.leadingPt, em: plain.auto!.size, plain });
       }
       totalHeightPt += measured.totalHeightPt;
-      adjusted ||= span.some(r => r.hwpxHangulRatioPct);
     }
+    adjusted ||= span.some(r => r.hwpxHangulRatioPct);
     for (const run of span) measuredRuns.push(run.inlinePicture ? { ...run, text: "" } : run);
     i = end;
   }
@@ -791,7 +823,7 @@ function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: numbe
   const last = metrics.at(-1)!;
   return { count: lines.length, heightPt: last.height, metrics: {
     ...manualLineSpacing(metrics), totalHeightPt, firstLeadingPt: metrics[0].leading,
-    lastTrailingPt: last.height - last.leading - last.em,
+    lastTrailingPt: last.picture?.lastTrailingPt ?? last.height - last.leading - last.em,
   } };
 }
 

@@ -2195,3 +2195,71 @@ it.each([
     expect(xml.match(/<hp:pic\b/g)).toHaveLength(1);
   }
 });
+
+it.each([
+  ["before", 240, 24],
+  ["after", 240, 24],
+  ["at the end of", 300, 24],
+  ["after", 180, 5],
+] as const)("keeps a hard break %s a wrapped picture group at %i twips with a %ipt picture", async (where, line, height) => {
+  const prefix = where === "before" ? "확인\n입장" : "입장";
+  const suffix = "가".repeat(70) + (where === "before" ? "" : where === "at the end of" ? "\n" : "\n확인");
+  const zip = await JSZip.loadAsync(await manualPictureReport(prefix, suffix, line));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const defaults = '<w:rPr><w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/><w:sz w:val="24"/></w:rPr>';
+  zip.file("word/document.xml", xml.replaceAll('cy="304800"', 'cy="' + height * 12700 + '"')
+    .replace("</w:pPr>", defaults + "</w:pPr>"));
+  const { direct, via, word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g) ?? []).toHaveLength(1);
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(1);
+  // Three visual lines share one pitch. The fourth has its own paragraph style.
+  const pitch = 12 * 1.3 * 2724 / 2048;
+  const first = height + 12 * (495 + 0.15 * 2724) / 2048;
+  const total = height === 5 ? 3 * 12 * 0.9 + pitch * 0.75 : first + (4 * line / 240 - 1) * pitch;
+  for (const doc of [direct, via]) {
+    expect(doc.pages[0].elements.at(-1)!.bounds.y).toBeCloseTo(30 + total + 8, 1);
+  }
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const box = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!.find(x => x.includes("<hp:pic "))!;
+    const formats = [...box.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(([, id]) =>
+      header.match(new RegExp('<hh:paraPr id="' + id + '"[^>]*>[\\s\\S]*?</hh:paraPr>'))![0]);
+    expect(formats).toHaveLength(2);
+    const index = where === "before" ? 1 : 0;
+    expect(formats[index]).toContain(height === 5 ? 'lineSpacing type="PERCENT" value="90"' : 'lineSpacing type="BETWEEN_LINES"');
+    expect(formats[1 - index]).toContain('lineSpacing type="PERCENT"');
+  }
+});
+
+it("preserves independent pitches for consecutive hard lines that both wrap around pictures", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("입장", "가".repeat(70)));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const content = xml.match(/<\/w:pPr>([\s\S]*?)<\/w:p>/)![1];
+  const second = content.replaceAll('cy="304800"', 'cy="63500"')
+    .replace(/<wp:docPr id="\d+"/, '<wp:docPr id="99"');
+  zip.file("word/document.xml", xml.replace("</w:p>", "<w:r><w:br/></w:r>" + second + "</w:p>"));
+  const { word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g) ?? []).toHaveLength(1);
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(2);
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const box = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!.find(x => x.includes("<hp:pic "))!;
+    expect(box.match(/<hp:p\b/g)).toHaveLength(2);
+    expect(box.match(/<hp:pic\b/g)).toHaveLength(2);
+  }
+});
+
+it("uses the rounded Courier width of a later hard line containing the picture", async () => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("A\n", "/".repeat(20)));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  // A 12pt picture plus twenty Courier glyphs would round down to exactly 156pt.
+  zip.file("word/document.xml", xml.replaceAll("맑은 고딕", "Courier New").replace('w:w="8400"', 'w:w="4320"'));
+  const { direct, via, word } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g) ?? []).toHaveLength(1);
+  for (const doc of [direct, via]) {
+    expect(doc.pages[0].elements[0].paragraphIndent?.rightPt).toBe(0.01);
+  }
+});

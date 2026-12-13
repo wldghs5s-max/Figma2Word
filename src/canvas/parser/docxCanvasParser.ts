@@ -42,7 +42,7 @@ import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordList
 import { decimalTabSymbol, defaultTabStopPt, leftTabStops, localizeTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
+  clearHangulFit, compactPictureWrap, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
   wordBarePictureLine, wordBarePictureLines, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight,
   wordPictureLine, wordRunSlicer, wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";
@@ -744,7 +744,7 @@ function fixedShapeLeading(text: CanvasTextRun[], width: number, height: number,
 }
 
 /** Measure the text and pictures as a continuous stream, then recover the original objects. */
-function wrapInlineRow(parts: CanvasElement[], width: number, firstWidth: number, split?: boolean) {
+function wrapInlineRow(parts: CanvasElement[], width: number, firstWidth: number, split: boolean, manual: boolean) {
   const text = parts.find(p => p.type === "text");
   const format = text?.textRuns?.[0];
   if (!text || !format) return;
@@ -796,7 +796,9 @@ function wrapInlineRow(parts: CanvasElement[], width: number, firstWidth: number
     flushText(true);
     return row;
   });
-  return { rows, lines, auto };
+  const compact = manual && !auto && pictures.length && format.lineHeightRule === "auto"
+    ? compactPictureWrap(runs, lines, format.lineHeightPct ?? 120) : undefined;
+  return { rows, lines, auto, compact };
 }
 
 /** Keep unsupported drawings separate and wrap only at existing object boundaries. */
@@ -853,8 +855,10 @@ interface InlineRow {
   height: number;
   extraAfterPt?: number;
   measured?: ReturnType<typeof wordPictureLine>;
+  compact?: ReturnType<typeof compactPictureWrap>;
   index?: number;
   plainLines?: ReturnType<typeof wordTextLines>;
+  wrapInsetPt?: number;
   baseIndent?: CanvasParagraphIndent;
   emptyRun?: CanvasTextRun;
   manual?: { leading: number; em: number; text: CanvasElement };
@@ -891,10 +895,11 @@ function linkFixedTabRows(rows: InlineRow[], box: ReturnType<typeof wordTextBox>
   }
 }
 
-/** A wrapped text row continues its hard line. Keep separate boxes if a
- * line is missing or a drawing itself wraps and needs its own spacing. */
+/** Join measured soft wraps without introducing new hard breaks. */
 function linkManualRows(rows: InlineRow[], nextId: () => string) {
-  if (rows.length < 2 || !rows.some(r => r.plainLines || r.emptyRun)) return;
+  // Leave independent single-line picture rows in their original boxes.
+  if (!rows.some(r => r.plainLines || r.emptyRun || r.measured || r.compact) ||
+      !rows.some((row, i) => i > 0 && !row.index)) return;
   const box = rows.find(row => row.elements.length)?.elements[0].inlineRow;
   if (!box) return;
   const lines = [];
@@ -914,8 +919,16 @@ function linkManualRows(rows: InlineRow[], nextId: () => string) {
       continue;
     }
     const text = row.elements.find(e => e.type === "text");
-    if (!text?.autoLineSpacingPct || row.measured || (row.index && !row.plainLines)) return;
-    if (row.elements.some(part => !part.inlineRow)) return;
+    if (!text || row.elements.some(part => !part.inlineRow)) return;
+    const wrap = row.measured ?? row.compact;
+    if (wrap) {
+      const { metrics } = wrap.autoLines;
+      const line = wrap.boxes[row.index ?? 0];
+      if (metrics.breakBeforePicture || Math.abs(row.height - line.heightPt) > 1e-6) return;
+      lines.push({ text, leading: metrics.firstLeadingPt, em: line.em });
+      continue;
+    }
+    if (!text.autoLineSpacingPct || (row.index && !row.plainLines)) return;
     const leading = text.inlineRow?.firstLineLeadingPt;
     if (leading === undefined) return;
     const em = row.elements.reduce((max, part) => part.type === "image" ? Math.max(max, part.bounds.height)
@@ -927,7 +940,10 @@ function linkManualRows(rows: InlineRow[], nextId: () => string) {
   for (const [i, row] of rows.entries()) {
     row.manual = lines[i];
     if (row.emptyRun) row.elements.push(lines[i].text);
-    for (const element of row.elements) element.inlineRow!.id = id;
+    for (const element of row.elements) {
+      element.inlineRow!.id = id;
+      if (row.measured || row.compact) element.inlineRow!.firstLineLeadingPt = lines[i].leading;
+    }
     if (i && !row.index) row.elements[0].inlineRow!.hardBreakBefore = true;
   }
 }
@@ -954,7 +970,7 @@ function setManualPageSpacing(page: InlineRow[]) {
   const lines = page.map(row => row.plainLines?.[row.index ?? 0]);
   // A rounded glyph on a later hard line can set the inset for the
   // entire box. A page cut is not a wrap within this box.
-  const visible = lines.slice(0, -1).filter(line => line !== undefined);
+  const visible = page.slice(0, -1).map((row, i) => lines[i] ?? row);
   page[0].elements[0].paragraphIndent = measuredIndent(page[0].baseIndent, visible);
   if (lines.every(line => line !== undefined)) {
     // Text-only pages reopen as ordinary paragraphs with one width rule.
@@ -971,9 +987,11 @@ function setManualPageSpacing(page: InlineRow[]) {
   }
   const spacing = manualLineSpacing(page.map((row, i) => ({
     height: row.height, leading: row.manual!.leading, em: row.manual!.em, plain: lines[i],
+    picture: (row.measured ?? row.compact)?.autoLines.metrics,
   })));
   text.autoLineSpacingPct = spacing.spacingPct;
   text.autoLineBeforePt = spacing.beforePt;
+  text.autoLineGapsPt = spacing.wrappedGapsPt;
 }
 
 /** An editable shape ends at a page boundary. Its first inset, line
@@ -1158,7 +1176,8 @@ function* measureInlineRows(
     }
   }
   const wide = layout.reflow && parts.reduce((w, e) => w + e.bounds.width, 0) >= box.firstWidth;
-  const wrapped = wide && !layout.separatePictures ? wrapInlineRow(parts, box.followingWidth, box.firstWidth, splitHangul) : undefined;
+  const wrapped = wide && !layout.separatePictures
+    ? wrapInlineRow(parts, box.followingWidth, box.firstWidth, splitHangul, layout.manual) : undefined;
   const rows = wrapped?.rows ?? (wide ? objectRows(parts, box.followingWidth, box.firstWidth) : [parts]);
   const indent = measuredIndent(box.paragraphIndent, wrapped?.lines ?? []);
   for (const [i, elements] of rows.entries()) {
@@ -1182,7 +1201,9 @@ function* measureInlineRows(
       };
       element.paragraphIndent = i ? continuedIndent(indent) : indent;
     }
-    yield { elements, ...advance, measured: wrapped?.auto, index: i, baseIndent: elements[0]?.paragraphIndent };
+    yield { elements, ...advance, measured: wrapped?.auto, compact: wrapped?.compact,
+      index: i, wrapInsetPt: wrapped?.lines[i].wrapInsetPt,
+      baseIndent: i ? continuedIndent(box.paragraphIndent) : box.paragraphIndent };
   }
 }
 
@@ -2287,10 +2308,11 @@ export class DocxCanvasParser {
           if (pending?.length) {
             if (ensureVerticalSpace(before + wordMinimumHeight(pending, nextHeight(), pStyle))) before = 0;
             const available = bodyArea().bottom - flowCursorY - before;
-            // Keep the original gaps when pagination could leave an isolated
-            // blank line or require a paragraph mark at the end of a box.
+            // A page cut can isolate a blank line or change the spacing of
+            // a wrapped picture. Only join those runs when the whole group fits.
             if (splitLines && pStyle.lineHeightRule === "auto" &&
-                (!pending.some(r => r.emptyRun) || (!pStyle.keepNext && wordTextHeight(pending) <= available))) {
+                (!pending.some(r => r.emptyRun || r.measured || r.compact) ||
+                  (!pStyle.keepNext && wordTextHeight(pending) <= available))) {
               linkManualRows(pending, nextPartId);
             } else if (splitLines && tabTokens?.size && pStyle.lineHeightRule === "exact" && pStyle.lineHeightPt &&
                 !pStyle.keepNext && !listLabel && wordTextHeight(pending) <= available) {
@@ -2823,6 +2845,7 @@ export class DocxCanvasParser {
     let firstLineLeadingPt: number | undefined;
     let autoLineSpacingPct: number[] | undefined;
     let autoLineGapPt: number | undefined;
+    let autoLineGapsPt: number[] | undefined;
     let autoLineBeforePt: number[] | undefined;
     let breakBeforePicture: boolean | undefined;
     let splitHangul: boolean | undefined;
@@ -2863,6 +2886,7 @@ export class DocxCanvasParser {
           firstLineLeadingPt = layout.singleLineOffsetPt ?? layout.firstLineLeadingPt ?? layout.autoLines?.metrics?.firstLeadingPt;
           autoLineSpacingPct = layout.autoLines?.metrics?.spacingPct;
           autoLineGapPt = layout.autoLines?.metrics?.gapPt;
+          autoLineGapsPt = layout.autoLines?.metrics?.wrappedGapsPt;
           autoLineBeforePt = layout.autoLines?.metrics?.beforePt;
           breakBeforePicture = layout.autoLines?.metrics?.breakBeforePicture;
           // A page cut can leave a text-only fragment of an inline picture
@@ -2951,6 +2975,7 @@ export class DocxCanvasParser {
       firstLineLeadingPt,
       autoLineSpacingPct,
       autoLineGapPt,
+      autoLineGapsPt,
       autoLineBeforePt,
       breakBeforePicture,
       breakHangulWords: splitHangul,

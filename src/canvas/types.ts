@@ -436,6 +436,8 @@ export interface CanvasElement {
   hwpxFitSingleLine?: boolean;
   /** Use a constant HWPX gap when soft lines contain pictures of varying heights. */
   autoLineGapPt?: number;
+  /** Gap per hard line in a mixed paragraph. Zero uses that line's percentage. */
+  autoLineGapsPt?: number[];
   /** The picture wraps to a new line without taking the preceding Korean word. */
   breakBeforePicture?: boolean;
   /** An imported shape has its own wrapping and fit settings, independent of body paragraph layout. */
