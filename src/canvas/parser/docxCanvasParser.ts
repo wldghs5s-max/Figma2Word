@@ -979,6 +979,7 @@ interface WordStyleSheet {
   theme: WordThemeColors;
   fonts: WordThemeFonts;
   defaultParagraphId?: string;
+  hasTableVisibility?: boolean;
 }
 
 function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordThemeFonts): WordStyleSheet {
@@ -987,6 +988,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
   const tables: WordStyleSheet["tables"] = new WordTableStyles();
   if (!stylesXml) return { defaults, styles: new Map(), tables, theme, fonts };
   let defaultParagraphId: string | undefined;
+  let hasTableVisibility = false;
 
   const extractStyleProps = (block: string): PartialParagraphStyle => {
     const out: PartialParagraphStyle = {};
@@ -1047,6 +1049,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     }
     const body = m[2] ?? "";
     if (attrs["w:type"] === "table") {
+      if (body.includes("<w:vanish")) hasTableVisibility = true;
       tables.add(styleId, body, /^(1|true|on)$/i.test(attrs["w:default"] ?? ""), xml => ({
         ...extractStyleProps(xml),
         ...wordCellLayout(xml),
@@ -1085,7 +1088,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
   const h3 = resolved.get("Heading3");
   if (!h3 || !h3.fontSizePt) resolved.set("Heading3", { ...defaults, bold: true, fontSizePt: 12, ...h3 });
 
-  return { defaults, styles: resolved, tables, theme, fonts, defaultParagraphId };
+  return { defaults, styles: resolved, tables, theme, fonts, defaultParagraphId, hasTableVisibility };
 }
 
 interface BodyBlock {
@@ -1094,7 +1097,8 @@ interface BodyBlock {
 }
 
 function extractTopLevelBodyBlocks(bodyContent: string, styles: WordStyleSheet): BodyBlock[] {
-  const visible = visibleWordContent(selectWordShapeChoices(bodyContent), styles);
+  const visible = visibleWordContent(selectWordShapeChoices(bodyContent), styles,
+    styles.hasTableVisibility ? xml => wordCellVisibility(xml, styles) : undefined);
   return outerWordElements<BodyBlock["kind"]>(visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
 }
 
@@ -1102,8 +1106,8 @@ function sectionStartType(xml: string): string {
   return parseXmlAttributes(xml.match(/<w:type\b[^>]*>/)?.[0] ?? "")["w:val"] ?? "nextPage";
 }
 
-function outerWordElements<K extends string>(bodyContent: string, tokenRegex: RegExp): { kind: K; xml: string }[] {
-  const blocks: { kind: K; xml: string }[] = [];
+function outerWordElements<K extends string>(bodyContent: string, tokenRegex: RegExp): { kind: K; xml: string; start: number }[] {
+  const blocks: { kind: K; xml: string; start: number }[] = [];
   let depth = 0;
   let start = 0;
   let match: RegExpExecArray | null;
@@ -1112,16 +1116,74 @@ function outerWordElements<K extends string>(bodyContent: string, tokenRegex: Re
     const tagStr = match[0];
     const kind = match[1] as K;
     if (tagStr.endsWith("/>")) {
-      if (depth === 0) blocks.push({ kind, xml: tagStr });
+      if (depth === 0) blocks.push({ kind, xml: tagStr, start: match.index });
     } else if (tagStr.startsWith("</")) {
       depth--;
-      if (depth === 0) blocks.push({ kind, xml: bodyContent.slice(start, tokenRegex.lastIndex) });
+      if (depth === 0) blocks.push({ kind, xml: bodyContent.slice(start, tokenRegex.lastIndex), start });
     } else {
       if (depth === 0) start = match.index;
       depth++;
     }
   }
   return blocks;
+}
+
+function wordTableGrid(tblXml: string) {
+  const firstRow = tblXml.search(/<w:tr\b/);
+  if (firstRow < 0) return null;
+  const properties = tblXml.slice(0, firstRow);
+  const tblPrXml = properties.match(/<w:tblPr\b[\s\S]*?<\/w:tblPr>/)?.[0] || "";
+  const tblGridXml = properties.match(/<w:tblGrid\b[\s\S]*?<\/w:tblGrid>/)?.[0] || "";
+  const rawColWidthsPt = Array.from(tblGridXml.matchAll(/<w:gridCol\b[\s\S]*?>/g))
+    .map((m) => Number(parseXmlAttributes(m[0])["w:w"] ?? 0) / 20);
+
+  const count = (properties: string, name: string, fallback: number) => {
+    const tag = properties.match(new RegExp("<w:" + name + "\\b[^>]*>"))?.[0] ?? "";
+    const n = Number(parseXmlAttributes(tag)["w:val"] ?? fallback);
+    return Number.isSafeInteger(n) && n >= fallback ? n : fallback;
+  };
+  const rows = outerWordElements(tblXml, /<\/?w:(tr)(?:\s[^>]*?)?\/?>/g).map(({ xml, start: rowStart }) => {
+    const firstCell = xml.search(/<w:tc\b/);
+    const trPr = xml.slice(0, firstCell < 0 ? xml.length : firstCell);
+    const cells = outerWordElements(xml, /<\/?w:(tc)(?:\s[^>]*?)?\/?>/g).map(({ xml, start }) => {
+      const tcPr = xml.match(/^<w:tc\b[^>]*>\s*(<w:tcPr\b[^>]*\/>|<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>)/)?.[1] ?? "";
+      return { xml, start: rowStart + start, tcPr, span: count(tcPr, "gridSpan", 1) };
+    });
+    return { trPr, before: count(trPr, "gridBefore", 0), after: count(trPr, "gridAfter", 0), cells };
+  });
+
+  const colCount = rows.reduce((n, row) => Math.max(n, row.before + row.after +
+    row.cells.reduce((width, cell) => width + cell.span, 0)), rawColWidthsPt.length);
+  if (colCount === 0) return null;
+  return { tblPrXml, rows, colCount, rawColWidthsPt };
+}
+
+/** Resolve each table independently before text boxes and nested tables
+ * are flattened. Offsets refer to the story after tracked deletions. */
+function wordCellVisibility(xml: string, styles: WordStyleSheet) {
+  const cells = new Map<number, boolean>();
+  const starts: number[] = [];
+  for (const match of xml.matchAll(/<(\/?)w:tbl\b[^>]*>/g)) {
+    if (match[0].endsWith("/>")) continue;
+    if (!match[1]) {
+      starts.push(match.index);
+      continue;
+    }
+    const start = starts.pop();
+    if (start === undefined) continue;
+    const grid = wordTableGrid(xml.slice(start, match.index + match[0].length));
+    if (!grid) continue;
+    const styleAt = styles.tables.forTable(grid.tblPrXml, grid.rows.length, grid.colCount);
+    for (const [r, row] of grid.rows.entries()) {
+      let col = row.before;
+      for (const cell of row.cells) {
+        const hidden = styleAt(r, col, cell.span).vanish;
+        if (hidden !== undefined) cells.set(start + cell.start, hidden);
+        col += cell.span;
+      }
+    }
+  }
+  return cells;
 }
 
 function parsePageSizeAndMargins(
@@ -2925,36 +2987,12 @@ export class DocxCanvasParser {
     images: Map<string, string>,
     repeatRun?: (run: CanvasTextRun) => CanvasTextRun
   ): WordTableSource | null {
-    const firstRow = tblXml.search(/<w:tr\b/);
-    if (firstRow < 0) return null;
-    const properties = tblXml.slice(0, firstRow);
-    const tblPrXml = properties.match(/<w:tblPr\b[\s\S]*?<\/w:tblPr>/)?.[0] || "";
-    const tblGridXml = properties.match(/<w:tblGrid\b[\s\S]*?<\/w:tblGrid>/)?.[0] || "";
+    const grid = wordTableGrid(tblXml);
+    if (!grid) return null;
+    const { tblPrXml, rows, colCount, rawColWidthsPt } = grid;
     const rtl = isWordToggleEnabled(tblPrXml, "w:bidiVisual") ?? false;
     const tableMargins = wordCellMargins(tblPrXml, "tblCellMar", rtl);
 
-    const rawColWidthsPt = Array.from(tblGridXml.matchAll(/<w:gridCol\b[\s\S]*?>/g))
-      .map((m) => Number(parseXmlAttributes(m[0])["w:w"] ?? 0) / 20);
-
-    const count = (properties: string, name: string, fallback: number) => {
-      const tag = properties.match(new RegExp("<w:" + name + "\\b[^>]*>"))?.[0] ?? "";
-      const n = Number(parseXmlAttributes(tag)["w:val"] ?? fallback);
-      return Number.isSafeInteger(n) && n >= fallback ? n : fallback;
-    };
-    const rows = outerWordElements(tblXml, /<\/?w:(tr)(?:\s[^>]*?)?\/?>/g).map(({ xml }) => {
-      const firstCell = xml.search(/<w:tc\b/);
-      const trPr = xml.slice(0, firstCell < 0 ? xml.length : firstCell);
-      const cells = outerWordElements(xml, /<\/?w:(tc)(?:\s[^>]*?)?\/?>/g).map(({ xml }) => {
-        const tcPr = xml.match(/^<w:tc\b[^>]*>\s*(<w:tcPr\b[^>]*\/>|<w:tcPr\b[^>]*>[\s\S]*?<\/w:tcPr>)/)?.[1] ?? "";
-        return { xml, tcPr, span: count(tcPr, "gridSpan", 1) };
-      });
-      return { trPr, before: count(trPr, "gridBefore", 0), after: count(trPr, "gridAfter", 0), cells };
-    });
-
-
-    const colCount = rows.reduce((n, row) => Math.max(n, row.before + row.after +
-      row.cells.reduce((width, cell) => width + cell.span, 0)), rawColWidthsPt.length);
-    if (colCount === 0) return null;
     const borders = wordBorderGrid(readWordBorders(tblPrXml, "tblBorders", styleSheet.theme), rows.length, colCount, rtl);
     const cellStyleAt = styleSheet.tables.forTable(tblPrXml, rows.length, colCount);
     // Reject an unrepresentable grid before allocating rectangular occupancy arrays in the renderers.
@@ -3031,9 +3069,7 @@ export class DocxCanvasParser {
           { ...inherited, ...wordCellFill(tcPrXml, styleSheet.theme) };
 
         const verticalAlign = wordCellAlign(tcPrXml) ?? styledAlign ?? "top";
-        const hidden = tableTextStyle.vanish ?? styleSheet.defaults.vanish;
-        const cellXml = hidden ? visibleWordContent(tcXml, styleSheet, true) : tcXml;
-        const tcParaXmls = outerWordElements(cellXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
+        const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
         const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, {
           numbering, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,

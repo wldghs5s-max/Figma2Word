@@ -203,6 +203,31 @@ it("retains hidden document defaults when nested rows are flattened into the out
   expect((await read(table(row(inner + paragraph(text("Outer")))), "", defaults)).text).toBe("Keep");
 });
 
+const tableVisibility = (hide: boolean) => '<w:styles>' +
+  (hide ? '<w:docDefaults><w:rPrDefault><w:rPr><w:vanish/></w:rPr></w:rPrDefault></w:docDefaults>' : "") +
+  '<w:style w:type="table" w:styleId="Hide"><w:rPr><w:vanish/></w:rPr></w:style>' +
+  '<w:style w:type="table" w:styleId="Show"><w:rPr><w:vanish w:val="0"/></w:rPr></w:style></w:styles>';
+const styledTable = (body: string, id: string) => table(row(body))
+  .replace("<w:tbl>", '<w:tbl><w:tblPr><w:tblStyle w:val="' + id + '"/></w:tblPr>');
+
+it.each([false, true])("filters tables in a text box before flattening paragraphs (hidden default %s)", async hide => {
+  const show = '<w:vanish w:val="0"/>';
+  const content = table(row(paragraph(text("Default")))) +
+    styledTable(paragraph(text("Discard")), "Hide") + styledTable(paragraph(text("Open")), "Show");
+  const shape = '<w:pict><v:rect id="box" style="position:absolute;width:180pt;height:105pt"><v:textbox>' +
+    '<w:txbxContent>' + content + paragraph(text("End", show)) + '</w:txbxContent></v:textbox></v:rect></w:pict>';
+  expect((await read(paragraph(run(shape, show)), "", tableVisibility(hide))).text).toBe(hide ? "OpenEnd" : "DefaultOpenEnd");
+});
+
+it.each(["Hide", "Show"])("resolves a nested table independently of its %s parent cell", async outer => {
+  const inner = styledTable(paragraph(text("Inner")), outer === "Hide" ? "Show" : "Hide");
+  const content = styledTable(paragraph(text("Before")) + inner + paragraph(text("After")), outer);
+  for (const hide of [false, true]) {
+    const result = await read(content, "", tableVisibility(hide));
+    expect(result.text).toBe(outer === "Hide" ? "Inner" : "BeforeAfter");
+  }
+});
+
 it("removes a deleted row, retaining an inserted row and the current cell text", async () => {
   const current = row(paragraph(text("Current")), '<w:trPr><w:ins w:id="6"/></w:trPr>');
   const removed = row(paragraph(text("Old")), '<w:trPr><w:del w:id="7"/></w:trPr>');

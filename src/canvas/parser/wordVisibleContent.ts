@@ -8,7 +8,7 @@ interface VisibilityStyles {
 
 /** Omit complete subtrees. Runs can contain text boxes with their own runs,
  * and tracked changes can be nested. An empty marker is not a wrapper. */
-function omitSubtrees(xml: string, tokens: RegExp, omit: (kind: string, after: number, end: boolean) => boolean) {
+function omitSubtrees(xml: string, tokens: RegExp, omit: (kind: string, after: number, end: boolean, start: number) => boolean) {
   let depth = 0;
   let keepFrom = 0;
   const parts: string[] = [];
@@ -19,7 +19,7 @@ function omitSubtrees(xml: string, tokens: RegExp, omit: (kind: string, after: n
     if (depth) {
       depth += slash ? -1 : 1;
       if (!depth) keepFrom = after;
-    } else if (omit(kind, after, !!slash) && !slash) {
+    } else if (omit(kind, after, !!slash, match.index) && !slash) {
       parts.push(xml.slice(keepFrom, match.index));
       depth = 1;
     }
@@ -36,42 +36,51 @@ export function currentWordProperties(xml: string) {
   return omitSubtrees(xml, /<(\/?)w:((?:pPr|rPr|sectPr|tblPr|tblGrid|trPr|tcPr|tblPrEx)Change)\b[^>]*>/g, () => true);
 }
 
-export function visibleWordContent(source: string, sheet: VisibilityStyles, cellVanish?: boolean) {
-  const xml = currentWordProperties(source);
-  const defaultVanish = cellVanish ?? sheet.defaults.vanish ?? false;
-  if (!/<w:(?:del|moveFrom|vanish)\b/.test(xml) && !defaultVanish &&
+function withoutRevisions(xml: string) {
+  if (!/<w:(?:del|moveFrom)\b/.test(xml)) return xml;
+  const row = /\s*(?:<w:tblPrEx\b[^>]*?(?:\/>|>[\s\S]*?<\/w:tblPrEx>)\s*)?<w:trPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:trPr>)/y;
+  return omitSubtrees(xml, /<(\/?)w:(tr|del|moveFrom)\b[^>]*>/g, (kind, after, end) => {
+    if (end) return false;
+    if (kind !== "tr") return true;
+    row.lastIndex = after;
+    return /<w:del\b/.test(row.exec(xml)?.[0] ?? "");
+  });
+}
+
+export function visibleWordContent(
+  source: string, sheet: VisibilityStyles, cellVisibility?: (xml: string) => ReadonlyMap<number, boolean>
+) {
+  // Deleted rows cannot determine which surviving cells receive first/last
+  // row formatting. Resolve the grid before omitting individual runs.
+  const xml = withoutRevisions(currentWordProperties(source));
+  const cells = cellVisibility?.(xml);
+  const defaultVanish = sheet.defaults.vanish ?? false;
+  if (!cells?.size && !xml.includes("<w:vanish") && !defaultVanish &&
       !Array.from(sheet.styles.values()).some(style => style.vanish)) return xml;
 
+  const cellDefaults: boolean[] = [];
   const paragraphs: boolean[] = [];
   const paragraph = /\s*<w:pPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:pPr>)/y;
   const run = /\s*<w:rPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:rPr>)/y;
-  const row = /\s*(?:<w:tblPrEx\b[^>]*?(?:\/>|>[\s\S]*?<\/w:tblPrEx>)\s*)?<w:trPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:trPr>)/y;
-  const tokens = /<(\/?)w:(p|r|tr|tbl|del|moveFrom)\b[^>]*>/g;
-  let tableDepth = 0;
-  return omitSubtrees(xml, tokens, (kind, after, end) => {
-    if (kind === "tbl") {
-      tableDepth += end ? -1 : 1;
-      return false;
-    }
+  const tokens = /<(\/?)w:(p|r|tc)\b[^>]*>/g;
+  return omitSubtrees(xml, tokens, (kind, after, end, start) => {
     if (end) {
       if (kind === "p") paragraphs.pop();
+      if (kind === "tc") cellDefaults.pop();
       return false;
     }
-    if (kind === "del" || kind === "moveFrom") return true;
-    // Read only the properties directly inside this element. In particular,
-    // a hidden paragraph mark does not hide the text of the paragraph.
-    const pattern = kind === "tr" ? row : kind === "p" ? paragraph : run;
+    if (kind === "tc") {
+      cellDefaults.push(cells?.get(start) ?? defaultVanish);
+      return false;
+    }
+    // A hidden paragraph mark does not hide the text of the paragraph.
+    const pattern = kind === "p" ? paragraph : run;
     pattern.lastIndex = after;
     const props = pattern.exec(xml)?.[0] ?? "";
-    if (kind === "tr") return /<w:del\b/.test(props);
     if (kind === "p") {
       const tag = props.match(/<w:pStyle\b[^>]*>/)?.[0];
       const id = tag ? parseXmlAttributes(tag)["w:val"] : sheet.defaultParagraphId;
-      // Table rules can override document defaults. Resolve that layer
-      // per cell once deleted rows are gone and grid positions are known.
-      // Nested tables are flattened and won't get a separate cell pass.
-      const defer = tableDepth === 1 && cellVanish === undefined;
-      const inherited = !defer && defaultVanish;
+      const inherited = cellDefaults.at(-1) ?? defaultVanish;
       paragraphs.push((id ? sheet.styles.get(id)?.vanish : undefined) ?? inherited);
       return false;
     }
