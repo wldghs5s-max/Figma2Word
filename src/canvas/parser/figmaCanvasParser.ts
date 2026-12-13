@@ -903,14 +903,13 @@ export class FigmaCanvasParser {
       if (placed !== child) (updated ??= children.slice())[index] = placed;
     };
 
-    const pl = (parent as any).paddingLeft || 0;
-    const pr = (parent as any).paddingRight || 0;
-    const pt = (parent as any).paddingTop || 0;
-    const pb = (parent as any).paddingBottom || 0;
-    const gap = (parent as any).itemSpacing || 12;
-    const layoutMode = (parent as any).layoutMode || "VERTICAL";
-    const primaryAlign = (parent as any).primaryAxisAlignItems || "MIN";
-    const counterAlign = (parent as any).counterAxisAlignItems || "MIN";
+    const {
+      paddingLeft: pl = 0, paddingRight: pr = 0,
+      paddingTop: pt = 0, paddingBottom: pb = 0,
+      itemSpacing: gap = 12, layoutMode = "VERTICAL",
+      primaryAxisAlignItems: primaryAlign = "MIN",
+      counterAxisAlignItems: counterAlign = "MIN",
+    } = parent;
 
     const innerX = parentBox.x + pl;
     const innerY = parentBox.y + pt;
@@ -924,55 +923,30 @@ export class FigmaCanvasParser {
       const missingCount = visChildren.filter(
         (c) => !c.absoluteBoundingBox,
       ).length;
-      const usedW = visChildren.reduce(
-        (acc, c) =>
-          acc + (c.absoluteBoundingBox ? c.absoluteBoundingBox.width + gap : 0),
-        0,
+      // Inferred columns stretch to fill the available row. Their widths
+      // already consume the free space, so no alignment offset remains.
+      const fixedWidth = visChildren.reduce(
+        (width, child) => width + (child.absoluteBoundingBox?.width ?? 0), 0,
       );
-      const remW = Math.max(40, innerW - usedW);
-      const defaultColW =
-        missingCount > 0
-          ? Math.max(
-              40,
-              (remW - gap * Math.max(0, missingCount - 1)) / missingCount,
-            )
-          : innerW;
-
+      const available = innerW - fixedWidth - gap * (visChildren.length - 1);
+      const defaultColW = missingCount ? Math.max(1, available / missingCount) : innerW;
       let cursorX = innerX;
-      if (primaryAlign === "CENTER" && usedW < innerW) {
-        cursorX = innerX + (innerW - usedW) / 2;
-      } else if (primaryAlign === "MAX" && usedW < innerW) {
-        cursorX = innerX + (innerW - usedW);
-      }
-
       for (const [index, child] of children.entries()) {
         if (child.visible === false) continue;
-        let cb = child.absoluteBoundingBox;
-        if (!cb) {
-          let cw = defaultColW;
-          let ch = innerH;
-          if (child.type === "TEXT") {
-            const fs = child.style?.fontSize || 12;
-            const lh = child.style?.lineHeightPx || Math.round(fs * 1.35);
-            ch = Math.min(innerH, Math.max(lh + 4, innerH));
-          }
-          let childY = innerY;
-          if (counterAlign === "CENTER") {
-            childY = innerY + Math.max(0, (innerH - ch) / 2);
-          } else if (counterAlign === "MAX") {
-            childY = innerY + Math.max(0, innerH - ch);
-          }
-          cb = {
-            x: cursorX,
-            y: childY,
-            width: cw,
-            height: ch,
-          };
-        }
+        const cb = child.absoluteBoundingBox ?? {
+          x: cursorX, y: innerY, width: defaultColW, height: innerH,
+        };
         cursorX = Math.max(cursorX, cb.x + cb.width + gap);
         place(index, cb);
       }
     } else {
+      // Explicit positions anchor the column. Only translate an entirely
+      // inferred stack, and resolve descendants after its final placement.
+      const alignStack = layoutMode === "VERTICAL" && primaryAlign !== "MIN" &&
+        visChildren.every(child => !child.absoluteBoundingBox);
+      const distribute = alignStack && primaryAlign === "SPACE_BETWEEN";
+      const spacing = distribute ? 0 : gap;
+      const stack: { index: number; box: FigmaBoundingBox }[] = [];
       let cursorY = innerY;
       for (const [index, child] of children.entries()) {
         if (child.visible === false) continue;
@@ -1054,8 +1028,17 @@ export class FigmaCanvasParser {
             height: ch,
           };
         }
-        cursorY = Math.max(cursorY, cb.y + cb.height + gap);
-        place(index, cb);
+        cursorY = Math.max(cursorY, cb.y + cb.height + spacing);
+        if (alignStack) stack.push({ index, box: cb });
+        else place(index, cb);
+      }
+      if (stack.length) {
+        const free = Math.max(0, innerY + innerH - (cursorY - spacing));
+        const offset = primaryAlign === "CENTER" ? free / 2 : primaryAlign === "MAX" ? free : 0;
+        const step = distribute && stack.length > 1 ? free / (stack.length - 1) : 0;
+        stack.forEach(({ index, box }, i) => {
+          place(index, { ...box, y: box.y + offset + i * step });
+        });
       }
     }
     return updated ? { ...parent, children: updated } : parent;
