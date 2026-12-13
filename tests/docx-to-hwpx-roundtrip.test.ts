@@ -25,7 +25,33 @@ import {
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasParser } from "../src/canvas/parser/docxCanvasParser.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
+import { HwpxCanvasRenderer } from "../src/canvas/renderer/hwpxCanvasRenderer.js";
+import type { CanvasDocument } from "../src/canvas/types.js";
 import { createBusinessDataTableFixture } from "./fixtures/generalization/figmaFixtures.js";
+
+it.each([
+  ["word/document.xml", false, "🙂"], ["docProps/core.xml", true, "𠀋"],
+  ["Contents/section0.xml", false, "𠀋"], ["Contents/content.hpf", true, "🙂"],
+] as const)("keeps a supplementary character across a ZIP chunk boundary in %s", async (part, title, symbol) => {
+  const writer = part.startsWith("Contents/") ? new HwpxCanvasRenderer() : new DocxCanvasRenderer();
+  const make = (value: string): CanvasDocument => ({
+    title: title ? value : "검사", pageSize: { name: "A4", unit: "pt", widthPt: 595, heightPt: 842 },
+    marginsPt: { left: 0, top: 0, right: 0, bottom: 0 }, diagnostics: { notices: [], warnings: [] }, resources: {},
+    pages: [{ pageNumber: 1, bounds: { x: 0, y: 0, width: 595, height: 842 }, elements: [{
+      id: "body", type: "text", zIndex: 1, style: {}, bounds: { x: 12, y: 18, width: 530, height: 720 },
+      textRuns: [{ text: title ? "본문" : value, fontSizePt: 12, fontFamily: "맑은 고딕" }],
+    }] }],
+  });
+  const marker = "경계앞";
+  const probe = await (await writer.buildZip(make(marker))).file(part)!.async("string");
+  const offset = probe.indexOf(marker);
+  expect(offset).toBeGreaterThan(0);
+  const input = "문".repeat(16383 - offset) + symbol + "끝";
+  const pkg = await JSZip.loadAsync(await writer.renderToUint8Array(make(input)), { checkCRC32: true });
+  const xml = await pkg.file(part)!.async("string");
+  expect(xml.slice(16383, 16386)).toBe(symbol + "끝");
+  expect(xml).toContain(input);
+});
 
 it.each([false, true])("keeps a Word core title through both exports (custom part=%s)", async custom => {
   const zip = new JSZip().file("word/document.xml", "<w:document><w:body><w:p/></w:body></w:document>");

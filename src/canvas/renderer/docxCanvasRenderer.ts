@@ -1,5 +1,6 @@
 import { resolveEastAsiaFont, wordLayoutProjection } from "../utils/scriptFonts.js";
 import JSZip from "jszip";
+import { writeXmlPart } from "./xmlPart.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
@@ -567,17 +568,17 @@ export class DocxCanvasRenderer {
     const zip = new JSZip();
 
     // 1. [Content_Types].xml
-    zip.file("[Content_Types].xml", this.buildContentTypesXml(doc));
+    writeXmlPart(zip, "[Content_Types].xml", this.buildContentTypesXml(doc));
 
     // 2. _rels/.rels
-    zip.file("_rels/.rels", this.buildRootRelsXml());
+    writeXmlPart(zip, "_rels/.rels", this.buildRootRelsXml());
 
     // 3. docProps/core.xml & app.xml
-    zip.file("docProps/core.xml", this.buildCorePropsXml(doc));
-    zip.file("docProps/app.xml", this.buildAppPropsXml(doc));
+    writeXmlPart(zip, "docProps/core.xml", this.buildCorePropsXml(doc));
+    writeXmlPart(zip, "docProps/app.xml", this.buildAppPropsXml(doc));
 
     // 4. word/styles.xml
-    zip.file("word/styles.xml", this.buildStylesXml(doc.defaultLanguages));
+    writeXmlPart(zip, "word/styles.xml", this.buildStylesXml(doc.defaultLanguages));
 
     // 5. word/media/
     const imageRelMap = new Map<string, string>(); // resourceId -> rId
@@ -590,15 +591,12 @@ export class DocxCanvasRenderer {
     }
 
     // 6. word/_rels/document.xml.rels
-    zip.file(
-      "word/_rels/document.xml.rels",
-      this.buildDocumentRelsXml(imageRelMap)
-    );
+    writeXmlPart(zip, "word/_rels/document.xml.rels", this.buildDocumentRelsXml(imageRelMap));
 
     // 7. Settings must describe the chosen layout, including after a fallback.
     const body = doc.pages.length === 1 ? wordBodyXml(doc.pages[0], imageRelMap) : undefined;
-    zip.file("word/settings.xml", this.buildSettingsXml(body?.compatibilityMode, doc.wordDefaultTabPt, doc.wordDecimalSymbol));
-    zip.file("word/document.xml", this.buildDocumentXml(doc, imageRelMap, body));
+    writeXmlPart(zip, "word/settings.xml", this.buildSettingsXml(body?.compatibilityMode, doc.wordDefaultTabPt, doc.wordDecimalSymbol));
+    writeXmlPart(zip, "word/document.xml", this.buildDocumentXml(doc, imageRelMap, body));
 
     return zip;
   }

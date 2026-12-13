@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { writeXmlPart } from "./xmlPart.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
@@ -588,11 +589,11 @@ export class HwpxCanvasRenderer {
     });
 
     // 2. version.xml & settings.xml
-    zip.file("version.xml", this.buildVersionXml());
-    zip.file("settings.xml", this.buildSettingsXml());
+    writeXmlPart(zip, "version.xml", this.buildVersionXml());
+    writeXmlPart(zip, "settings.xml", this.buildSettingsXml());
 
     // 3. META-INF/container.xml
-    zip.file("META-INF/container.xml", this.buildContainerXml());
+    writeXmlPart(zip, "META-INF/container.xml", this.buildContainerXml());
 
     // 4. BinData/
     const imageBinMap = new Map<string, { binId: string; ext: string; mimeType: string }>();
@@ -806,13 +807,13 @@ export class HwpxCanvasRenderer {
     // 7. Contents/section0.xml (builds shapes & populates charPrRegistry / paraPrRegistry / borderFillRegistry)
     const characters = { id: getCharPrId, calibri: new CalibriFallback() };
     const section0Xml = this.buildSection0Xml(doc, imageBinMap, gradientBrush, characters, getParaPrId, getBorderFillId);
-    zip.file("Contents/section0.xml", section0Xml);
+    writeXmlPart(zip, "Contents/section0.xml", section0Xml);
 
     // 8. Contents/header.xml (outputs registered fontfaces, charPr, paraPr & borderFill styles)
-    zip.file("Contents/header.xml", this.buildHeaderXml(charPrList, fontRegistry, paraPrList, borderFillList, characters.calibri.enabled));
+    writeXmlPart(zip, "Contents/header.xml", this.buildHeaderXml(charPrList, fontRegistry, paraPrList, borderFillList, characters.calibri.enabled));
     const binaries = [...imageBinMap.values(), ...textures.values()];
-    zip.file("META-INF/manifest.xml", this.buildManifestXml(binaries));
-    zip.file("Contents/content.hpf", this.buildContentHpf(doc, binaries));
+    writeXmlPart(zip, "META-INF/manifest.xml", this.buildManifestXml(binaries));
+    writeXmlPart(zip, "Contents/content.hpf", this.buildContentHpf(doc, binaries));
 
     return zip;
   }
