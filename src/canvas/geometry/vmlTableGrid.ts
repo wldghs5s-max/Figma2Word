@@ -25,12 +25,16 @@ export function captionContinuation(code: string | undefined, first: boolean, la
 const maxGridLength = 190;
 const maxExpandedRows = 1024;
 
+function decimalGaps(counts: number[], width: number) {
+  const digits = String(width - 1).length;
+  return "s" + counts.map(n => String(n).padStart(digits, "0")).join("");
+}
+
 // Each row contributes one fixed-width pair of gridBefore/gridAfter counts.
 // Include vertical continuations so a deleted rectangle never looks like an
 // intentional gap. Decimal pairs keep alternating gaps within the VML id limit.
 function omittedColumns(rows: CanvasTableCell[][], width: number) {
-  const digits = String(width - 1).length;
-  if (rows.length * 2 * digits > maxGridLength) return "";
+  if (rows.length * 2 > maxGridLength) return;
   const before = rows.map(() => width);
   const after = rows.map(() => width);
   for (const [r, row] of rows.entries()) {
@@ -42,9 +46,7 @@ function omittedColumns(rows: CanvasTableCell[][], width: number) {
       }
     }
   }
-  if (!before.some(Boolean) && !after.some(Boolean)) return "";
-  const encode = (n: number) => String(n).padStart(digits, "0");
-  return "s" + before.map((n, i) => encode(n) + encode(after[i])).join("");
+  if (before.some(Boolean) || after.some(Boolean)) return before.flatMap((n, i) => [n, after[i]]);
 }
 
 /** Keep hidden boundaries in hundredths of a point on the first actual
@@ -57,8 +59,10 @@ export function tableGridSuffix(rows: CanvasTableCell[][], y: number[], x: numbe
   const axis = (values: number[]) => values.slice(1).map(v => Math.round(v * 100)).join("_");
   const columns = gaps || columnStarts.size < x.length - 1 ? "c" + axis(x) : "";
   const hidden = rows.some(row => !row.length);
-  const join = (r: string) => [r, columns, gaps].filter(Boolean).join("_");
-  let grid = join(hidden ? "r" + axis(y) : "");
+  const omissions = gaps ? decimalGaps(gaps, x.length - 1) : "";
+  let rowData = hidden ? "r" + axis(y) : "";
+  const join = (...parts: string[]) => parts.filter(Boolean).join("_");
+  let grid = join(rowData, columns, omissions);
   if (hidden && grid.length > maxGridLength && rows.length <= maxExpandedRows) {
     // Long vertical merges often hide many equal heights, with a different
     // first or last row for a border. Retain the old format when it fits.
@@ -71,7 +75,18 @@ export function tableGridSuffix(rows: CanvasTableCell[][], y: number[], x: numbe
       runs.push(height + "x" + (end - r));
       r = end;
     }
-    grid = join("r" + runs.join("_"));
+    const shorter = "r" + runs.join("_");
+    if (shorter.length < rowData.length) rowData = shorter;
+    grid = join(rowData, columns, omissions);
+  }
+  // For wide sparse tables use three base-36 digits per individual width
+  // (hundredths of a point) and one per omitted count. No loss of precision.
+  if (grid.length > maxGridLength && gaps && x.length - 1 <= 36) {
+    const widths = x.slice(1).map((v, i) => Math.round(v * 100) - Math.round(x[i] * 100));
+    if (widths.every(w => w >= 100 && w < 36 ** 3)) {
+      grid = join(rowData, "p" + widths.map(w => w.toString(36).padStart(3, "0")).join(""),
+        gaps.map(n => n.toString(36)).join(""));
+    }
   }
   return grid && grid.length <= maxGridLength ? "_grid_" + grid : "";
 }
@@ -86,6 +101,16 @@ interface GridCell {
  * Reject the entire hint if a resize, insertion or deletion no longer fits. */
 export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[], cols: number[], firstCol: number) {
   if (grid.length > maxGridLength) return;
+  // Expand only the bounded column segment. The same geometry and coverage
+  // checks below apply to either encoding, including moved or deleted cells.
+  const packed = grid.match(/^(r[\dx_]+_)?p((?:[0-9a-z]{3}){1,36})_([0-9a-z]+)$/);
+  if (packed) {
+    let x = 0;
+    const offsets = packed[2].match(/.../g)!.map(token => x += parseInt(token, 36));
+    const counts = Array.from(packed[3], ch => parseInt(ch, 36));
+    if (counts.some(n => n >= offsets.length)) return;
+    grid = (packed[1] ?? "") + "c" + offsets.join("_") + "_" + decimalGaps(counts, offsets.length);
+  }
   const match = ("_" + grid).match(/^(?:_r(\d+(?:_\d+)*|\d+x\d+(?:_\d+x\d+)*))?(?:_c(\d+(?:_\d+)*)(?:_s(\d+))?)?$/);
   if (!match) return;
   const gaps = match[3];

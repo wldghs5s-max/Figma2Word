@@ -930,3 +930,42 @@ it.each(["alternating", "vertical", "tail"])("retains omitted columns over long 
   expect(section).toContain('rowCnt="' + rows.length + '" colCnt="3"');
   expect(word.match(/_grid_(\w+)"/)?.[1].length).toBeLessThanOrEqual(190);
 });
+
+it.each([11, 24])("preserves %i unequal Word tracks across many different omitted edges within the shape id limit", async n => {
+  const widths = Array.from({ length: n }, (_, i) => 280 + 6 * i);
+  const grid = widths.map(w => '<w:gridCol w:w="' + w + '"/>').join("");
+  const rows = Array.from({ length: 58 }, (_, i) => {
+    const before = 1 + (i % (n - 5)), after = 1 + i % 3;
+    return '<w:tr><w:trPr><w:gridBefore w:val="' + before + '"/><w:gridAfter w:val="' + after +
+      '"/><w:trHeight w:hRule="exact" w:val="200"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="' +
+      (n - before - after) + '"/></w:tcPr><w:p><w:r><w:t>R' + i + '</w:t></w:r></w:p></w:tc></w:tr>';
+  });
+  const xml = "<w:document><w:body><w:tbl><w:tblGrid>" + grid + "</w:tblGrid>" + rows.join("") +
+    "</w:tbl></w:body></w:document>";
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const { source, target, word, section } = await tableRoundtrip(input);
+  expect(source.rowCount).toBe(58);
+  expect(target.colWidthsPt).toEqual(widths.map(w => w / 20));
+  const spans = (data: CanvasTableCell[][]) => data.map(row => row.map(c => [c.col, c.colSpan, c.widthPt]));
+  expect(spans(target.cells)).toEqual(spans(source.cells));
+  expect(word.match(/_grid_(\w+)"/)?.[1].length).toBeLessThanOrEqual(190);
+  expect(section).toContain('rowCnt="58" colCnt="' + n + '"');
+  expect(section).toContain(">R57<");
+});
+
+it("validates compact Word table widths and omissions before promoting a single rectangle", async () => {
+  const widths = [4000, 36000, 11000].map(n => n.toString(36).padStart(3, "0")).join("");
+  const parse = async (tracks: string, gaps: string) => {
+    const box = savedGrid(0, "_hdr0_grid_p" + tracks + "_" + gaps).replace("_c_0_0", "_c_0_1")
+      .replace("margin-left:30pt", "margin-left:95pt");
+    const result = await new CanvasPipeline().convertDocxToHwpx(await savedBoxes(box));
+    return result.canvasDocument.pages[0].elements.find(e => e.tableData);
+  };
+  const table = await parse(widths, "11");
+  expect(table?.bounds).toMatchObject({ x: 55, width: 510 });
+  expect(table?.tableData?.colWidthsPt).toEqual([40, 360, 110]);
+  for (const gaps of ["01", "10", "1", "1111", "1z", "11_"]) expect(await parse(widths, gaps)).toBeUndefined();
+  for (const tracks of [widths.slice(1), "000" + widths.slice(3), widths.slice(0, 3) + "100" + widths.slice(6)]) {
+    expect(await parse(tracks, "11")).toBeUndefined();
+  }
+});
