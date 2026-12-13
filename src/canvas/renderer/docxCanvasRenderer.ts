@@ -73,8 +73,14 @@ function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], runs: Canv
   return `${stop}<w:ind w:left="${left}" w:right="${right}" ${offset}/>`;
 }
 
+function restoredWordHeight(line?: Pick<CanvasTextRun, "lineHeightPt" | "lineHeightRule" | "wordLineHeight">) {
+  if (line?.lineHeightRule === "exact" && line.wordLineHeight?.heightPt === line.lineHeightPt) {
+    return line.wordLineHeight;
+  }
+}
+
 function cellSpacingXml(layout: CanvasCellParagraph) {
-  const rule = layout.lineHeightPt ? layout.lineHeightRule ?? "exact" : "auto";
+  const rule = layout.lineHeightPt ? restoredWordHeight(layout)?.rule ?? layout.lineHeightRule ?? "exact" : "auto";
   const line = rule === "auto" ? Math.round((layout.lineHeightPct ?? 120) * 2) : ptToTwip(layout.lineHeightPt!);
   return `<w:spacing w:before="${ptToTwip(layout.spaceBeforePt)}" w:after="${ptToTwip(layout.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>`;
 }
@@ -122,7 +128,7 @@ function wordRunXml(
     ? `<w:kern w:val="${Math.round(run.kerningMinPt * 2)}"/>`
     : "";
   const fit = textScalePct < 100 && doesRunNeedEastAsiaScale(run);
-  const scale = run.textScalePct ?? (fit ? textScalePct : undefined);
+  const scale = run.textScalePct ?? (fit ? textScalePct : run.wordFitScalePct);
   const textScaleXml = scale === undefined ? "" :
     '<w:w w:val="' + scale + '"' + (run.textScalePct === undefined ? autoFitHint(scale) : "") + '/>';
 
@@ -149,7 +155,7 @@ function wordRunXml(
   return `<w:r>
   <w:rPr>
     ${runFontsXml(run, fromFigma)}
-    <w:sz w:val="${fontSizeHalfPt}"${fromFigma && run.fontSizePt ? fontSizeHint(run.fontSizePt) : ""}/>
+    <w:sz w:val="${fontSizeHalfPt}"${run.fontSizePt ? fontSizeHint(run.fontSizePt) : ""}/>
     <w:szCs w:val="${fontSizeHalfPt}"/>
     <w:color w:val="${colorHex}"/>
     ${letterSpacingXml}${kernXml}
@@ -1602,7 +1608,8 @@ export class DocxCanvasRenderer {
       };
       const insetAttr = `inset="${[padLeft, padTop, padRight, padBottom].map(insetValue).join(",")}"`;
 
-      const firstLineHeight = elem.textRuns.find((r) => r.lineHeightPt)?.lineHeightPt;
+      const firstLine = elem.textRuns.find((r) => r.lineHeightPt);
+      const firstLineHeight = firstLine?.lineHeightPt;
       const maxFontSize = elem.textRuns.reduce((max, r) => Math.max(max, textFontSize(r, 12)), 0) || 10;
       const isPureText = elem.type === "text" && !hasFill && !hasStroke;
 
@@ -1643,9 +1650,12 @@ export class DocxCanvasRenderer {
       const useWordSpacing = inline || flowParagraph || elem.wordBoxWrap || elem.vmlTextBox;
       const spacingRun = !isTableCell
         ? elem.textRuns.find(run => useWordSpacing ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
-      const lineRule = spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
+      const restored = restoredWordHeight(layouts?.length ? layouts[0] : firstLine);
+      const lineRule = restored?.rule ?? spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
       if (elem.sourceNodeType && firstLineHeight && !layouts?.length && lineRule !== "auto") {
         heightHint = lineHeightSuffix(firstLineHeight, lineRule);
+      } else if (restored && (layouts?.length ?? 1) === 1) {
+        heightHint = lineHeightSuffix(restored.heightPt, restored.rule);
       }
 
       const spacingXml = lineRule === "auto"

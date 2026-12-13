@@ -383,6 +383,7 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
   const italicFlag = isWordToggleEnabled(rXml, "w:i");
   const italic = italicFlag !== undefined ? italicFlag : Boolean(inherited?.italic);
   const underline = isWordToggleEnabled(rXml, "w:u") ?? inherited.underline;
+  const scale = runTextScale(rXml);
   const strike = isWordToggleEnabled(rXml, "w:strike") ?? inherited.strike;
 
   return {
@@ -399,7 +400,8 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
     lineHeightPt: inherited.lineHeightPt,
     lineHeightRule: inherited?.lineHeightRule,
     lineHeightPct: inherited?.lineHeightPct,
-    textScalePct: runTextScale(rXml) ?? inherited.textScalePct,
+    textScalePct: scale?.textScalePct ?? inherited.textScalePct,
+    wordFitScalePct: scale?.wordFitScalePct,
     letterSpacingPt: runLetterSpacingPt(rXml) ?? inherited.letterSpacingPt,
   };
 }
@@ -995,7 +997,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     const rPr = block.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
     const pPr = block.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
     Object.assign(out, fonts.read(rPr));
-    const scale = runTextScale(rPr);
+    const scale = runTextScale(rPr)?.textScalePct;
     if (scale !== undefined) out.textScalePct = scale;
     const spacing = runLetterSpacingPt(rPr);
     if (spacing !== undefined) out.letterSpacingPt = spacing;

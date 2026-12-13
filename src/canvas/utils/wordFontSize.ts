@@ -16,11 +16,11 @@ export function autoFitHint(scale: number) {
   return hintAttributes + ' f2w:fitPct="' + scale + '"';
 }
 
-export function readWordScale(attrs: Record<string, string>): number | undefined {
+export function readWordScale(attrs: Record<string, string>): { textScalePct?: number; wordFitScalePct?: number } | undefined {
   const value = Number(attrs["w:val"]?.replace(/%$/, ""));
   if (!Number.isInteger(value) || value < 1 || value > 600) return;
-  if (hasHint(attrs) && Number(attrs["f2w:fitPct"]) === value) return;
-  return value;
+  return hasHint(attrs) && Number(attrs["f2w:fitPct"]) === value
+    ? { wordFitScalePct: value } : { textScalePct: value };
 }
 
 // Word sizes are half-points. Keep the original value on its own size tag

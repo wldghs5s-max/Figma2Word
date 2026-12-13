@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import type { FigmaNode, FigmaTypeStyle } from "../src/parser/types.js";
 import { createMobileTableFixture } from "./fixtures/generalization/figmaFixtures.js";
 
@@ -155,6 +156,43 @@ it("distinguishes adjacent sizes even across half-point rounding thresholds", as
   expect([...xml.matchAll(/<w:sz w:val="(\d+)"/g)].map(m => +m[1])).toEqual([16, 17, 17, 17]);
   expect(sizes).toEqual([825, 825, 836, 850]);
   expect(xml.match(/f2w:sizePt=/g)).toHaveLength(3);
+});
+
+it.each([false, true])("keeps fractional sizes and fixed spacing on repeated Word exports (table=%s)", async table => {
+  for (const lineHeightPx of [11.3125, 21.125]) {
+    const { docx, direct } = await render({ fontSize: 13, lineHeightPx }, table);
+    const xml = async (bytes: Buffer) => (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+    const originalRule = (await xml(docx)).match(/w:line="\d+" w:lineRule="\w+"/)![0];
+    let bytes = docx;
+    for (let pass = 0; pass < 3; pass++) {
+      const result = await new CanvasPipeline().convertDocxToHwpx(bytes);
+      expect(await appliedStyles(result.hwpxBuffer!)).toEqual(direct);
+      bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+      const word = await xml(bytes);
+      expect(word).toContain(originalRule);
+      expect(word).toContain('f2w:sizePt="9.75"');
+    }
+  }
+});
+
+it("retains automatic Word fitting separately from an edited or deleted width", async () => {
+  const pipe = new CanvasPipeline();
+  const input = sample({ fontSize: 10 }, false);
+  input.characters = "안녕하세요";
+  input.absoluteBoundingBox = { x: 0, y: 0, width: 45, height: 14 };
+  const source = await pipe.convertFigma(input, { format: "docx", scalePolicy: "1:1" });
+  const pkg = await JSZip.loadAsync(source.docxBuffer!);
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const automatic = xml.match(/<w:w\b[^>]*f2w:fitPct="\d+"[^>]*\/>/)![0];
+  for (const mode of ["automatic", "edited", "removed"]) {
+    const tag = mode === "automatic" ? automatic : mode === "edited" ? automatic.replace(/w:val="\d+"/, 'w:val="75"') : "";
+    pkg.file("word/document.xml", xml.replace(automatic, tag));
+    const result = await pipe.convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+    expect(result.canvasDocument.pages[0].elements[0].textRuns![0].textScalePct).toBe(mode === "edited" ? 75 : undefined);
+    const bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+    const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+    expect(word.match(/<w:w\b[^>]*\/>/)?.[0] ?? "").toBe(mode === "edited" ? '<w:w w:val="75"/>' : tag);
+  }
 });
 
 it("leaves sizes exactly representable by Word free of extra markup", async () => {

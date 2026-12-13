@@ -240,10 +240,14 @@ export interface CanvasTextRun {
   color?: string; // hex '#RRGGBB'
   lineHeightPt?: number;
   lineHeightRule?: "exact" | "atLeast" | "auto";
+  /** Word's rendering rule for an unchanged fixed height restored from Figma. */
+  wordLineHeight?: { heightPt: number; rule: "exact" | "atLeast" };
   lineHeightPct?: number;
   letterSpacingPt?: number;
   /** Explicit Word character width, independent of absolute tracking and font substitution. */
   textScalePct?: number;
+  /** Automatic width used only when exporting the fallback font to Word. */
+  wordFitScalePct?: number;
   /** Horizontal Hangul scale for measured Word soft wraps in HWPX. */
   hwpxHangulRatioPct?: number;
   /** Changes within this run, in UTF-16 offsets. Word retains the original run. */
@@ -303,6 +307,7 @@ export interface CanvasCellParagraph {
   spaceAfterPt: number;
   lineHeightPt?: number;
   lineHeightRule?: CanvasTextRun["lineHeightRule"];
+  wordLineHeight?: CanvasTextRun["wordLineHeight"];
   lineHeightPct?: number;
   fontSizePt?: number;
 }

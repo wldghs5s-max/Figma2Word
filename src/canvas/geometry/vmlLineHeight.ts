@@ -14,14 +14,14 @@ export function readLineHeightHint(id: string) {
   const match = id.match(/^(s_\d+_\d+)_lh([em])([1-9]\d{0,5})(?=_|$)/);
   if (!match) return;
   const height = hwpuToPt(Number(match[3]));
-  const rule = match[2] === "e" ? "exact" : "atLeast";
+  const rule: "exact" | "atLeast" = match[2] === "e" ? "exact" : "atLeast";
   if (!lineHeightSuffix(height, rule)) return;
   return {
     shapeId: match[1] + id.slice(match[0].length),
     // An explicit change or deletion in Word takes precedence.
     restore(spacing: Pick<CanvasTextRun, "lineHeightPt" | "lineHeightRule">) {
       if (spacing.lineHeightRule === rule && spacing.lineHeightPt === twipToPt(ptToTwip(height))) {
-        return { lineHeightPt: height, lineHeightRule: "exact" as const };
+        return { lineHeightPt: height, lineHeightRule: "exact" as const, wordLineHeight: { heightPt: height, rule } };
       }
     },
   };
