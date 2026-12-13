@@ -1854,16 +1854,18 @@ export class DocxCanvasParser {
     const styleStr = attrs["style"] || "";
     const styleMap = parseVmlStyle(styleStr);
 
-    // Extract metadata & original IDs preserved in alt / o:title / id
-    const altText = attrs["alt"];
-    const titleText = attrs["o:title"];
-    const elementId = altText || attrs["id"] || `elem_p${pageIdx}_e${elemIdx}`;
+    // Decode metadata once, before matching saved IDs and grouping table cells.
+    // Literal entity text in a layer name must survive subsequent XML exports.
+    const altText = unescapeXmlEntities(attrs.alt ?? "");
+    const titleText = unescapeXmlEntities(attrs["o:title"] ?? "");
+    const vmlId = unescapeXmlEntities(attrs.id ?? "");
+    const elementId = altText || vmlId || `elem_p${pageIdx}_e${elemIdx}`;
     // Word keeps the exported shape id and alt text but drops o:title on save.
     // A cell-like suffix alone isn't enough to promote an isolated label.
     const savedRect = tag === "rect" && !!attrs["o:spid"];
     const cellAddress = tag === "rect" ? altText?.match(cellIdPattern) : undefined;
-    const heightHint = readLineHeightHint(attrs.id ?? "");
-    const shapeId = heightHint?.shapeId ?? attrs.id ?? "";
+    const heightHint = readLineHeightHint(vmlId);
+    const shapeId = heightHint?.shapeId ?? vmlId;
     const cellShape = cellAddress
       ? shapeId.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+)(?:_grid_(.*))?)?$/) : undefined;
     const savedCell = savedRect && cellShape && cellAddress;
@@ -1881,11 +1883,11 @@ export class DocxCanvasParser {
     // Word assigns o:spid when saving our VML. On subsequent exports
     // the shape id records that Word has already sized the paragraph.
     const savedParagraph = paragraphTitle !== undefined &&
-      (savedExport || /^s_\d+_\d+_flow$/.test(attrs.id ?? ""));
+      (savedExport || /^s_\d+_\d+_flow$/.test(vmlId));
     // Our unedited export still has the matching title and its width
     // allowance, but Word has not fitted the text to that width yet.
     const exportedParagraph = exportedShapeId && paragraphTitle !== undefined && titleText === paragraphTitle;
-    const elementName = titleText || attrs["name"] ||
+    const elementName = titleText || unescapeXmlEntities(attrs.name ?? "") ||
       (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
 
     const zIndex = parseInt(styleMap["z-index"] || "1", 10);
@@ -1901,7 +1903,7 @@ export class DocxCanvasParser {
       if (flip.includes("x")) [x1, x2] = [x2, x1];
       if (flip.includes("y")) [y1, y2] = [y2, y1];
 
-      const gridLine = /^s_\d+_\d+_edge\d+$/.test(attrs.id ?? "") &&
+      const gridLine = /^s_\d+_\d+_edge\d+$/.test(vmlId) &&
         /_edge_[hv]_\d+_\d+_\d+$/.test(altText ?? "");
       const strokeColor = attrs.strokecolor ? vmlColor(attrs.strokecolor) : gridLine ? "#000000" : undefined;
       const strokeWidth = attrs.strokeweight ? parsePt(attrs.strokeweight) : gridLine ? 0.75 : 1;
@@ -2062,7 +2064,7 @@ export class DocxCanvasParser {
         return {
           id: elementId,
           wordStory,
-          name: elementName || imgAttrs["o:title"] || "image",
+          name: elementName || unescapeXmlEntities(imgAttrs["o:title"] ?? "") || "image",
           type: "image",
           bounds: { x, y, width, height },
           zIndex,
@@ -2690,7 +2692,8 @@ export class DocxCanvasParser {
           runs.push(...this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet));
         }
         const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
-        elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx), name: info.name,
+        elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx),
+          name: info.name && unescapeXmlEntities(info.name),
           bounds: shape.bounds ?? bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign });
         continue;
       }

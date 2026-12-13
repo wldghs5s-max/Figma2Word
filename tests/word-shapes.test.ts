@@ -41,3 +41,13 @@ it("uses the compatibility shape for unsupported geometry and decodes Word fixed
     expect(elements[0].style.cornerRadius).toBeCloseTo(10);
   }
 });
+
+it.each([false, true])("decodes native and fallback names once, including numeric character references (native=%s)", async native => {
+  const encoded = "결재 &#38; A &quot;x&quot; &#x1F4DD; &amp;lt;";
+  const xml = native ? picture("rect").replace("Approval", encoded)
+    : fallback.replace('id="older"', 'id="old&amp;id" name="' + encoded + '"');
+  const result = await convert(xml);
+  const [element] = result.canvasDocument.pages[0].elements;
+  expect(element.name).toBe('결재 & A "x" 📝 &lt;');
+  if (!native) expect(element.id).toBe("old&id");
+});

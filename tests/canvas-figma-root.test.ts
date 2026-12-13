@@ -112,3 +112,22 @@ it("uses a vertical strip for a legacy divider rotated from a flat box", async (
     expect(p.elements[0].bounds).toEqual({ x: .75, y: 0, width: 0, height: 180 });
   }
 });
+
+it("keeps the original name and id through repeated XML exports without decoding literal entities", async () => {
+  const name = `검토 & <상태> "a" 'b' &amp; &#x26;`;
+  const id = "layer&A&amp;B";
+  const { page, via, sections } = await roundtrip({ ...text, name, id });
+  for (const doc of [page, via]) expect(doc.elements[0]).toMatchObject({ name, id });
+  const names = sections.map(xml => xml.match(/<hp:drawText [^>]*name="([^"]*)"/)?.[1]);
+  expect(names).toEqual(Array(2).fill("검토 &amp; &lt;상태&gt; &quot;a&quot; &apos;b&apos; &amp;amp; &amp;#x26;"));
+});
+
+it("recovers the table title and id before grouping its cells", async () => {
+  const node = { ...createBusinessDataTableFixture().children![0], name: "품목 & 가격 <가>", id: "id&x" };
+  const { page, via } = await roundtrip(node);
+  for (const doc of [page, via]) {
+    const table = doc.elements.find(e => e.type === "table")!;
+    expect(table).toMatchObject({ name: node.name, id: node.id });
+    expect(table.tableData!.cells.flat()).toHaveLength(15);
+  }
+});
