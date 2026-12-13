@@ -1876,6 +1876,39 @@ it.each([
   }
 });
 
+it.each([
+  ["body", 20, 10, 13, false], ["header", 18, 11, 9, true],
+  ["footer", 25.5, 13, 10.5, true], ["body", 15, 15, 15, false],
+  ["header", 20, 17.5, 18, false], ["footer", 20, 17, 17.5, true],
+] as const)("retains first-line leading on both sides of a tall %s picture at %spt spacing", async (kind, line, left, right, tab) => {
+  const zip = await JSZip.loadAsync(await makeInlineStoryReport());
+  const name = kind === "body" ? "word/document.xml" : "word/" + kind + "1.xml";
+  const xml = await zip.file(name)!.async("string");
+  const icon = xml.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0].replaceAll('cy="152400"', 'cy="419100"');
+  const text = (s: string, size: number) => '<w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="' +
+    (2 * size) + '"/></w:rPr><w:t>' + s + '</w:t></w:r>';
+  const p = '<w:p><w:pPr><w:spacing w:line="' + (20 * line) + '" w:lineRule="exact"/>' +
+    (tab ? '<w:tabs><w:tab w:val="left" w:pos="1800"/></w:tabs>' : "") + '</w:pPr>' +
+    text("West", left) + (tab ? '<w:r><w:tab/></w:r>' : "") + '<w:r>' + icon + '</w:r>' + text("East", right) + '</w:p>';
+  zip.file(name, kind === "body" ? xml.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + p + "<w:sectPr>") :
+    xml.replace(/<w:p>[\s\S]*?<\/w:p>/, p));
+  const { direct, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const [s, size] of [["West", left], ["East", right]] as const) {
+    // Each independent box uses its own font ascent, even on a common baseline.
+    const leading = (line - size) * 0.8;
+    for (const doc of [direct, via]) {
+      const box = doc.pages[0].elements.find(e => e.textRuns?.some(r => r.text === s))!;
+      expect(box.textRuns!.find(r => r.text === s)!.lineHeightRule).toBe("exact");
+      expect(box.firstLineLeadingPt ?? 0).toBeCloseTo(leading);
+    }
+    for (const bytes of hwpx) {
+      const section = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+      const rect = section.match(/<hp:rect\b[\s\S]*?<\/hp:rect>/g)!.find(b => b.includes("<hp:t>" + s + "</hp:t>"))!;
+      expect(rect.match(/<hp:textMargin\b[^>]* top="(\d+)"/)![1]).toBe(String(Math.round(leading * 100)));
+    }
+  }
+});
+
 it.each(["header", "footer"])("keeps each fixed tab ruler with its own manual break in the %s", async kind => {
   const zip = await JSZip.loadAsync(await makeInlineStoryReport());
   const name = "word/" + kind + "1.xml";

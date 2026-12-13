@@ -657,6 +657,17 @@ interface InlineLayout {
   emptyHeight: number;
 }
 
+/** Text next to a separate picture is rendered in its own box. Keep the
+ * first line's ascent in sync with its height when tab widths change. */
+function measureInlineTextBox(
+  element: CanvasElement, runs: CanvasTextRun[], style: PartialParagraphStyle, separatePictures?: boolean
+) {
+  const width = element.bounds.width;
+  const lines = wordTextLines(runs, width, width, style.wordWrap === false);
+  element.bounds.height = wordTextHeight(lines);
+  if (separatePictures) element.firstLineLeadingPt = wordFirstLineLeading(runs, lines[0].end);
+}
+
 interface InlineRow {
   elements: CanvasElement[];
   height: number;
@@ -846,9 +857,8 @@ function* measureInlineRows(
     measureParagraphTabs(runs, tabTokens, { ...style, firstLineTwips: firstLinePt * 20 }, box.followingWidth);
     for (const part of elements) {
       if (!part.textRuns?.some(r => tabTokens.has(r))) continue;
-      const w = Math.min(width, Math.max(1, wordTextWidth(part.textRuns)));
-      part.bounds.width = w;
-      part.bounds.height = wordTextHeight(wordTextLines(part.textRuns, w, w, style.wordWrap === false));
+      part.bounds.width = Math.min(width, Math.max(1, wordTextWidth(part.textRuns)));
+      measureInlineTextBox(part, part.textRuns, style, layout.separatePictures);
     }
   };
   measureTabs(parts, layout.indent?.firstLinePt);
@@ -1777,6 +1787,7 @@ export class DocxCanvasParser {
           const initialIndent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
           let indent = initialIndent;
           const tabTokens = pending && pStr.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
+          const layout = { manual: splitLines, reflow: !!pending, separatePictures, tabTokens };
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
               element.bounds.y += flowCursorY + before;
@@ -1789,8 +1800,7 @@ export class DocxCanvasParser {
           };
           const finishRow = (emptyHeight = 0, breakRun?: CanvasTextRun) => {
             const rows = measureInlineRows(row, spec.margin.left, contentW, pStyle, {
-              id: hasInlineVml || separatePictures ? undefined : row[0]?.id, indent, reflow: !!pending,
-              manual: splitLines, emptyHeight, tabTokens, separatePictures,
+              ...layout, id: hasInlineVml || separatePictures ? undefined : row[0]?.id, indent, emptyHeight,
             });
             for (const line of rows) {
               if (pending && !line.elements.length && breakRun) {
@@ -1812,7 +1822,7 @@ export class DocxCanvasParser {
             rowWidth += element.bounds.width;
           };
           const label = segIdx === 0 ? listLabel : undefined;
-          for (const part of this.inlineParts(pStr, pStyle, styleSheet, label, contentW, splitLines, !!pending, indent?.firstLinePt, tabTokens)) {
+          for (const part of this.inlineParts(pStr, pStyle, styleSheet, label, contentW, layout, indent?.firstLinePt)) {
             if (part.kind === "break") {
               finishRow(part.height, part.breakRun);
             } else if (part.kind === "text") {
@@ -2522,17 +2532,19 @@ export class DocxCanvasParser {
   /** Keep paragraph spacing outside manual lines, including the empty line after a final break. */
   private *inlineParts(
     xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, label: WordListLabel | undefined,
-    width: number, splitLines: boolean, reflow: boolean, firstLinePt = 0, tabTokens?: Set<CanvasTextRun>
+    width: number, layout: Omit<InlineLayout, "emptyHeight">, firstLinePt = 0
   ) {
+    const { manual: splitLines, reflow, separatePictures, tabTokens } = layout;
     const textPart = (runs: CanvasTextRun[]) => {
       // Only independent boxes need extra room. On an editable line the
       // next object starts exactly where the preceding glyphs end.
       const w = Math.min(width, Math.max(1, wordTextWidth(runs) + (reflow ? 0 : 4)));
       const element: CanvasElement = {
         id: "", type: "text", style: {}, zIndex: 0,
-        bounds: { x: 0, y: 0, width: w, height: wordTextHeight(wordTextLines(runs, w, w, style.wordWrap === false)) },
+        bounds: { x: 0, y: 0, width: w, height: 0 },
         textRuns: runs, verticalAlign: "top", textAutoResize: "HEIGHT",
       };
+      measureInlineTextBox(element, runs, style, separatePictures);
       return { kind: "text" as const, element };
     };
     let trailingBreak = 0;
@@ -2770,14 +2782,14 @@ export class DocxCanvasParser {
       const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
       const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
+      const layout = { manual: splitLines, reflow, separatePictures, tabTokens };
       const fixedRows: InlineRow[] | undefined = splitLines && tabTokens && !label && !anchored &&
         !separatePictures && style.lineHeightRule === "exact" ? [] : undefined;
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
         const rows = [...measureInlineRows(row, margin.left, width, style, {
-          id: separatePictures ? undefined : `${kind}_${i}_${line++}`, indent, reflow, manual: splitLines,
-          emptyHeight, tabTokens, separatePictures,
+          ...layout, id: separatePictures ? undefined : `${kind}_${i}_${line++}`, indent, emptyHeight,
         })];
         setPageSpacing(rows, 0, rows.length);
         for (const measured of rows) {
@@ -2792,7 +2804,7 @@ export class DocxCanvasParser {
         indent = continuedIndent(indent);
         row = [];
       };
-      for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines, reflow, indent?.firstLinePt, tabTokens)) {
+      for (const part of this.inlineParts(block.xml, style, styles, label, width, layout, indent?.firstLinePt)) {
         if (part.kind === "drawing") {
           const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles, part.inlinePictureStyle);
           if (part.xml.includes("<wp:inline")) row.push(...pictures);

@@ -1680,7 +1680,9 @@ export class DocxCanvasRenderer {
 
       const isTightLine = !!(firstLineHeight && firstLineHeight < maxFontSize * 1.25);
       const isVerticallyCenteredSingleLine = elem.verticalAlign === "center" && isSingleLine;
-      const useWordSpacing = inline || flowParagraph || elem.wordBoxWrap || elem.vmlTextBox;
+      // Standalone header/footer fragments still carry the source paragraph's
+      // spacing rule, even when the line barely exceeds the font size.
+      const useWordSpacing = inline || flowParagraph || elem.wordStory || elem.wordBoxWrap || elem.vmlTextBox;
       const spacingRun = !isTableCell
         ? elem.textRuns.find(run => useWordSpacing ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
       const restored = restoredWordHeight(layouts?.length ? layouts[0] : firstLine);
