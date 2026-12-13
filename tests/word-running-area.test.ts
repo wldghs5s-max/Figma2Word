@@ -145,3 +145,27 @@ it.each([
   expect(pages.map(p => bodyOf(p)[0].tableData!.rowHeightsPt)).toEqual(expected);
   expect(xml.match(/Item \d+/g)).toEqual(labels);
 });
+
+it.each([false, true])("reconsiders a merged group on the destination sheet, including horizontal rules (%s)", async framed => {
+  // The label and its three neighbors fit a plain 60pt sheet. A 1pt rule
+  // around each row, or a 40pt even page, requires an earlier cut.
+  const rules = framed ? "<w:tblPr><w:tblBorders>" + ["top", "insideH", "bottom"].map(side =>
+    '<w:' + side + ' w:val="single" w:sz="8"/>').join("") + "</w:tblBorders></w:tblPr>" : "";
+  const labels = ["Line1", "Line2", "Line3"];
+  const rows = labels.map((_, index) =>
+    '<w:tr><w:tc><w:tcPr>' + (index ? '<w:vMerge/>' : '<w:vMerge w:val="restart"/>') + '</w:tcPr>' +
+    (index ? '<w:p/>' : paragraph(labels.join("</w:t><w:br/><w:t>"))) + '</w:tc><w:tc>' +
+    paragraph("Side" + (index + 1)) + '</w:tc></w:tr>').join("");
+  const table = '<w:tbl>' + rules + '<w:tblGrid><w:gridCol w:w="2800"/><w:gridCol w:w="2800"/></w:tblGrid>' + rows + '</w:tbl>';
+  const content = framed ? table + section("", 70, 70) :
+    paragraph("Intro", 60) + table + section(reference("headerFirst", "first") + reference("headerEven", "even") +
+      reference("header") + "<w:titlePg/>", 20, 30);
+  const { pages, xml } = await convert(content, framed ? {} : {
+    header: paragraph("Default", 20), headerFirst: paragraph("Cover", 80), headerEven: paragraph("Even", 120),
+  }, true);
+  const tables = pages.flatMap(p => bodyOf(p).filter(e => e.tableData));
+  expect(tables.map(t => t.tableData!.rowCount)).toEqual([2, 1]);
+  expect(tables.map(t => t.bounds.height)).toEqual(framed ? [42, 21] : [40, 20]);
+  expect(xml.match(/Line\d/g)).toEqual(labels);
+  expect(xml.match(/Side\d/g)).toEqual(["Side1", "Side2", "Side3"]);
+});

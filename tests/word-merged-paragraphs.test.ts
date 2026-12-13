@@ -151,3 +151,128 @@ it("continues a single merge across three pages below each repeated header", asy
     expect(xml.match(/Part \d+/g)).toEqual(labels);
   }
 });
+
+async function mergedTablePaths(rows: string, columns: number, height = 200) {
+  const grid = '<w:gridCol w:w="' + 7200 / columns + '"/>';
+  const pkg = new JSZip().file("word/document.xml", "<w:document><w:body><w:tbl><w:tblGrid>" +
+    grid.repeat(columns) + '</w:tblGrid>' + rows + '</w:tbl>' +
+    '<w:sectPr><w:pgSz w:w="8400" w:h="' + (height + 60) * 20 + '"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>');
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const via = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  return Promise.all([direct, via].map(async ({ canvasDocument, hwpxBuffer }) => {
+    const frames = canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData));
+    const tables = frames.map(e => e.tableData!);
+    const xml = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(new Set(frames.map(e => e.id)).size).toBe(frames.length);
+    return { frames, tables, xml };
+  }));
+}
+
+// The body fits ten 20 pt rows. Merged labels and neighboring tall cells
+// can reach their page boundaries at different offsets within the same row.
+async function mergedPages({ size = 26, count = 24, tall = -1, lead = 0, noSplit = false, outer = false } = {}) {
+  const items = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => prefix + (i + 1));
+  const lines = (values: string[]) => paragraph(run(values.join("</w:t><w:br/><w:t>")), '<w:widowControl w:val="0"/>');
+  const row = (a: string, b: string, props = "") =>
+    '<w:tr>' + (noSplit ? "<w:trPr><w:cantSplit/></w:trPr>" : "") + '<w:tc><w:tcPr>' + props +
+    '<w:vAlign w:val="center"/></w:tcPr>' + a + '</w:tc><w:tc>' + b + '</w:tc></w:tr>';
+  const left = items("Label", count);
+  const long = items("Value", 24);
+  const rows = row(paragraph(run("Start")), paragraph(run("Intro"))).repeat(lead) +
+    Array.from({ length: size }, (_, i) => row(
+      i ? "<w:p/>" : (outer ? paragraph(run("Prefix")) : "") + lines(left) + (outer ? paragraph(run("Suffix")) : ""),
+      i === tall ? lines(long) : paragraph(run("Side" + (i + 1))),
+      i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>'
+    )).join("") + row(paragraph(run("Last")), paragraph(run("End")));
+  const paths = await mergedTablePaths(rows, 2);
+  for (const { frames, xml } of paths) {
+    expect(xml.match(/Label\d+/g)).toEqual(left);
+    expect(xml.match(/Value\d+/g) ?? []).toEqual(tall >= 0 ? long : []);
+    expect(xml.match(/Side\d+/g)).toEqual(items("Side", size).filter((_, i) => i !== tall));
+    expect(xml.match(/Last/g)).toHaveLength(1);
+    if (outer) expect(xml.match(/Prefix|Suffix/g)).toEqual(["Prefix", "Suffix"]);
+    if (!noSplit) expect(frames.every(e => e.bounds.y + e.bounds.height <= 230.01)).toBe(true);
+  }
+  return paths;
+}
+
+it("flows one long paragraph across a vertical merge and resumes it at the top", async () => {
+  for (const { tables } of await mergedPages()) {
+    expect(tables.map(t => t.rowCount)).toEqual([10, 10, 7]);
+    const labels = tables.map(t => t.cells[0][0]);
+    expect(labels.map(c => c.rowSpan)).toEqual([10, 10, 6]);
+    expect(labels.map(c => c.verticalAlign)).toEqual(["center", "top", "top"]);
+    expect(labels.map(c => c.textRuns.map(r => r.text).join("").split("\n").length)).toEqual([10, 10, 4]);
+  }
+});
+
+it("retains the paragraphs around a long merged paragraph without repeating either", async () => {
+  for (const { tables } of await mergedPages({ outer: true })) {
+    expect(tables.map(t => t.rowCount)).toEqual([10, 10, 7]);
+    expect(tables.map(t => t.cells[0][0].paragraphLayouts!.length)).toEqual([2, 1, 2]);
+  }
+});
+
+it.each([0, 1, 3])("can split a tall neighboring cell at merge row %i", async tall => {
+  for (const { tables } of await mergedPages({ size: 4, count: 1, tall })) {
+    expect(tables.every(t => t.cells[0][0].col === 0)).toBe(true);
+    expect(tables.flatMap(t => t.cells.flat().filter(c => c.col === 0 && c.textRuns.length))).toHaveLength(2);
+  }
+});
+
+it.each([0, 11])("tracks the neighboring row separately from a long merged label at %i", async tall => {
+  for (const { tables } of await mergedPages({ tall })) expect(tables.length).toBeGreaterThanOrEqual(5);
+});
+
+it("continues an oversized label beyond the original height of a short merge", async () => {
+  for (const { tables } of await mergedPages({ size: 3 })) {
+    expect(tables.length).toBeGreaterThanOrEqual(3);
+    expect(tables.at(-1)!.cells.at(-1)![0].textRuns[0].text).toBe("Last");
+  }
+});
+
+it("keeps a two-line merged label together if it can fit intact on a fresh page", async () => {
+  for (const { tables } of await mergedPages({ size: 3, count: 2, lead: 9 })) {
+    expect(tables.map(t => t.rowCount)).toEqual([9, 4]);
+  }
+});
+
+it("respects cantSplit on a tall neighbor inside a merge", async () => {
+  for (const { frames } of await mergedPages({ size: 4, count: 1, tall: 1, noSplit: true })) {
+    expect(frames.some(e => e.bounds.height === 480)).toBe(true);
+  }
+});
+
+it("continues only the unfinished label when a second merge ends on the same row", async () => {
+  const label = Array.from({ length: 24 }, (_, i) => "Line" + (i + 1)).join("</w:t><w:br/><w:t>");
+  const merged = (text?: string) => '<w:tc><w:tcPr>' + (text ? '<w:vMerge w:val="restart"/>' : "<w:vMerge/>") +
+    '</w:tcPr>' + (text ? paragraph(run(text)) : "<w:p/>") + '</w:tc>';
+  const cell = (text: string) => "<w:tc>" + paragraph(run(text)) + "</w:tc>";
+  const rows = [
+    merged(label) + cell("Intro") + cell("Side1"),
+    merged() + merged("Once</w:t><w:br/><w:t>Only") + cell("Side2"),
+    merged() + merged() + cell("Side3"),
+  ].map(cells => "<w:tr>" + cells + "</w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 3)) {
+    expect(xml.match(/Intro|Once|Only|Side\d/g)).toEqual(["Intro", "Side1", "Once", "Only", "Side2", "Side3"]);
+    expect(tables.map(t => t.rowCount)).toEqual([3, 1, 1]);
+    expect(tables.map(t => t.cells[0].map(c => c.col))).toEqual(Array(3).fill([0, 1, 2]));
+  }
+});
+
+it("keeps the repeated heading beside a long merge even when another label starts lower", async () => {
+  const cell = (text: string, merge = "") => "<w:tc><w:tcPr>" + merge + "</w:tcPr>" +
+    (text ? paragraph(run(text), '<w:widowControl w:val="0"/>') : "<w:p/>") + "</w:tc>";
+  const merged = (count: number) => cell(Array(count).fill("Line").join("</w:t><w:br/><w:t>"),
+    '<w:vMerge w:val="restart"/>');
+  const rest = cell("", "<w:vMerge/>");
+  const header = "<w:tr><w:trPr><w:tblHeader/></w:trPr>" + cell("Heading") + cell("Left") + cell("Right") + "</w:tr>";
+  const rows = [merged(19) + cell("First") + cell("A"), rest + merged(9) + merged(6), rest.repeat(3)]
+    .map(cells => "<w:tr>" + cells + "</w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(header + rows, 3, 150)) {
+    expect(tables.every(t => t.rowCount > 1 && t.cells[0][0].textRuns[0].text === "Heading")).toBe(true);
+    expect(xml.match(/Line(?=<\/hp:t>)/g)).toHaveLength(34);
+  }
+});

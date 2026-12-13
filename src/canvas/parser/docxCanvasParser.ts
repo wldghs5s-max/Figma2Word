@@ -2792,6 +2792,7 @@ export class DocxCanvasParser {
     const rowHeightsPt: number[] = [];
     const rowMarginsPt: WordTableSource["rowMarginsPt"] = [];
     const fixedRows = new Set<number>();
+    const splittableRows = new Set<number>();
 
     for (const [r, row] of rows.entries()) {
       const trPrXml = row.trPr;
@@ -2801,7 +2802,7 @@ export class DocxCanvasParser {
       const explicitRowHPt = trHeight["w:hRule"] !== "auto" && Number.isFinite(requested) && requested > 0
         ? requested : 0;
       if (explicitRowHPt && trHeight["w:hRule"] === "exact") fixedRows.add(r);
-      const allowSplit = !fixedRows.has(r) && !isWordToggleEnabled(trPrXml, "w:cantSplit");
+      if (!fixedRows.has(r) && !isWordToggleEnabled(trPrXml, "w:cantSplit")) splittableRows.add(r);
 
       const rowCells: CanvasTableCell[] = [];
       let colCursor = row.before;
@@ -2865,7 +2866,7 @@ export class DocxCanvasParser {
           verticalAlign,
         };
 
-        if ((vMergeVal === "restart" && parts.length > 1) || (!vMergeMatch && allowSplit)) {
+        if (vMergeVal === "restart" || splittableRows.has(r)) {
           splitParagraphs.set(cellObj, parts);
         }
         rowCells.push(cellObj);
@@ -2902,7 +2903,7 @@ export class DocxCanvasParser {
     return {
       x: tableX, width: tableTotalW,
       headerRowCount: firstBodyRow < 0 ? rows.length : firstBodyRow,
-      colWidthsPt, rowHeightsPt, rowMarginsPt, cells, fixedRows, borders, mergeBorders, splitParagraphs,
+      colWidthsPt, rowHeightsPt, rowMarginsPt, cells, fixedRows, splittableRows, borders, mergeBorders, splitParagraphs,
     };
   }
 
