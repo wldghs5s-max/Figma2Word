@@ -339,3 +339,27 @@ it("keeps the heading flag on visible parts of a tall heading without replaying 
     expect(xml.match(/(?:Label|Body)(?=<\/hp:t>)/g)).toEqual(["Label", "Body"]);
   }
 });
+
+it.each([
+  { first: 3, group: 2, count: 7, expected: [3, 4] },
+  { first: 3, group: 3, count: 7, expected: [3, 4] },
+  { first: 2, group: 3, count: 6, expected: [2, 4] },
+  { first: 3, group: 2, count: 8, expected: [4, 4] },
+  { first: 2, group: 2, count: 7, expected: [4, 3] },
+])("fits $group kept paragraphs at $first in a merge with $count labels", async ({ first, group, count, expected }) => {
+  const labels = Array.from({ length: count }, (_, i) => "Label" + i);
+  const content = labels.map((s, i) => paragraph(run(s), i >= first && i < first + group - 1 ? "<w:keepNext/>" : "")).join("");
+  const neighbors = Array.from({ length: 8 }, (_, i) => "Right" + i);
+  const rows = neighbors.map((s, i) =>
+    '<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') + "</w:tcPr>" + (i ? "<w:p/>" : content) +
+    "</w:tc><w:tc>" + paragraph(run(s)) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, 80)) {
+    expect(tables.map(t => t.rowHeightsPt)).toEqual([[20, 20, 20, 20], [20, 20, 20, 20]]);
+    const cells = tables.map(t => t.cells[0][0]);
+    expect(cells.map(c => c.rowSpan)).toEqual([4, 4]);
+    expect(cells.map(c => c.paragraphLayouts?.length)).toEqual(expected);
+    expect(xml.match(/Label\d/g)).toEqual(labels);
+    expect(xml.match(/Right\d/g)).toEqual(neighbors);
+  }
+});
