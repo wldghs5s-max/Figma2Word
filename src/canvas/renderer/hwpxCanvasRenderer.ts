@@ -35,7 +35,10 @@ function inlineTabXml(run: CanvasTextRun, widthPt: number) {
   const index = run.tabStopPt !== undefined ? run.wordTabStopsPt?.indexOf(run.tabStopPt) : undefined;
   const format = index !== undefined && index >= 0 ? run.wordTabFormats?.[index] : undefined;
   const type = { left: 1, right: 2, center: 3, decimal: 4 }[format?.alignment ?? "left"];
-  return `<hp:tab width="${ptToHwpu(widthPt)}" leader="0" type="${type}"/>`;
+  // Word's heavy underline and raised dots have no exact match here.
+  // Use solid and dotted fills while keeping the original values for DOCX.
+  const leader = format?.leader ? { underscore: 1, heavy: 1, hyphen: 2, dot: 3, middleDot: 3 }[format.leader] : 0;
+  return `<hp:tab width="${ptToHwpu(widthPt)}" leader="${leader}" type="${type}"/>`;
 }
 
 /** A blank paragraph has just one mark, so its percentage line height is

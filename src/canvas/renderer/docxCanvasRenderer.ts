@@ -62,7 +62,10 @@ function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], runs: Canv
   const points = ruler?.wordTabStopsPt ?? runs.flatMap(r => r.tabStopPt && r.listTabWidthPt ? [r.tabStopPt] : []);
   const positions = new Map(points.map((pt, i) => [ptToTwip(pt + (indent?.leftPt ?? 0)), ruler?.wordTabFormats?.[i]]));
   const stops = positions.size ? "<w:tabs>" + [...positions].sort(([a], [b]) => a - b)
-    .map(([pos, fmt]) => '<w:tab w:val="' + escapeXml(fmt?.alignment ?? "left") + '" w:pos="' + pos + '"/>').join("") + "</w:tabs>" : "";
+    .map(([pos, fmt]) => {
+      const leader = fmt?.leader ? ' w:leader="' + escapeXml(fmt.leader) + '"' : "";
+      return '<w:tab w:val="' + escapeXml(fmt?.alignment ?? "left") + '" w:pos="' + pos + '"' + leader + '/>';
+    }).join("") + "</w:tabs>" : "";
   if (!indent) return stops;
   const first = ptToTwip(indent.firstLinePt);
   const left = ptToTwip(indent.leftPt) + Math.max(0, -first);

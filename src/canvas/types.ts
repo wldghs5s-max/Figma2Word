@@ -214,6 +214,7 @@ export interface CanvasStyle {
 
 export interface CanvasTabFormat {
   alignment: "left" | "right" | "center" | "decimal";
+  leader?: "dot" | "hyphen" | "underscore" | "heavy" | "middleDot";
 }
 
 export interface CanvasTextRun {

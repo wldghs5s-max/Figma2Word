@@ -731,11 +731,10 @@ it.each(["body", "cell"])("retains editable left stops and measured gaps in a Wo
   expect(widths(await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string"))).toEqual(widths(xml));
 });
 
-it("skips passed stops, resets after breaks, and leaves literal spaces and leader tabs alone", async () => {
+it("skips passed stops, resets after breaks, and leaves literal spaces alone", async () => {
   const p = paragraph("가나다라마바사아" + tabToken + "끝</w:t><w:br/><w:t>가" + tabToken + "끝", 0, 0, leftStops)
     .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="20"/></w:rPr>');
-  const { xml } = await convert(p + p.replaceAll("<w:tab/>", "<w:t>    </w:t>") +
-    p.replaceAll('w:val="left"', 'w:leader="dot" w:val="left"'));
+  const { xml } = await convert(p + p.replaceAll("<w:tab/>", "<w:t>    </w:t>"));
   expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([6400, 6200]);
 });
 
@@ -1298,4 +1297,39 @@ it("keeps skipped non-left stops and realigns decimal fields after a Word edit",
   const via = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
   const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
   expect(section).toContain('<hp:tab width="5000"');
+});
+
+it.each(["body", "cell"])("retains Word tab leaders and the measured gaps in a %s", async where => {
+  const line = paragraph("가나다라마바사아" + tabToken + "끝</w:t><w:br/><w:t>가" + tabToken + "끝", 0, 0,
+    leftStops.replaceAll('w:val="left"', 'w:leader="dot" w:val="left"'))
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="20"/></w:rPr>');
+  const styles = ["hyphen", "underscore", "heavy", "middleDot"];
+  const extra = styles.map(leader => paragraph("가" + tabToken + "나다", 0, 0,
+    '<w:tabs><w:tab w:val="right" w:pos="1440" w:leader="' + leader + '"/></w:tabs>')
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="20"/></w:rPr>')).join("");
+  const body = where === "body" ? line + extra :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + line + extra + '</w:tc></w:tr></w:tbl>';
+  const result = await convert(body);
+  const widths = (xml: string) => Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+  expect(widths(result.xml)).toEqual([6400, 6200, 4200, 4200, 4200, 4200]);
+  const fills = (xml: string) => Array.from(xml.matchAll(/<hp:tab\b[^>]*\bleader="(\d+)"/g), m => Number(m[1]));
+  expect(fills(result.xml)).toEqual([3, 3, 2, 1, 1, 3]);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+  expect(Array.from(word.matchAll(/w:leader="([^"]+)"/g), m => m[1])).toEqual(["dot", "dot", ...styles]);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  const xml = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(widths(xml)).toEqual(widths(result.xml));
+  expect(fills(xml)).toEqual(fills(result.xml));
+});
+
+it("stops the leader at the end of its own field and leaves a default stop plain", async () => {
+  const p = paragraph("A" + tabToken + "B" + tabToken + "C" + tabToken + "D", 0, 0,
+    '<w:tabs><w:tab w:val="left" w:pos="720" w:leader="dot"/>' +
+    '<w:tab w:val="right" w:pos="1440" w:leader="hyphen"/></w:tabs>')
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>');
+  const { xml } = await convert(p);
+  const tabs = Array.from(xml.matchAll(/<hp:tab width="(\d+)" leader="(\d+)" type="(\d+)"/g),
+    ([, width, fill, kind]) => [Number(width), Number(fill), Number(kind)]);
+  expect(tabs).toEqual([[3000, 3, 1], [2400, 2, 2], [3600, 0, 1]]);
 });

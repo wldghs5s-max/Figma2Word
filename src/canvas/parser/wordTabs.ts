@@ -8,6 +8,7 @@ import { parseXmlAttributes } from "./wordXml.js";
 export interface WordTabStop {
   twips: number;
   kind: CanvasTabFormat["alignment"] | "clear" | "other";
+  leader?: CanvasTabFormat["leader"];
 }
 
 export function wordTabStops(pPr: string): WordTabStop[] | undefined {
@@ -16,8 +17,14 @@ export function wordTabStops(pPr: string): WordTabStop[] | undefined {
     const attrs = parseXmlAttributes(tag);
     const val = attrs["w:val"], leader = attrs["w:leader"];
     const known = val === "left" || val === "right" || val === "center" || val === "decimal";
-    const kind = val === "clear" ? "clear" : known && (!leader || leader === "none") ? val : "other";
-    return { twips: Number(attrs["w:pos"]), kind };
+    const twips = Number(attrs["w:pos"]);
+    if (val === "clear") return { twips, kind: "clear" };
+    if (!known) return { twips, kind: "other" };
+    if (!leader || leader === "none") return { twips, kind: val };
+    if (leader === "dot" || leader === "hyphen" || leader === "underscore" || leader === "heavy" || leader === "middleDot") {
+      return { twips, kind: val, leader };
+    }
+    return { twips, kind: "other" };
   });
 }
 
@@ -52,15 +59,15 @@ export function leftTabStops(style: WordIndent & {
   const positions: number[] = [], formats: CanvasTabFormat[] = [];
   // A body box already includes the left indent in its page coordinate.
   // A cell keeps it on the paragraph. Measure relative to the same origin.
-  for (const { kind, twips } of style.tabStops ?? []) {
+  for (const { kind, twips, leader } of style.tabStops ?? []) {
     if (kind === "clear") continue;
     if (kind === "other" || !Number.isSafeInteger(twips) || twips <= 0) return;
     if (twips <= left) continue;
     positions.push((twips - left) / 20);
-    formats.push({ alignment: kind });
+    formats.push({ alignment: kind, leader });
   }
   if (positions.length || style.defaultTabPt) {
-    const custom = formats.some(f => f.alignment !== "left");
+    const custom = formats.some(f => f.alignment !== "left" || f.leader);
     return { positions, formats: custom ? formats : undefined,
       firstLinePt: first / 20, leftPt: left / 20, intervalPt: style.defaultTabPt };
   }
