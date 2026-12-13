@@ -47,12 +47,28 @@ function withoutRevisions(xml: string) {
   });
 }
 
+/** Inspect only this drawing's frame and non-visual properties. The graphic
+ * can contain another drawing with an independent visibility setting. */
+function withoutHiddenDrawings(xml: string) {
+  if (!xml.includes("hidden") || !xml.includes("<w:drawing")) return xml;
+  const tags = /<wp:(?:anchor|inline|docPr)\b[^>]*>|<a:graphic\b|<\/?w:drawing\b/g;
+  return omitSubtrees(xml, /<(\/?)w:(drawing)\b[^>]*>/g, (_, after, end) => {
+    if (end) return false;
+    tags.lastIndex = after;
+    let match;
+    while ((match = tags.exec(xml)) && match[0].startsWith("<wp:")) {
+      if (/^(1|true|on)$/i.test(parseXmlAttributes(match[0]).hidden ?? "")) return true;
+    }
+    return false;
+  });
+}
+
 export function visibleWordContent(
   source: string, sheet: VisibilityStyles, cellVisibility?: (xml: string) => ReadonlyMap<number, boolean>
 ) {
   // Deleted rows cannot determine which surviving cells receive first/last
   // row formatting. Resolve the grid before omitting individual runs.
-  const xml = withoutRevisions(currentWordProperties(source));
+  const xml = withoutHiddenDrawings(withoutRevisions(currentWordProperties(source)));
   const cells = cellVisibility?.(xml);
   const defaultVanish = sheet.defaults.vanish ?? false;
   if (!cells?.size && !xml.includes("<w:vanish") && !defaultVanish &&

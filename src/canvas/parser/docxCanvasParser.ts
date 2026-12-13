@@ -63,7 +63,7 @@ function isInlineVmlShape(shapeXml: string): boolean {
   if (/^<v:line\b/i.test(shapeXml)) return false;
   const openTag = shapeXml.match(/<v:[a-zA-Z0-9_:-]+[^>]*>/)?.[0] || shapeXml;
   const st = parseVmlStyle(parseXmlAttributes(openTag)["style"] || "");
-  return st["position"] !== "absolute" && st["margin-left"] === undefined && st["margin-top"] === undefined;
+  return st.position?.toLowerCase() !== "absolute" && st["margin-left"] === undefined && st["margin-top"] === undefined;
 }
 
 function inlineVmlTextBox(shape: string) {
@@ -438,13 +438,38 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
   };
 }
 
+function inlineDrawing(xml: string) {
+  return xml.match(/<wp:(anchor|inline)\b/)?.[1] === "inline";
+}
+
+function paragraphObjects(xml: string) {
+  return outerWordElements<"pict" | "drawing">(xml, /<\/?w:(pict|drawing)(?:\s[^>]*?)?\/?>/g);
+}
+
+/** A picture inside a text box must not put its outer paragraph on the
+ * inline path, or return the text after the inner drawing to body flow. */
+function paragraphContent(xml: string) {
+  let text = "", drawings = "", picts = "", cursor = 0, inline = false;
+  for (const object of paragraphObjects(xml)) {
+    text += xml.slice(cursor, object.start);
+    cursor = object.start + object.xml.length;
+    if (object.kind === "pict") picts += object.xml;
+    else {
+      drawings += object.xml;
+      inline ||= inlineDrawing(object.xml);
+    }
+  }
+  text += xml.slice(cursor);
+  return { text, drawings, picts, inline };
+}
+
 /** Split around pictures while keeping both halves of an enclosing text run valid. */
 function* paragraphParts(xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet) {
   let cursor = 0;
   let runPrefix = "";
   // A text box may contain another drawing. Keep its whole story inside
   // the outer object, including when the outer object is hidden.
-  for (const object of outerWordElements<"pict" | "drawing">(xml, /<\/?w:(pict|drawing)(?:\s[^>]*?)?\/?>/g)) {
+  for (const object of paragraphObjects(xml)) {
     const chunk = runPrefix + xml.slice(cursor, object.start);
     const lastRun = [...chunk.matchAll(/<\/?w:r(?:\s[^>]*)?\/?>/g)].at(-1);
     const open = lastRun && !lastRun[0].startsWith("</") && !lastRun[0].endsWith("/>");
@@ -456,7 +481,7 @@ function* paragraphParts(xml: string, style: PartialParagraphStyle, sheet: WordS
       runPrefix = lastRun[0] + (properties ?? "");
     }
     yield { kind: "text" as const, xml: open ? chunk + "</w:r>" : chunk };
-    const inlinePictureStyle = properties && object.kind === "drawing" && object.xml.includes("<wp:inline")
+    const inlinePictureStyle = properties && object.kind === "drawing" && inlineDrawing(object.xml)
       ? wordRunStyle(properties, style, sheet) : undefined;
     yield { kind: object.kind, xml: object.xml, inlinePictureStyle };
     cursor = object.start + object.xml.length;
@@ -1471,11 +1496,44 @@ function parseCoordPair(coordStr?: string): [number, number] {
   return [x, y];
 }
 
+type AnchorPage = { width: number; height: number; margin: Required<CanvasPadding> };
+type AnchorAxis = { relativeTo: string; alignment?: string; offset?: number };
+
+function drawingAxis(xml: string, axis: "H" | "V"): AnchorAxis | undefined {
+  const position = xml.match(axis === "H"
+    ? /(<wp:positionH\b[^>]*>)([\s\S]*?)<\/wp:positionH>/
+    : /(<wp:positionV\b[^>]*>)([\s\S]*?)<\/wp:positionV>/);
+  if (!position) return;
+  const offset = position[2].match(/<wp:posOffset>\s*(-?\d+)\s*<\/wp:posOffset>/);
+  return {
+    relativeTo: parseXmlAttributes(position[1]).relativeFrom,
+    alignment: position[2].match(/<wp:align>\s*(\w+)\s*<\/wp:align>/)?.[1],
+    offset: offset ? Number(offset[1]) / 12700 : undefined,
+  };
+}
+
+function vmlAxis(style: Record<string, string>, axis: "horizontal" | "vertical"): AnchorAxis {
+  const key = "mso-position-" + axis;
+  const side = axis === "horizontal" ? "left" : "top";
+  // Legacy exports can omit either origin. Preserve their page coordinates.
+  const relativeTo = style[key + "-relative"]?.toLowerCase() ?? "page";
+  const alignment = style[key]?.toLowerCase();
+  const aligned = (relativeTo === "margin" || relativeTo === "page") &&
+    (alignment === "center" || alignment === side || alignment === (axis === "horizontal" ? "right" : "bottom"));
+  return {
+    relativeTo, alignment,
+    offset: aligned ? undefined : parsePt(style[side]) + parsePt(style["margin-" + side]),
+  };
+}
+
+function pageAxis(axis?: AnchorAxis) {
+  return axis?.relativeTo === "page" || axis?.relativeTo === "margin";
+}
+
 function anchorPosition(
-  position: RegExpMatchArray, pageSize: number, startMargin: number, endMargin: number,
+  { relativeTo, offset, alignment }: AnchorAxis, pageSize: number, startMargin: number, endMargin: number,
   objectSize: number, flowPosition: number
 ): number {
-  const relativeTo = parseXmlAttributes(position[1]).relativeFrom;
   let origin = flowPosition;
   let extent = 0;
   switch (relativeTo) {
@@ -1487,9 +1545,7 @@ function anchorPosition(
     case "rightMargin":
     case "bottomMargin": origin = pageSize - endMargin; extent = endMargin; break;
   }
-  const offset = position[2].match(/<wp:posOffset>\s*(-?\d+)\s*<\/wp:posOffset>/);
-  if (offset) return origin + Number(offset[1]) / 12700;
-  const alignment = position[2].match(/<wp:align>\s*(\w+)\s*<\/wp:align>/)?.[1];
+  if (offset !== undefined) return origin + offset;
   if (extent && alignment === "center") return origin + (extent - objectSize) / 2;
   if (extent && (alignment === "right" || alignment === "bottom")) return origin + extent - objectSize;
   return origin;
@@ -1498,11 +1554,6 @@ function anchorPosition(
 type CellBox = { xml: string; run: number; behind: boolean };
 type CellBoxes = WeakMap<CanvasCellParagraph, CellBox[]>;
 type NativeTable = WordTableSource & { boxes: CellBoxes; inline?: WordCellTextBoxes };
-
-function hiddenDrawing(xml: string) {
-  const props = parseXmlAttributes(xml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
-  return /^(1|true|on)$/i.test(props.hidden ?? "");
-}
 
 /** Only detach floating text boxes with page coordinates. A VML picture
  * can contain several shapes, including ones that still belong to the run. */
@@ -1518,20 +1569,15 @@ function collectCellBoxes(
         return "";
       }
       const st = parseVmlStyle(parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "").style ?? "");
-      if (["horizontal", "vertical"].some(axis =>
-        (st["mso-position-" + axis + "-relative"] ?? "page") !== "page")) return shape;
+      if (!pageAxis(vmlAxis(st, "horizontal")) || !pageAxis(vmlAxis(st, "vertical"))) return shape;
       boxes.push({ xml: shape, run: runs.length, behind: Number(st["z-index"]) < 0 });
       return "";
     });
   }
   const anchor = xml.match(/<wp:anchor\b[^>]*>/)?.[0];
   if (!anchor || !xml.includes("<wps:txbx") || xml.includes("<wpg:wgp")) return xml;
-  const h = xml.match(/<wp:positionH\b[^>]*>/)?.[0];
-  const v = xml.match(/<wp:positionV\b[^>]*>/)?.[0];
-  if (!h || !v || parseXmlAttributes(h).relativeFrom !== "page" || parseXmlAttributes(v).relativeFrom !== "page") return xml;
-  if (!hiddenDrawing(xml)) {
-    boxes.push({ xml, run: runs.length, behind: /^(1|true|on)$/i.test(parseXmlAttributes(anchor).behindDoc ?? "") });
-  }
+  if (!pageAxis(drawingAxis(xml, "H")) || !pageAxis(drawingAxis(xml, "V"))) return xml;
+  boxes.push({ xml, run: runs.length, behind: /^(1|true|on)$/i.test(parseXmlAttributes(anchor).behindDoc ?? "") });
   return "";
 }
 
@@ -1943,11 +1989,8 @@ export class DocxCanvasParser {
       }
 
       const rawParagraph = content;
-      const rawTop = rawParagraph
-        .replace(/<v:textbox\b[\s\S]*?<\/v:textbox>/g, "")
-        .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, "");
-
-      const paragraphStyle = this.resolveParagraphStyle(rawTop, styleSheet);
+      const outer = paragraphContent(rawParagraph);
+      const paragraphStyle = this.resolveParagraphStyle(outer.text, styleSheet);
       if (paragraphStyle.pageBreakBefore && currentElements.length > 0) flushPage();
       const listLabel = numbering.next(paragraphStyle);
       const start = currentElements.length;
@@ -1959,11 +2002,11 @@ export class DocxCanvasParser {
 
         const pStr = pSegments[segIdx];
         let before = segIdx === 0 ? paragraphGap(previousParagraph, paragraphStyle) : 0;
-        const shapes = Array.from(pStr.matchAll(vmlShapePattern)).map((m) => m[0]);
+        const segment = pStr === rawParagraph ? outer : paragraphContent(pStr);
+        const shapes = Array.from(segment.picts.matchAll(vmlShapePattern), m => m[0]);
         const hasInlineVml = shapes.some((s) => !s.includes('id="bg_') && isInlineVmlShape(s));
 
-        const outerParagraph = pStr.replace(/<w:pict\b[\s\S]*?<\/w:pict>/g, "");
-        if (hasInlineVml || outerParagraph.includes("<wp:inline")) {
+        if (hasInlineVml || segment.inline) {
           const spec = getActivePageSpec();
           const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
           const pStyle = paragraphStyle;
@@ -2039,7 +2082,7 @@ export class DocxCanvasParser {
               );
               for (const element of elements) {
                 element.id = nextPartId();
-                if (part.xml.includes("<wp:inline")) collect(element);
+                if (inlineDrawing(part.xml)) collect(element);
                 else {
                   nextFlowZ++;
                   currentElements.push(element);
@@ -2052,7 +2095,7 @@ export class DocxCanvasParser {
                   if (attrs.fillcolor && attrs.filled !== "f") currentBgColor = vmlColor(attrs.fillcolor);
                   continue;
                 }
-                const element = this.parseVmlShape(shape, relsMap, pageStart.number, partIdx++, styleSheet);
+                const element = this.parseVmlShape(shape, relsMap, pageStart.number, partIdx++, styleSheet, spec);
                 if (!element) continue;
                 if (isInlineVmlShape(shape)) addInline(reflowVml ? asInlineBox(element) : element);
                 else currentElements.push(element);
@@ -2098,7 +2141,7 @@ export class DocxCanvasParser {
           if (placedInline) previousParagraph = pStyle;
         } else {
           // Fixed page objects must not be swept into a movable text group.
-          const plainText = !shapes.length && !outerParagraph.includes("<w:drawing");
+          const plainText = !shapes.length && !segment.drawings;
           if (!plainText) kept = undefined;
           // 3a. Absolute VML shapes (<w:pict>)
           for (const sStr of shapes) {
@@ -2109,23 +2152,22 @@ export class DocxCanvasParser {
               }
               continue;
             }
-            const elem = this.parseVmlShape(sStr, relsMap, pageStart.number, currentElements.length, styleSheet);
+            const elem = this.parseVmlShape(sStr, relsMap, pageStart.number, currentElements.length, styleSheet, getActivePageSpec());
             if (elem) {
               currentElements.push(elem);
             }
           }
 
           // 3b. DrawingML images (<w:drawing>)
-          if (outerParagraph.includes("<w:drawing")) {
+          if (segment.drawings) {
             const spec = getActivePageSpec();
-            const drawings = this.parseDrawingElements(outerParagraph, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet);
+            const drawings = this.parseDrawingElements(segment.drawings, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet);
             currentElements.push(...drawings);
             nextFlowZ += drawings.length;
           }
 
           // 3c. Flow text outside <w:pict> / <w:drawing> (including when mixed with absolute VML shapes)
-          const pFlowOnly = outerParagraph
-            .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, "");
+          const pFlowOnly = segment.text;
           const spec = getActivePageSpec();
           const contentW = Math.max(40, spec.width - spec.margin.left - spec.margin.right);
           const parsedFlow = this.parseFlowParagraph(
@@ -2288,6 +2330,7 @@ export class DocxCanvasParser {
     pageIdx: number,
     elemIdx: number,
     styleSheet: WordStyleSheet,
+    page?: AnchorPage,
     objectId?: string
   ): VmlElement | null {
     const tagMatch = shapeXml.match(/<v:(rect|roundrect|shape|line|oval|polyline)\b/);
@@ -2371,10 +2414,14 @@ export class DocxCanvasParser {
     }
 
     // Coordinates for Rect / Shape / Roundrect
-    const x = parsePt(styleMap.left) + parsePt(styleMap["margin-left"]);
-    const y = parsePt(styleMap.top) + parsePt(styleMap["margin-top"]);
     const width = parsePt(styleMap["width"]);
     const height = parsePt(styleMap["height"]);
+    const h = vmlAxis(styleMap, "horizontal");
+    const v = vmlAxis(styleMap, "vertical");
+    const x = page && pageAxis(h)
+      ? anchorPosition(h, page.width, page.margin.left, page.margin.right, width, 0) : h.offset ?? 0;
+    const y = page && pageAxis(v)
+      ? anchorPosition(v, page.height, page.margin.top, page.margin.bottom, height, 0) : v.offset ?? 0;
 
     const filled = attrs["filled"] !== "f" && attrs["filled"] !== "false";
     const stroked = !/^(?:f|false|0|off)$/i.test(attrs.stroked ?? "");
@@ -2765,7 +2812,7 @@ export class DocxCanvasParser {
     let trailingBreak = 0;
     for (const part of paragraphParts(xml, style, sheet)) {
       if (part.kind !== "text") {
-        if (part.xml.includes("<wp:inline")) trailingBreak = 0;
+        if (part.kind === "drawing" && inlineDrawing(part.xml)) trailingBreak = 0;
         yield part;
         continue;
       }
@@ -2825,7 +2872,7 @@ export class DocxCanvasParser {
     };
     const addVml = (shape: string) => {
       if (!inline) return;
-      const element = this.parseVmlShape(shape, images, 0, runs.length, sheet, "inline_box");
+      const element = this.parseVmlShape(shape, images, 0, runs.length, sheet, undefined, "inline_box");
       if (element?.textRuns?.some(r => r.text)) addPicture(inline.reserve(element));
     };
     for (const part of paragraphParts(xml, style, sheet)) {
@@ -2833,9 +2880,8 @@ export class DocxCanvasParser {
       if (!content) continue;
       if (part.kind !== "drawing") {
         runs.push(...this.extractRunsFromParagraphXml(content, style, sheet, width, tabTokens));
-      } else if (content.includes("<wp:inline")) {
+      } else if (inlineDrawing(content)) {
         const textBox = inline && content.includes("<wps:txbx") && !content.includes("<wpg:wgp");
-        if (textBox && hiddenDrawing(content)) continue;
         for (const picture of this.parseDrawingElements(content, box, 0, images, 0, 0, sheet)) {
           const inlinePicture = picture.imageRef ? {
             imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
@@ -3000,12 +3046,13 @@ export class DocxCanvasParser {
         }
         continue;
       }
-      const paragraph = block.xml.replace(/<w:(drawing|pict)\b[^>]*>[\s\S]*?<\/w:\1>/g, "");
+      const outer = paragraphContent(block.xml);
+      const paragraph = outer.text;
       const style = this.resolveParagraphStyle(paragraph, styles);
       const label = numbering.next(style);
-      const shapes = block.xml.includes("<v:textbox") && !block.xml.includes("<v:group")
-        ? Array.from(block.xml.matchAll(vmlShapePattern), m => m[0]) : [];
-      const inline = block.xml.includes("<wp:inline") || shapes.some(inlineVmlTextBox);
+      const shapes = outer.picts.includes("<v:textbox") && !outer.picts.includes("<v:group")
+        ? Array.from(outer.picts.matchAll(vmlShapePattern), m => m[0]) : [];
+      const inline = outer.inline || shapes.some(inlineVmlTextBox);
       const top = cursor + paragraphGap(previous, style);
       if (!inline) {
         const flow = this.parseFlowParagraph(paragraph, style, margin.left, width, top, 0, styles, pageNumber, i, label);
@@ -3053,17 +3100,18 @@ export class DocxCanvasParser {
       for (const part of this.inlineParts(block.xml, style, styles, label, width, layout, indent?.firstLinePt)) {
         if (part.kind === "drawing") {
           const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles, part.inlinePictureStyle);
-          if (part.xml.includes("<wp:inline")) row.push(...pictures);
+          if (inlineDrawing(part.xml)) row.push(...pictures);
           else for (const picture of pictures) {
             elements.push(picture);
-            if (/<wp:positionV\b[^>]*relativeFrom=["'](?:page|margin|topMargin|bottomMargin)["']/.test(part.xml)) fixed.add(picture);
+            const v = drawingAxis(part.xml, "V");
+            if (pageAxis(v) || v?.relativeTo === "topMargin" || v?.relativeTo === "bottomMargin") fixed.add(picture);
           }
         } else if (part.kind === "pict" && !part.xml.includes("<v:group")) {
           // Floating text boxes have their own coordinates. They neither
           // reserve space for the story nor move with its final offset.
           for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
             if (!shape.includes("<v:textbox")) continue;
-            const box = this.parseVmlShape(shape, images, pageNumber, elements.length, styles);
+            const box = this.parseVmlShape(shape, images, pageNumber, elements.length, styles, spec);
             if (!box) continue;
             if (isInlineVmlShape(shape)) {
               row.push(asInlineBox(box));
@@ -3161,7 +3209,7 @@ export class DocxCanvasParser {
 
   private parseDrawingElements(
     pXml: string,
-    page: { width: number; height: number; margin: { left: number; right: number; top: number; bottom: number } },
+    page: AnchorPage,
     cursorY: number,
     relsMap: Map<string, string>,
     zIndexBase: number,
@@ -3217,8 +3265,8 @@ export class DocxCanvasParser {
       let xPt = page.margin.left;
       let yPt = cursorY;
       if (anchorTag) {
-        const h = dXml.match(/(<wp:positionH\b[^>]*>)([\s\S]*?)<\/wp:positionH>/);
-        const v = dXml.match(/(<wp:positionV\b[^>]*>)([\s\S]*?)<\/wp:positionV>/);
+        const h = drawingAxis(dXml, "H");
+        const v = drawingAxis(dXml, "V");
         if (h) xPt = anchorPosition(h, page.width, page.margin.left, page.margin.right, widthPt, xPt);
         if (v) yPt = anchorPosition(v, page.height, page.margin.top, page.margin.bottom, heightPt, yPt);
       }
@@ -3283,7 +3331,7 @@ export class DocxCanvasParser {
    * present on the selected fragment, including repeated headers. */
   private tableElements(
     table: NativeTable, part: WordTableFragment, block: number, y: number, z: number,
-    pageNumber: number, page: { width: number; height: number; margin: Required<CanvasPadding> },
+    pageNumber: number, page: AnchorPage,
     images: Map<string, string>, sheet: WordStyleSheet, fixed?: Set<CanvasElement>
   ) {
     const grid = wordTableElement(table, part, block, y, z);
@@ -3294,7 +3342,7 @@ export class DocxCanvasParser {
         const index = behind.length + front.length;
         const id = grid.id + "_box_" + pageNumber + "_" + index;
         const element = box.xml.startsWith("<v:")
-          ? this.parseVmlShape(box.xml, images, pageNumber, index, sheet, id)
+          ? this.parseVmlShape(box.xml, images, pageNumber, index, sheet, page, id)
           : this.parseDrawingElements(box.xml, page, 0, images, 0, block, sheet)[0];
         if (!element) continue;
         element.id = id;

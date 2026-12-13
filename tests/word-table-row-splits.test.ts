@@ -225,6 +225,56 @@ it("splits a VML picture containing a page anchor and an inline box", async () =
   }
 });
 
+it.each(["vml", "drawing"])("keeps %s margin anchors with their own axes across repeated rows", async kind => {
+  const x = textBox(kind, "X")
+    .replace("horizontal-relative:page", "horizontal-relative:margin")
+    .replace('positionH relativeFrom="page"', "positionH relativeFrom = 'margin'")
+    .replace("margin-left:48pt", "left:3pt;margin-left:-8pt")
+    .replace(">609600<", ">-63500<");
+  const y = textBox(kind, "Y")
+    .replace("vertical-relative:page", "vertical-relative:margin")
+    .replace('positionV relativeFrom="page"', 'positionV relativeFrom="margin"');
+  const title = paragraph("Left</w:t>" + x + y + "<w:t>Right");
+  const rows = row(title, paragraph("B"), "<w:tblHeader/>") + row(lines(25), paragraph("C"));
+  for (const { canvasDocument } of await bothPaths(rows)) {
+    expect(canvasDocument.pages).toHaveLength(2);
+    for (const page of canvasDocument.pages) {
+      const cell = page.elements.find(e => e.tableData)!.tableData!.cells[0][0];
+      expect(cell.textRuns.map(r => r.text).join("")).toBe("LeftRight");
+      expect(page.elements.filter(e => e.textRuns?.[0].text === "X").map(e => e.bounds))
+        .toEqual([{ x: 25, y: 90, width: 96, height: 24 }]);
+      expect(page.elements.filter(e => e.textRuns?.[0].text === "Y").map(e => e.bounds))
+        .toEqual([{ x: 48, y: 120, width: 96, height: 24 }]);
+    }
+  }
+});
+
+it.each(["vml", "drawing"])("aligns %s cell boxes within the margin rectangle", async kind => {
+  const centered = textBox(kind, "Centered")
+    .replaceAll('relativeFrom="page"', 'relativeFrom="margin"')
+    .replace("<wp:posOffset>609600</wp:posOffset>", "<wp:align>center</wp:align>")
+    .replace("<wp:posOffset>1143000</wp:posOffset>", "<wp:align>bottom</wp:align>")
+    .replaceAll("-relative:page", "-relative:margin")
+    .replace("position:absolute", "position:absolute;mso-position-horizontal:center;mso-position-vertical:bottom");
+  for (const { canvasDocument } of await bothPaths(row(paragraph("</w:t>" + centered + "<w:t>"), paragraph("B")))) {
+    const box = canvasDocument.pages[0].elements.find(e => e.textRuns?.[0].text === "Centered");
+    expect(box?.bounds).toEqual({ x: 162, y: 436, width: 96, height: 24 });
+  }
+});
+
+it("does not expose a hidden margin anchor in cell text or as a new layer", async () => {
+  const box = textBox("drawing", "Private").replace("<wp:anchor ", '<wp:anchor hidden="1" ')
+    .replaceAll('relativeFrom="page"', 'relativeFrom="margin"');
+  const cell = paragraph("L</w:t>" + box + "<w:t>R");
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(row(cell, paragraph("B")))) {
+    const { elements } = canvasDocument.pages[0];
+    expect(elements.find(e => e.tableData)!.tableData!.cells[0][0].textRuns.map(r => r.text).join("")).toBe("LR");
+    expect(elements.some(e => e.textRuns?.[0].text === "Private")).toBe(false);
+    const out = await JSZip.loadAsync(hwpxBuffer!);
+    expect(await out.file("Contents/section0.xml")!.async("string")).not.toContain("Private");
+  }
+});
+
 it("continues the columns of an oversized row independently and places subsequent rows after the final part", async () => {
   const rows = row(lines(46), lines(24, "B")) + row(paragraph("Last"), paragraph("Cell"));
   for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {

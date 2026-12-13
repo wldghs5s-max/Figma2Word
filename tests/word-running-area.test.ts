@@ -247,6 +247,51 @@ it("uses the same advances for inline VML and DrawingML text boxes in ordinary t
   expect(await positions(vml)).toEqual(await positions(drawing));
 });
 
+it.each(["header", "footer"])("keeps %s margin anchors independent of story height and offset", async kind => {
+  const vml = '<w:pict><v:rect style="position:absolute;margin-left:7pt;margin-top:1pt;width:60pt;height:24pt;' +
+    'mso-position-horizontal-relative:margin;mso-position-vertical-relative:margin;' +
+    'mso-position-horizontal:right;mso-position-vertical:center">' +
+    '<v:textbox><w:txbxContent>' + paragraph("Badge", 12) + '</w:txbxContent></v:textbox></v:rect></w:pict>';
+  const drawing = '<w:drawing><wp:anchor><wp:positionH relativeFrom="margin"><wp:posOffset>-63500</wp:posOffset></wp:positionH>' +
+    "<wp:positionV relativeFrom = 'margin'><wp:posOffset>127000</wp:posOffset></wp:positionV>" +
+    '<wp:extent cx="762000" cy="254000"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:prstGeom prst="rect"/>' +
+    '</wps:spPr><wps:txbx><w:txbxContent>' + paragraph("Note", 12) +
+    '</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>';
+  const input = paragraph("Body").repeat(9) + section(reference(kind), -30, 22);
+  const result = await convert(input, { [kind]: paragraph("Title", 15) + "<w:p><w:r>" + vml + drawing + "</w:r></w:p>" });
+  const docx = await new DocxCanvasRenderer().renderToBuffer(result.doc);
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  for (const pages of [result.pages, via.canvasDocument.pages]) {
+    expect(pages).toHaveLength(2);
+    for (const page of pages) {
+      const named = (label: string) => page.elements.find(e => e.textRuns?.[0].text === label)?.bounds;
+      expect(named("Note")).toMatchObject({ x: 15, y: 40 });
+      expect(named("Badge")).toMatchObject({ x: 240, y: 92 });
+    }
+  }
+});
+
+it.each(["body", "header", "footer"])("keeps a %s anchored text box separate from its nested inline drawing", async kind => {
+  const icon = '<w:drawing><wp:inline><wp:extent cx="127000" cy="127000"/>' +
+    '<wp:docPr name="Icon" id="3"/><a:graphic><a:graphicData><pic:pic/></a:graphicData></a:graphic></wp:inline></w:drawing>';
+  const shape = '<w:drawing><wp:anchor><wp:positionH relativeFrom="margin"><wp:posOffset>127000</wp:posOffset>' +
+    '</wp:positionH><wp:positionV relativeFrom="margin"><wp:posOffset>254000</wp:posOffset></wp:positionV>' +
+    '<wp:extent cx="1016000" cy="381000"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:prstGeom prst="rect"/>' +
+    '</wps:spPr><wps:txbx><w:txbxContent>' + paragraph("Pre</w:t>" + icon + "</w:r><w:r><w:t>Post", 12) +
+    '</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>';
+  const xml = paragraph("Left</w:t>" + shape + "<w:t>Right");
+  const result = kind === "body" ? await convert(xml + section(""), {})
+    : await convert(paragraph("Body") + section(reference(kind)), { [kind]: xml });
+  const docx = await new DocxCanvasRenderer().renderToBuffer(result.doc);
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  for (const page of [result.pages[0], via.canvasDocument.pages[0]]) {
+    const items = page.elements.filter(e => (e.wordStory?.kind ?? "body") === kind);
+    const text = items.map(e => e.textRuns?.map(r => r.text).join(""));
+    expect(text.slice().sort()).toEqual(["LeftRight", "PrePost"]);
+    expect(items[text.indexOf("PrePost")].bounds).toEqual({ x: 30, y: 40, width: 80, height: 30 });
+  }
+});
+
 it("does not reserve body space for an anchored header drawing", async () => {
   const fixed = '<w:p><w:r><w:drawing><wp:anchor><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
     '<wp:positionV relativeFrom="page"><wp:posOffset>381000</wp:posOffset></wp:positionV><wp:extent cx="381000" cy="762000"/>' +

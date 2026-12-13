@@ -20,6 +20,23 @@ async function convert(xml: string) {
   return new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
 }
 
+it.each(["anchor", "docPr", "inline"])("omits a hidden %s drawing without losing the surrounding run", async kind => {
+  let xml = picture("rect").replace("Planned", "Private");
+  if (kind === "inline") {
+    xml = xml.replace(/<wp:anchor[\s\S]*?<wp:extent/, "<wp:inline><wp:extent").replace("</wp:anchor>", "</wp:inline>");
+  }
+  xml = kind === "anchor" ? xml.replace("<wp:anchor ", '<wp:anchor hidden="true" ')
+    : xml.replace("<wp:docPr ", "<wp:docPr hidden = '1' ");
+  const { canvasDocument, hwpxBuffer } = await convert("<w:t>Pre</w:t>" + choice(xml) + "<w:t>Post</w:t>");
+  const elements = canvasDocument.pages[0].elements;
+  expect(elements).toHaveLength(1);
+  expect(elements[0].textRuns?.map(r => r.text).join("")).toBe("PrePost");
+  const docx = await JSZip.loadAsync(await new DocxCanvasRenderer().renderToBuffer(canvasDocument));
+  const hwpx = await JSZip.loadAsync(hwpxBuffer!);
+  expect(await docx.file("word/document.xml")!.async("string")).not.toContain("Private");
+  expect(await hwpx.file("Contents/section0.xml")!.async("string")).not.toContain("Private");
+});
+
 function textBox(paragraphs: string, cell = false) {
   return '<w:pict><v:rect id="s_0_0" o:spid="_x0000_s1200" alt="' + (cell ? "flow_tbl_0_c_0_0" : "Label") +
     '" style="position:absolute;margin-left:20pt;margin-top:80pt;width:270pt;height:160pt" filled="f" stroked="f">' +
