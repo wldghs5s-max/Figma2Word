@@ -57,14 +57,17 @@ function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, 
 }
 
 /** Canvas measures the left margin from the outermost line. Word uses the following lines. */
-function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], hasListTab: boolean) {
-  if (!indent) return "";
+function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], runs: CanvasTextRun[]) {
+  const positions = new Set(runs.flatMap(r => r.tabStopPt && r.listTabWidthPt ? [ptToTwip(r.tabStopPt)] : []));
+  const stops = positions.size ? "<w:tabs>" + [...positions].sort((a, b) => a - b)
+    .map(pos => '<w:tab w:val="left" w:pos="' + pos + '"/>').join("") + "</w:tabs>" : "";
+  if (!indent) return stops;
   const first = ptToTwip(indent.firstLinePt);
   const left = ptToTwip(indent.leftPt) + Math.max(0, -first);
   const right = ptToTwip(indent.rightPt);
-  if (!left && !right && !first) return "";
+  if (!left && !right && !first) return stops;
   const offset = first < 0 ? `w:hanging="${-first}"` : `w:firstLine="${first}"`;
-  const stop = hasListTab && first < 0 ? `<w:tabs><w:tab w:val="left" w:pos="${left}"/></w:tabs>` : "";
+  const stop = first < 0 && runs.some(r => r.listTabWidthPt) ? `<w:tabs><w:tab w:val="left" w:pos="${left}"/></w:tabs>` : stops;
   return `${stop}<w:ind w:left="${left}" w:right="${right}" ${offset}/>`;
 }
 
@@ -191,7 +194,7 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
       ${toggle("keepNext", p.keepNext)}${toggle("keepLines", p.keepLines)}${toggle("widowControl", p.widowControl)}
       ${toggle("wordWrap", p.wordWrap)}<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>
       <w:spacing w:before="${ptToTwip(p.spaceBeforePt)}" w:after="${ptToTwip(p.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>
-      ${paragraphIndentXml(p.indent, false)}<w:jc w:val="${align === "justify" ? "both" : align}"/>
+      ${paragraphIndentXml(p.indent, runs)}<w:jc w:val="${align === "justify" ? "both" : align}"/>
     ${paragraphMarkXml(runs)}</w:pPr>${runs.map(r => wordRunXml(r, images, nextDrawingId)).join("")}</w:p>`);
   }
   if (y > page.bounds.height - m.bottom + 0.01) return;
@@ -1639,7 +1642,7 @@ export class DocxCanvasRenderer {
         const wordWrapXml = isSingleLine || elem.unfittedWordWrap === false || layout?.breakHangulWords || elem.breakHangulWords
           ? '<w:wordWrap w:val="0"/>\n              ' : "";
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
-        const indent = paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent, runs.some(r => !!r.listTabWidthPt));
+        const indent = paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent, runs);
         const endMark = paragraphMarkXml(runs) || (layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "");
         return `<w:p>
             <w:pPr>

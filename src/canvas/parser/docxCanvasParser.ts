@@ -36,6 +36,7 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
+import { leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
@@ -127,6 +128,7 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
 }
 
 interface PartialParagraphStyle extends WordIndent, WordFonts {
+  tabStops?: WordTabStop[];
   vanish?: boolean;
   kerningMinPt?: number;
   letterSpacingPt?: number;
@@ -977,6 +979,8 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     Object.assign(out, parseParagraphSpacing(pPr));
     Object.assign(out, paragraphBreakProperties(pPr));
     Object.assign(out, wordListProperties(pPr), wordIndentProperties(pPr));
+    const tabs = wordTabStops(pPr);
+    if (tabs) out.tabStops = tabs;
     return out;
   };
 
@@ -1020,6 +1024,7 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     if (!entry) return {};
     const base = entry.basedOn ? resolveStyle(entry.basedOn, visiting) : {};
     const merged: PartialParagraphStyle = { ...base, ...entry };
+    if (entry.tabStops) merged.tabStops = mergeTabStops(base.tabStops, entry.tabStops);
     resolved.set(id, merged);
     return merged;
   };
@@ -2420,6 +2425,8 @@ export class DocxCanvasParser {
     const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
     const runs = Array.from(pXml.matchAll(rRegex)).map((m) => m[0]);
     const tabSpaces = "    ";
+    const stops = paragraphStyle.tabStops && leftTabStops(paragraphStyle);
+    const tabs = stops && new Set<number>();
     let firstTab: { run: number; offset: number } | undefined;
 
     for (const rXml of runs) {
@@ -2444,8 +2451,16 @@ export class DocxCanvasParser {
         } else if (tokenMatch[0].startsWith("<w:softHyphen")) {
           text += "\u00ad";
         } else if (tokenMatch[0].startsWith("<w:tab")) {
-          firstTab ??= { run: out.length, offset: text.length };
-          text += tabSpaces;
+          if (tabs) {
+            const style = wordRunStyle(rXml, paragraphStyle, styleSheet);
+            if (text) out.push({ text, ...style });
+            tabs.add(out.length);
+            out.push({ text: tabSpaces, ...style });
+            text = "";
+          } else {
+            firstTab ??= { run: out.length, offset: text.length };
+            text += tabSpaces;
+          }
         } else if (!tokenMatch[0].startsWith("<w:t") && !/w:type\s*=\s*["'](?:page|column)["']/i.test(tokenMatch[0])) {
           text += "\n";
         }
@@ -2456,6 +2471,7 @@ export class DocxCanvasParser {
       out.push({ text, ...wordRunStyle(rXml, paragraphStyle, styleSheet) });
     }
 
+    if (tabs?.size && stops) measureLeftTabs(out, tabs, stops);
     // Word can split the tab into a separate run or join it with the body.
     if (firstTab) {
       const { run, offset } = firstTab;
@@ -2490,6 +2506,10 @@ export class DocxCanvasParser {
     const spacing = parseParagraphSpacing(pPrXml);
     const style = { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml), ...wordIndentProperties(pPrXml),
       paragraphStyleId: styleId || styleSheet.defaultParagraphId };
+    const tabs = wordTabStops(pPrXml);
+    if (base.tabStops || tabs) {
+      style.tabStops = mergeTabStops(styleSheet.defaults.tabStops, tableStyle?.tabStops, namedStyle?.tabStops, tabs);
+    }
     if (nativeFlow && !style.lineHeightRule && style.lineHeightPt === undefined) {
       style.lineHeightRule = "auto";
       style.lineHeightPct = 120;

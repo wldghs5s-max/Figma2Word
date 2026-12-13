@@ -1,0 +1,54 @@
+import type { CanvasTextRun } from "../types.js";
+import type { WordIndent } from "./wordIndent.js";
+import { wordTextWidth } from "./wordTextLayout.js";
+import { parseXmlAttributes } from "./wordXml.js";
+
+/** Word inherits individual stops by position. Keep clears until all style levels are known. */
+export interface WordTabStop {
+  twips: number;
+  kind: "left" | "clear" | "other";
+}
+
+export function wordTabStops(pPr: string): WordTabStop[] | undefined {
+  const tabs = pPr.match(/<w:tabs\b[^>]*>([\s\S]*?)<\/w:tabs>/)?.[1];
+  return tabs?.match(/<w:tab\b[^>]*>/g)?.map(tag => {
+    const attrs = parseXmlAttributes(tag);
+    const val = attrs["w:val"], leader = attrs["w:leader"];
+    const left = val === "left" && (!leader || leader === "none");
+    return { twips: Number(attrs["w:pos"]), kind: val === "clear" ? "clear" : left ? "left" : "other" };
+  });
+}
+
+export function mergeTabStops(...levels: (WordTabStop[] | undefined)[]) {
+  const stops = new Map<number, WordTabStop>();
+  for (const level of levels) for (const stop of level ?? []) stops.set(stop.twips, stop);
+  return stops.size ? [...stops.values()].sort((a, b) => a.twips - b.twips) : undefined;
+}
+
+export function leftTabStops(style: WordIndent & { tabStops?: WordTabStop[]; align?: string; numId?: string }) {
+  if (style.leftTwips || style.firstLineTwips || style.numId || (style.align && style.align !== "left")) return;
+  const stops = style.tabStops?.filter(s => s.kind !== "clear");
+  if (stops?.length && stops.every(s => s.kind === "left" && Number.isSafeInteger(s.twips) && s.twips > 0)) {
+    return stops.map(s => s.twips / 20);
+  }
+}
+
+/** Only actual w:tab tokens advance to a stop. Literal spaces stay measurable text. */
+export function measureLeftTabs(runs: CanvasTextRun[], tabs: Set<number>, stops: number[]) {
+  let cursor = 0;
+  for (const [index, run] of runs.entries()) {
+    if (tabs.has(index)) {
+      const next = stops.find(pt => pt > cursor + 1e-6);
+      if (next !== undefined) {
+        run.text = " ";
+        run.tabStopPt = next;
+        run.listTabWidthPt = next - cursor;
+        cursor = next;
+        continue;
+      }
+    }
+    const lineStart = Math.max(run.text.lastIndexOf("\n"), run.text.lastIndexOf("\r")) + 1;
+    if (lineStart) cursor = 0;
+    cursor += wordTextWidth([lineStart ? { ...run, text: run.text.slice(lineStart) } : run]);
+  }
+}

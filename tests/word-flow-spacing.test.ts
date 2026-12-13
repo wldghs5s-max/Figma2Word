@@ -566,6 +566,46 @@ it("recognizes a left tab after a label in merged and separate Word runs", async
   expect(xml.match(/<hp:tab\b/g)).toHaveLength(2);
 });
 
+const leftStops = '<w:tabs><w:tab w:val="left" w:pos="2880"/><w:tab w:pos="1440" w:val="left"/></w:tabs>';
+const tabFont = '<w:rFonts w:ascii="Arial" w:eastAsia="맑은 고딕"/>';
+const tabToken = "</w:t><w:tab/><w:t>";
+
+it.each(["body", "cell"])("retains editable left stops and measured gaps in a Word %s", async where => {
+  const prefix = '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>';
+  const p = paragraph(["건", "문서", "완료"].join(tabToken), 0, 0, leftStops)
+    .replace("<w:r>", prefix);
+  const split = p.replaceAll("<w:tab/>", "</w:r><w:r><w:tab/></w:r>" + prefix);
+  const content = p + split;
+  const body = where === "body" ? content :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + content + '</w:tc></w:tr></w:tbl>';
+  const { canvasDocument, xml } = await convert(body);
+  const widths = (s: string) => Array.from(s.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+  expect(widths(xml)).toEqual([6000, 4800, 6000, 4800]);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const doc = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+  expect(doc.match(/<w:tab\/>/g)).toHaveLength(4);
+  expect(doc.match(/<w:tabs><w:tab w:val="left" w:pos="1440"\/><w:tab w:val="left" w:pos="2880"\/><\/w:tabs>/g)).toHaveLength(2);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  expect(widths(await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string"))).toEqual(widths(xml));
+});
+
+it("skips passed stops, resets after breaks, and leaves literal spaces and leader tabs alone", async () => {
+  const p = paragraph("가나다라마바사아" + tabToken + "끝</w:t><w:br/><w:t>가" + tabToken + "끝", 0, 0, leftStops)
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="20"/></w:rPr>');
+  const { xml } = await convert(p + p.replaceAll("<w:tab/>", "<w:t>    </w:t>") +
+    p.replaceAll('w:val="left"', 'w:leader="dot" w:val="left"'));
+  expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([6400, 6200]);
+});
+
+it("merges inherited and direct stops by position, including an explicit clear", async () => {
+  const styles = '<w:style w:styleId="Base" w:type="paragraph"><w:pPr>' + leftStops + '</w:pPr><w:rPr>' + tabFont + '</w:rPr></w:style>' +
+    '<w:style w:styleId="Row" w:type="paragraph"><w:basedOn w:val="Base"/><w:pPr>' +
+    '<w:tabs><w:tab w:val="left" w:pos="2160"/></w:tabs></w:pPr></w:style>';
+  const props = '<w:pStyle w:val="Row"/><w:tabs><w:tab w:val="clear" w:pos="1440"/></w:tabs>';
+  const { xml } = await convert(paragraph("가" + tabToken + "나" + tabToken + "다", 0, 0, props), styles);
+  expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([9800, 2600]);
+});
+
 it("leaves unrelated tab stops and tab leaders outside list alignment", async () => {
   const props = '<w:tabs><w:tab w:pos="720" w:val="left"/></w:tabs><w:ind w:left="720" w:hanging="720"/>';
   const p = paragraph("X</w:t><w:tab/><w:t>Y", 0, 0, props);

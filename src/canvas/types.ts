@@ -216,8 +216,10 @@ export interface CanvasTextRun {
   text: string;
   /** Zero-length formatting for the empty line after a terminal Word break. */
   paragraphMark?: boolean;
-  /** A trailing space in a list label represents a tab to the hanging indent. */
+  /** A trailing space represents a measured Word tab, including list labels. */
   listTabWidthPt?: number;
+  /** Explicit left tab position from the paragraph origin, in points. */
+  tabStopPt?: number;
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'
