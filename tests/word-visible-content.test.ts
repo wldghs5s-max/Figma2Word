@@ -314,3 +314,22 @@ it.each(["body", "running"])("applies last-column visibility to a legacy merge i
   expect(control.text).not.toContain("Discard");
   expect(await sample(true)).toEqual(control);
 });
+
+it.each(["direct", "character", "column"])("keeps the merge span consistent after %s hiding in a continuation", async source => {
+  const custom = styles.replace("</w:styles>", '<w:style w:type="table" w:styleId="Grid">' +
+    '<w:tblStylePr w:type="lastCol"><w:rPr><w:vanish/></w:rPr></w:tblStylePr></w:style></w:styles>');
+  const sample = (content: string) => {
+    const grid = '<w:tbl><w:tblPr><w:tblStyle w:val="Grid"/><w:tblLook w:lastColumn="1"/></w:tblPr>' +
+      '<w:tblGrid><w:gridCol w:w="1800"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr>' +
+      '<w:tc><w:tcPr><w:hMerge w:val="restart"/></w:tcPr>' +
+      paragraph(text("Discard") + text("Keep", '<w:vanish w:val="0"/>')) +
+      '</w:tc><w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p>' + content + '</w:p></w:tc></w:tr></w:tbl>';
+    return read(grid + paragraph(text("End")), grid, custom);
+  };
+  const props = source === "direct" ? "<w:vanish/>" : source === "character" ? secret : "";
+  const control = await sample("");
+  expect(control.text).toBe("KeepKeepEndKeep");
+  expect(await sample(text("Hidden", props))).toEqual(control);
+  const visible = await sample(text("Shown", '<w:vanish w:val="0"/>'));
+  expect(visible.text).toContain("DiscardKeepShown");
+});

@@ -1697,7 +1697,7 @@ function emptyMergeContinuation(cell: WordGridCell) {
 /** Legacy hMerge uses separate physical cells, each with its own preferred
  * width. Combine them only for style resolution and content layout, after
  * fixedGridWidths has seen every original track. */
-function logicalWordCells(cells: WordGridCell[]): LogicalWordCell[] {
+function logicalWordCells(cells: WordGridCell[], empty = emptyMergeContinuation): LogicalWordCell[] {
   if (!cells.some(c => c.tcPr.includes("<w:hMerge"))) return cells;
   const merge = (cell: WordGridCell, tag: RegExp) => {
     const element = cell.tcPr.split(/<w:tcPrChange\b/, 1)[0].match(tag)?.[0];
@@ -1711,11 +1711,11 @@ function logicalWordCells(cells: WordGridCell[]): LogicalWordCell[] {
     if (horizontal[i] === "restart" && horizontal[i + 1] === "continue") {
       const v = vertical(first);
       let valid = first.span === 1 && (v === undefined || v === "restart" ||
-        (v === "continue" && emptyMergeContinuation(first)));
+        (v === "continue" && empty(first)));
       let end = i;
       while (horizontal[end + 1] === "continue") {
         const next = cells[++end];
-        valid = valid && next.span === 1 && vertical(next) === v && emptyMergeContinuation(next);
+        valid = valid && next.span === 1 && vertical(next) === v && empty(next);
       }
       if (valid) {
         result.push({ ...first, span: end - i + 1, continuations: cells.slice(i + 1, end + 1) });
@@ -1746,9 +1746,28 @@ function wordCellVisibility(xml: string, styles: WordStyleSheet) {
     const styleAt = styles.tables.forTable(grid.tblPrXml, grid.rows.length, grid.colCount);
     for (const [r, row] of grid.rows.entries()) {
       let col = row.before;
-      for (const cell of logicalWordCells(row.cells)) {
+      for (const cell of row.cells) {
         const hidden = styleAt(r, col, cell.span).vanish;
         if (hidden !== undefined) cells.set(start + cell.start, hidden);
+        col += cell.span;
+      }
+      // Layout sees the cells after hidden runs are removed. Preview just
+      // the continuation candidates with their physical cell styles, keeping
+      // original offsets for the story pass and any visible overrides.
+      const logical = logicalWordCells(row.cells, cell => {
+        if (emptyMergeContinuation(cell)) return true;
+        const hidden = cells.get(start + cell.start);
+        const xml = visibleWordContent(cell.xml, styles, hidden === undefined ? undefined : () => new Map([[0, hidden]]));
+        return emptyMergeContinuation({ ...cell, xml });
+      });
+      if (logical === row.cells) continue;
+      col = row.before;
+      for (const cell of logical) {
+        if (cell.continuations) {
+          const hidden = styleAt(r, col, cell.span).vanish;
+          if (hidden === undefined) cells.delete(start + cell.start);
+          else cells.set(start + cell.start, hidden);
+        }
         col += cell.span;
       }
     }
