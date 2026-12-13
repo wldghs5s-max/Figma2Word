@@ -1512,7 +1512,7 @@ function drawingAxis(xml: string, axis: "H" | "V"): AnchorAxis | undefined {
   };
 }
 
-function vmlAxis(style: Record<string, string>, axis: "horizontal" | "vertical"): AnchorAxis {
+function vmlAxis(style: Record<string, string>, axis: "horizontal" | "vertical", start = 0): AnchorAxis {
   const key = "mso-position-" + axis;
   const side = axis === "horizontal" ? "left" : "top";
   // Legacy exports can omit either origin. Preserve their page coordinates.
@@ -1522,7 +1522,7 @@ function vmlAxis(style: Record<string, string>, axis: "horizontal" | "vertical")
     (alignment === "center" || alignment === side || alignment === (axis === "horizontal" ? "right" : "bottom"));
   return {
     relativeTo, alignment,
-    offset: aligned ? undefined : parsePt(style[side]) + parsePt(style["margin-" + side]),
+    offset: aligned ? undefined : start + parsePt(style[side]) + parsePt(style["margin-" + side]),
   };
 }
 
@@ -1555,7 +1555,11 @@ type CellBox = { xml: string; run: number; behind: boolean };
 type CellBoxes = WeakMap<CanvasCellParagraph, CellBox[]>;
 type NativeTable = WordTableSource & { boxes: CellBoxes; inline?: WordCellTextBoxes };
 
-/** Only detach floating text boxes with page coordinates. A VML picture
+function floatingVmlObject(shape: string) {
+  return shape.startsWith("<v:line") || shape.includes("<v:imagedata") || shape.includes("<v:textbox");
+}
+
+/** Only detach floating objects with page coordinates. A VML picture
  * can contain several shapes, including ones that still belong to the run. */
 function collectCellBoxes(
   xml: string, kind: "pict" | "drawing", runs: CanvasTextRun[], boxes: CellBox[], inline: (shape: string) => void
@@ -1563,8 +1567,9 @@ function collectCellBoxes(
   if (kind === "pict") {
     if (xml.includes("<v:group")) return xml;
     return xml.replace(vmlShapePattern, shape => {
-      if (!shape.includes("<v:textbox")) return shape;
+      if (!floatingVmlObject(shape)) return shape;
       if (isInlineVmlShape(shape)) {
+        if (!shape.includes("<v:textbox")) return shape;
         inline(shape);
         return "";
       }
@@ -1575,7 +1580,8 @@ function collectCellBoxes(
     });
   }
   const anchor = xml.match(/<wp:anchor\b[^>]*>/)?.[0];
-  if (!anchor || !xml.includes("<wps:txbx") || xml.includes("<wpg:wgp")) return xml;
+  if (!anchor || inlineDrawing(xml) || xml.includes("<wpg:wgp")) return xml;
+  if (!xml.includes("<wps:txbx") && !xml.includes("<pic:pic") && !isWordLine(xml)) return xml;
   if (!pageAxis(drawingAxis(xml, "H")) || !pageAxis(drawingAxis(xml, "V"))) return xml;
   boxes.push({ xml, run: runs.length, behind: /^(1|true|on)$/i.test(parseXmlAttributes(anchor).behindDoc ?? "") });
   return "";
@@ -2383,6 +2389,16 @@ export class DocxCanvasParser {
     const strokeDashed =
       shapeXml.includes('dashstyle="dash"') || shapeXml.includes('dashstyle="dot"') || undefined;
 
+    const position = (width: number, height: number, left = 0, top = 0) => {
+      const h = vmlAxis(styleMap, "horizontal", left);
+      const v = vmlAxis(styleMap, "vertical", top);
+      const x = page && pageAxis(h)
+        ? anchorPosition(h, page.width, page.margin.left, page.margin.right, width, 0) : h.offset ?? left;
+      const y = page && pageAxis(v)
+        ? anchorPosition(v, page.height, page.margin.top, page.margin.bottom, height, 0) : v.offset ?? top;
+      return { x, y };
+    };
+
     // 1. Line shape (<v:line from="..." to="..."/>)
     if (tag === "line") {
       let [x1, y1] = parseCoordPair(attrs["from"]);
@@ -2397,13 +2413,17 @@ export class DocxCanvasParser {
       const strokeColor = attrs.strokecolor ? vmlColor(attrs.strokecolor) : gridLine ? "#000000" : undefined;
       const strokeWidth = attrs.strokeweight ? parsePt(attrs.strokeweight) : gridLine ? 0.75 : 1;
 
+      // Translate the whole segment, retaining its direction and zero-length
+      // axes. Alignment uses the extent between the two endpoints.
+      const { bounds, lineDirection } = lineFromEndpoints(x1, y1, x2, y2);
+      const origin = position(bounds.width, bounds.height, bounds.x, bounds.y);
       return {
         id: elementId,
         wordStory,
         name: elementName || "Line",
         type: "line",
         gridBorder: gridLine ? readGridBorder(shapeXml, strokeColor!, strokeWidth) : undefined,
-        ...lineFromEndpoints(x1, y1, x2, y2),
+        bounds: { ...bounds, ...origin }, lineDirection,
         zIndex,
         style: {
           strokeColor,
@@ -2416,12 +2436,7 @@ export class DocxCanvasParser {
     // Coordinates for Rect / Shape / Roundrect
     const width = parsePt(styleMap["width"]);
     const height = parsePt(styleMap["height"]);
-    const h = vmlAxis(styleMap, "horizontal");
-    const v = vmlAxis(styleMap, "vertical");
-    const x = page && pageAxis(h)
-      ? anchorPosition(h, page.width, page.margin.left, page.margin.right, width, 0) : h.offset ?? 0;
-    const y = page && pageAxis(v)
-      ? anchorPosition(v, page.height, page.margin.top, page.margin.bottom, height, 0) : v.offset ?? 0;
+    const { x, y } = position(width, height);
 
     const filled = attrs["filled"] !== "f" && attrs["filled"] !== "false";
     const stroked = !/^(?:f|false|0|off)$/i.test(attrs.stroked ?? "");
@@ -3107,12 +3122,12 @@ export class DocxCanvasParser {
             if (pageAxis(v) || v?.relativeTo === "topMargin" || v?.relativeTo === "bottomMargin") fixed.add(picture);
           }
         } else if (part.kind === "pict" && !part.xml.includes("<v:group")) {
-          // Floating text boxes have their own coordinates. They neither
+          // Floating objects have their own coordinates. They neither
           // reserve space for the story nor move with its final offset.
           for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
-            if (!shape.includes("<v:textbox")) continue;
+            if (!floatingVmlObject(shape) || (isInlineVmlShape(shape) && !inlineVmlTextBox(shape))) continue;
             const box = this.parseVmlShape(shape, images, pageNumber, elements.length, styles, spec);
-            if (!box) continue;
+            if (!box || (box.type === "image" && !box.imageRef)) continue;
             if (isInlineVmlShape(shape)) {
               row.push(asInlineBox(box));
               continue;
@@ -3344,7 +3359,7 @@ export class DocxCanvasParser {
         const element = box.xml.startsWith("<v:")
           ? this.parseVmlShape(box.xml, images, pageNumber, index, sheet, page, id)
           : this.parseDrawingElements(box.xml, page, 0, images, 0, block, sheet)[0];
-        if (!element) continue;
+        if (!element || (element.type === "image" && !element.imageRef)) continue;
         element.id = id;
         fixed?.add(element);
         (box.behind ? behind : front).push(element);
@@ -3390,7 +3405,7 @@ export class DocxCanvasParser {
       const repeat = pXml.includes("f2wPageField=") ? native?.repeatRun : undefined;
       const stops = repeat && leftTabStops(pStyle);
       const tabTokens = stops && new Set<CanvasTextRun>();
-      const boxes: CellBox[] | undefined = native && pXml.includes("<w:txbxContent") ? [] : undefined;
+      const boxes: CellBox[] | undefined = native && /<w:(pict|drawing)\b/.test(pXml) ? [] : undefined;
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens, boxes, native?.inline);
       prependListLabel(pRuns, label, indent.firstLinePt, () => wordRunStyle(markXml ?? "", pStyle, styleSheet));
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
