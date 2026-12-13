@@ -131,6 +131,7 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
 
 interface PartialParagraphStyle extends WordIndent, WordFonts {
   tabStops?: WordTabStop[];
+  multipleTabs?: boolean;
   defaultTabPt?: number;
   decimalSymbol?: string;
   vanish?: boolean;
@@ -2686,6 +2687,10 @@ export class DocxCanvasParser {
     const tabs = wordTabStops(pPrXml);
     if (base.tabStops || tabs) {
       style.tabStops = mergeTabStops(styleSheet.defaults.tabStops, tableStyle?.tabStops, namedStyle?.tabStops, tabs);
+      // Count actual tab tokens before pictures split a paragraph into fragments.
+      if ((style.firstLineTwips ?? 0) < 0 && (style.tabStops?.length ?? 0) > 1) {
+        style.multipleTabs = (pXml.match(/<w:tab\s*\/?>/g)?.length ?? 0) > 1;
+      }
     }
     if (nativeFlow && !style.lineHeightRule && style.lineHeightPt === undefined) {
       style.lineHeightRule = "auto";

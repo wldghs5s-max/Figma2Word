@@ -809,6 +809,27 @@ it.each([["body", 36], ["cell", 36], ["body", 12], ["cell", 12]] as const)(
   }
 );
 
+it.each(["body", "cell"])("uses a hanging label stop and a second centered tab together in a %s", async where => {
+  const ruler = '<w:tabs><w:tab w:val="left" w:pos="360"/>' +
+    '<w:tab w:val="center" w:pos="1920" w:leader="dot"/></w:tabs>';
+  const props = ruler + '<w:ind w:left="360" w:hanging="240"/>';
+  const p = paragraph("A" + tabToken + "AB" + tabToken + "XYZ", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const { canvasDocument, xml } = await convert(body);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+  expect(word).toContain(ruler);
+  expect(word.match(/<w:tab\/>/g)).toHaveLength(2);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  const round = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  for (const section of [xml, round]) {
+    // A ends at 12pt. AB ends at 30pt and XYZ starts at 96 - 9pt.
+    expect(Array.from(section.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([600, 5700]);
+  }
+});
+
 it("wraps before a tab when only the first line has insufficient width", async () => {
   const props = '<w:tabs><w:tab w:val="left" w:pos="1640"/></w:tabs>' +
     '<w:ind w:left="360" w:firstLine="250" w:right="4580"/>';

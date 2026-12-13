@@ -60,7 +60,7 @@ export function decimalTabSymbol(settings: string) {
 }
 
 export function leftTabStops(style: WordIndent & {
-  tabStops?: WordTabStop[]; defaultTabPt?: number; decimalSymbol?: string; align?: string; numId?: string;
+  tabStops?: WordTabStop[]; multipleTabs?: boolean; defaultTabPt?: number; decimalSymbol?: string; align?: string; numId?: string;
 }): LeftTabStops | undefined {
   const left = style.leftTwips ?? 0, first = style.firstLineTwips ?? 0;
   if (left < 0 || left + first < 0 || style.numId) return;
@@ -71,15 +71,17 @@ export function leftTabStops(style: WordIndent & {
   for (const { kind, twips, leader } of style.tabStops ?? []) {
     if (kind === "clear") continue;
     if (kind === "other" || !Number.isSafeInteger(twips) || twips <= 0) return;
-    // Stops at or before the hanging indent can belong to a list label.
-    // Leave those paragraphs to hangingTabGap, including ambiguous rulers.
+    // A plain left stop at the hanging indent is position zero relative
+    // to the following line. Keep it when another field uses the ruler.
     if (twips <= left) {
-      if (first < 0) return;
-      continue;
+      if (first >= 0) continue;
+      if (twips < left || kind !== "left" || leader || !style.multipleTabs) return;
     }
     positions.push((twips - left) / 20);
     formats.push({ alignment: kind, leader });
   }
+  // Leave a single label stop to hangingTabGap, even after inherited clears.
+  if (positions.length === 1 && positions[0] === 0) return;
   if (positions.length || (first >= 0 && style.defaultTabPt)) {
     const custom = formats.some(f => f.alignment !== "left" || f.leader);
     return { positions, formats: custom ? formats : undefined, decimalSymbol: style.decimalSymbol,
