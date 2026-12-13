@@ -646,7 +646,7 @@ interface InlineRow {
 
 /** Splitting a fixed paragraph into boxes can move the ruler by its
  * first-line indent. Share it only when every line fits the same pitch. */
-function linkFixedTabRows(rows: InlineRow[], box: ReturnType<typeof wordTextBox>, height: number) {
+function linkFixedTabRows(rows: InlineRow[], box: ReturnType<typeof wordTextBox>, height: number, rowId?: string) {
   if (rows.length < 2 || box.followingWidth !== box.width) return;
   let size = 0, picture = 0;
   for (const row of rows) {
@@ -667,7 +667,7 @@ function linkFixedTabRows(rows: InlineRow[], box: ReturnType<typeof wordTextBox>
   for (const [i, row] of rows.entries()) {
     for (const [j, part] of row.elements.entries()) {
       part.inlineRow = {
-        id: first.id, leftPt: box.x, widthPt: box.width, align: part.inlineRow?.align ?? part.paragraphAlign,
+        id: rowId ?? first.id, leftPt: box.x, widthPt: box.width, align: part.inlineRow?.align ?? part.paragraphAlign,
         hardBreakBefore: (i > 0 && j === 0) || undefined,
         firstLineLeadingPt: part.inlineRow?.firstLineLeadingPt ?? part.firstLineLeadingPt,
       };
@@ -2742,11 +2742,14 @@ export class DocxCanvasParser {
         }
       }
       if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
-      const row: CanvasElement[] = [];
+      let row: CanvasElement[] = [];
       const fits = inline && fitsInlineLines(block.xml, style);
       const splitLines = fits && hasManualLines(block.xml);
-      let indent = fits ? wordIndent(style, label, width) : undefined;
+      const initialIndent = fits ? wordIndent(style, label, width) : undefined;
+      let indent = initialIndent;
       const tabTokens = fits && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
+      const fixedRows: InlineRow[] | undefined = splitLines && tabTokens && !label && style.lineHeightRule === "exact" &&
+        !/<wp:anchor\b|<w:pict\b/.test(block.xml) ? [] : undefined;
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
@@ -2755,6 +2758,7 @@ export class DocxCanvasParser {
         })];
         setPageSpacing(rows, 0, rows.length);
         for (const measured of rows) {
+          fixedRows?.push(measured);
           for (const element of measured.elements) element.bounds.y += y;
           elements.push(...measured.elements);
           y += measured.height;
@@ -2763,7 +2767,7 @@ export class DocxCanvasParser {
           previous = style;
         }
         indent = continuedIndent(indent);
-        row.length = 0;
+        row = [];
       };
       for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines, fits, indent?.firstLinePt, tabTokens)) {
         if (part.kind === "drawing") {
@@ -2780,6 +2784,10 @@ export class DocxCanvasParser {
         }
       }
       placeRow();
+      if (fixedRows && tabTokens?.size && style.lineHeightPt) {
+        // Running content receives its final element ids only after every block is placed.
+        linkFixedTabRows(fixedRows, wordTextBox(margin.left, width, initialIndent), style.lineHeightPt, `${kind}_${i}_0`);
+      }
     }
     // Word anchors the bottom of the footer after its final paragraph gap.
     const height = bottom + (previous?.spaceAfterPt ?? 0);

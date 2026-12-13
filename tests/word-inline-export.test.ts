@@ -1765,3 +1765,35 @@ it.each([12, 15])("preserves Word compatibility mode %i for body wrapping only",
   direct.pages[0].elements.at(-1)!.bounds.y += 1;
   expect(await read()).not.toContain("compatibilityMode");
 });
+
+it.each(["header", "footer"])("keeps each fixed tab ruler with its own manual break in the %s", async kind => {
+  const zip = await JSZip.loadAsync(await makeInlineStoryReport());
+  const name = "word/" + kind + "1.xml";
+  const original = await zip.file(name)!.async("string");
+  const icons = original.match(/<w:drawing>[\s\S]*?<\/w:drawing>/g)!;
+  const font = '<w:rPr><w:rFonts w:ascii="Courier" w:hAnsi="Courier"/><w:sz w:val="20"/></w:rPr>';
+  const pair = icons.map(icon =>
+    '<w:p><w:pPr><w:tabs><w:tab w:val="right" w:pos="2000" w:leader="dot"/></w:tabs>' +
+    '<w:spacing w:line="400" w:lineRule="exact"/><w:ind w:left="240" w:firstLine="120"/></w:pPr>' +
+    "<w:r>" + font + "<w:tab/><w:t>XYZ</w:t><w:br/><w:t>AB</w:t><w:tab/></w:r>" +
+    "<w:r>" + font + icon.replaceAll('cy="152400"', 'cy="101600"') + "</w:r></w:p>").join("");
+  zip.file(name, original.replace(/<w:p>[\s\S]*?<\/w:p>/, pair));
+  const { word, hwpx, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const boxes = word.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g)!.filter(b => b.includes("XYZ"));
+  expect(boxes).toHaveLength(2);
+  for (const box of boxes) {
+    expect(box).toContain('<w:tab w:val="right" w:pos="2000" w:leader="dot"/>');
+    expect(box).toContain('w:firstLine="120"');
+    expect(box.match(/<w:br\b/g)).toHaveLength(1);
+    expect(box.match(/<wp:inline\b/g)).toHaveLength(1);
+  }
+  const positions = via.pages[0].elements.filter(e => e.textRuns?.some(r => r.text.includes("XYZ")))
+    .map(e => [e.bounds.y, e.bounds.height]);
+  expect(positions).toEqual(kind === "header" ? [[20, 40], [60, 40]] : [[390, 40], [430, 40]]);
+  for (const bytes of hwpx) {
+    const section = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+    const widths = Array.from(section.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+    // 100pt ruler less 12pt left, 6pt first-line indent, and three 6pt glyphs.
+    expect(widths).toEqual([6400, 6400, 6400, 6400]);
+  }
+});
