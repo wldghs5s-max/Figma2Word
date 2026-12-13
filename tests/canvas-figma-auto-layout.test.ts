@@ -81,6 +81,34 @@ const badge: FigmaNode = {
   absoluteBoundingBox: { x: 78, y: 99, width: 50, height: 30 },
 };
 
+function cards(secondWidth = 111): FigmaNode[] {
+  return labels.map((label, i) => ({ ...label, layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED",
+    size: { x: [100, secondWidth, 38][i], y: [24, 36, 29][i] } }));
+}
+
+it.each([110.75, 111, 111.25])("wraps a %spx card only when it crosses the padded edge", width => {
+  const [a, b, c] = cards(width);
+  const items = boxes({ layoutMode: "HORIZONTAL", layoutWrap: "WRAP", itemSpacing: 5, counterAxisSpacing: 7,
+    children: [a, { ...b, id: "hidden", visible: false }, b, c] });
+  expect(items.map(item => [item.x, item.y])).toEqual(width > 111
+    ? [[8, 6], [8, 37], [13 + width, 37]]
+    : [[8, 6], [113, 6], [8, 49]]);
+});
+
+it("aligns each wrapped row independently and leaves an absolute badge in place", () => {
+  const [a, b, c] = cards();
+  const row = boxes({ layoutMode: "HORIZONTAL", layoutWrap: "WRAP", itemSpacing: 5, counterAxisSpacing: 7,
+    primaryAxisAlignItems: "CENTER", counterAxisAlignItems: "CENTER", children: [a, badge, b, c] });
+  expect(row.map(item => [item.x, item.y])).toEqual([[8, 12], [128, 84], [113, 6], [97, 49]]);
+});
+
+it("includes every wrapped row in a content-sized frame before placing the next sibling", () => {
+  const frame: FigmaNode = { ...contentFrame("HORIZONTAL"), layoutWrap: "WRAP", counterAxisSpacing: 7,
+    layoutSizingHorizontal: "FIXED", size: { x: 226, y: 3 }, children: cards() };
+  const row = boxes({ layoutMode: "VERTICAL", itemSpacing: 5, children: [frame, { ...labels[0], id: "tail" }] });
+  expect(row.map(item => item.y)).toEqual([9, 9, 52, 93]);
+});
+
 it.each(["HORIZONTAL", "VERTICAL"] as const)("keeps a floating label outside %s spacing", layoutMode => {
   const fixed: FigmaNode = { ...labels[0], size: { x: 40, y: 32 },
     layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED" };

@@ -24,7 +24,7 @@ import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
 import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
-import { autoLayoutSizeResolver, crossAxisStart, inAutoLayout, layoutAxis, textHeightAtWidth } from "./figmaAutoLayout.js";
+import { autoLayoutSizeResolver, crossAxisStart, inAutoLayout, layoutAxis, textHeightAtWidth, wrappedRows } from "./figmaAutoLayout.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
 function lineDimensions(width: number, height: number, rotation = 0) {
@@ -926,7 +926,7 @@ export class FigmaCanvasParser {
 
     const innerX = parentBox.x + pl;
     const innerY = parentBox.y + pt;
-    const innerW = Math.max(20, parentBox.width - pl - pr);
+    const innerW = Math.max(parent.layoutWrap === "WRAP" ? 1 : 20, parentBox.width - pl - pr);
     const innerH = Math.max(16, parentBox.height - pt - pb);
 
     const flow: { index: number; child: FigmaNode }[] = [];
@@ -936,19 +936,29 @@ export class FigmaCanvasParser {
     }
 
     if (layoutMode === "HORIZONTAL") {
-      // Keep sharing the remaining width for legacy inputs without sizing
-      // hints. Reserve known content widths before distributing the rest.
-      const columns = layoutAxis(flow.map(({ child }) => {
-        const box = child.absoluteBoundingBox;
-        const size = sizeOf(child, "x") ?? 0;
-        return { start: box?.x, size, fill: !box && !size };
-      }), innerX, innerW, gap, primaryAlign);
-      for (const [column, { index, child }] of flow.entries()) {
-        const { start, size } = columns[column];
-        const height = sizeOf(child, "y") ?? innerH;
-        place(index, child.absoluteBoundingBox ?? {
-          x: start, y: crossAxisStart(innerY, innerH, height, counterAlign), width: size, height,
-        });
+      const lines = wrappedRows(parent, innerW, sizeOf);
+      const rows = lines?.rows ?? [{ count: flow.length, height: innerH }];
+      let spacing = lines?.spacing ?? 0;
+      if (lines && parent.counterAxisAlignContent === "SPACE_BETWEEN" && rows.length > 1) {
+        spacing += Math.max(0, innerH - lines.height) / (rows.length - 1);
+      }
+      let offset = 0, y = innerY;
+      for (const row of rows) {
+        const items = lines ? flow.slice(offset, offset + row.count) : flow;
+        const columns = layoutAxis(items.map(({ child }) => {
+          const box = child.absoluteBoundingBox;
+          const size = sizeOf(child, "x") ?? 0;
+          return { start: box?.x, size, fill: !box && !size };
+        }), innerX, innerW, gap, primaryAlign);
+        for (const [column, { index, child }] of items.entries()) {
+          const { start, size } = columns[column];
+          const height = sizeOf(child, "y") ?? row.height;
+          place(index, child.absoluteBoundingBox ?? {
+            x: start, y: crossAxisStart(y, row.height, height, counterAlign), width: size, height,
+          });
+        }
+        offset += row.count;
+        y += row.height + spacing;
       }
     } else {
       const vertical = layoutMode === "VERTICAL";

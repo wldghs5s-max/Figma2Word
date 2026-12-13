@@ -84,6 +84,9 @@ export interface FigmaNode {
   layoutSizingHorizontal?: "FIXED" | "HUG" | "FILL";
   layoutSizingVertical?: "FIXED" | "HUG" | "FILL";
   layoutMode?: "NONE" | "HORIZONTAL" | "VERTICAL" | "GRID" | string;
+  layoutWrap?: "NO_WRAP" | "WRAP";
+  counterAxisSpacing?: number;
+  counterAxisAlignContent?: "AUTO" | "SPACE_BETWEEN";
   primaryAxisAlignItems?: "MIN" | "CENTER" | "MAX" | "SPACE_BETWEEN";
   counterAxisAlignItems?: "MIN" | "CENTER" | "MAX" | "BASELINE";
   itemSpacing?: number;

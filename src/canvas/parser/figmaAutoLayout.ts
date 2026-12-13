@@ -39,6 +39,35 @@ export function textHeightAtWidth(child: FigmaNode, width: number) {
   return Math.max(lh + 4, totalLines * lh + 4);
 }
 
+/** Use the same row breaks for the parent's content height and child placement.
+ * A child wider than the line gets its own row without a preceding empty row. */
+export function wrappedRows(
+  node: FigmaNode, width: number, sizeOf: (child: FigmaNode, axis: "x" | "y") => number | undefined
+) {
+  if (node.layoutWrap !== "WRAP" || node.layoutMode !== "HORIZONTAL") return;
+  const gap = node.itemSpacing ?? 12;
+  const spacing = node.counterAxisSpacing ?? gap;
+  const rows: { count: number; height: number }[] = [];
+  let used = 0;
+  for (const child of node.children ?? []) {
+    if (!inAutoLayout(child)) continue;
+    const w = sizeOf(child, "x"), h = sizeOf(child, "y");
+    if (w === undefined || h === undefined) return;
+    let row = rows.at(-1);
+    if (!row || used + gap + w > width + 1e-6) {
+      row = { count: 0, height: 0 };
+      rows.push(row);
+      used = 0;
+    }
+    used += row.count ? gap + w : w;
+    row.count++;
+    row.height = Math.max(row.height, h);
+  }
+  if (!rows.length) return;
+  const height = rows.reduce((sum, row) => sum + row.height, 0) + (rows.length - 1) * spacing;
+  return { rows, spacing, height };
+}
+
 /** Resolve content sizes once per page. A missing size or a growing child
  * depends on placement, so leave that dimension to the existing fallback. */
 export function autoLayoutSizeResolver() {
@@ -59,6 +88,14 @@ export function autoLayoutSizeResolver() {
       return width && textHeightAtWidth(node, width);
     }
     if (node.layoutMode !== "HORIZONTAL" && node.layoutMode !== "VERTICAL") return;
+    if (axis === "y" && node.layoutMode === "HORIZONTAL" && node.layoutWrap === "WRAP") {
+      const width = sizeOf(node, "x");
+      if (width === undefined) return;
+      const inner = Math.max(1, width - (node.paddingLeft ?? 0) - (node.paddingRight ?? 0));
+      const lines = wrappedRows(node, inner, sizeOf);
+      if (!lines) return;
+      return lines.height + (node.paddingTop ?? 0) + (node.paddingBottom ?? 0);
+    }
     const along = (axis === "x") === (node.layoutMode === "HORIZONTAL");
     let length = 0, count = 0;
     for (const child of node.children ?? []) {
