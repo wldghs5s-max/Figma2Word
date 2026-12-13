@@ -55,6 +55,16 @@ function vmlColor(color: string): string {
     : color;
 }
 
+const vmlShapePattern =
+  /<v:(rect|roundrect|shape|line|oval|polyline)\b[^>]*\/>|<v:(rect|roundrect|shape|line|oval|polyline)\b[\s\S]*?<\/v:\2>/g;
+
+function isInlineVmlShape(shapeXml: string): boolean {
+  if (/^<v:line\b/i.test(shapeXml)) return false;
+  const openTag = shapeXml.match(/<v:[a-zA-Z0-9_:-]+[^>]*>/)?.[0] || shapeXml;
+  const st = parseVmlStyle(parseXmlAttributes(openTag)["style"] || "");
+  return st["position"] !== "absolute" && st["margin-left"] === undefined && st["margin-top"] === undefined;
+}
+
 function parseVmlStyle(styleStr: string): Record<string, string> {
   const result: Record<string, string> = {};
   if (!styleStr) return result;
@@ -1838,13 +1848,6 @@ export class DocxCanvasParser {
       return false;
     };
 
-    const isInlineVmlShape = (shapeXml: string): boolean => {
-      if (/^<v:line\b/i.test(shapeXml)) return false;
-      const openTag = shapeXml.match(/<v:[a-zA-Z0-9_:-]+[^>]*>/)?.[0] || shapeXml;
-      const st = parseVmlStyle(parseXmlAttributes(openTag)["style"] || "");
-      return st["position"] !== "absolute" && st["margin-left"] === undefined && st["margin-top"] === undefined;
-    };
-
     for (let bIdx = 0; bIdx < bodyBlocks.length; bIdx++) {
       const block = bodyBlocks[bIdx];
       const content = bodyFields.expand(block.xml, fieldsFor(sectionIndex, pageStart.displayed, totals), section.running.format);
@@ -1894,9 +1897,7 @@ export class DocxCanvasParser {
 
         const pStr = pSegments[segIdx];
         let before = segIdx === 0 ? paragraphGap(previousParagraph, paragraphStyle) : 0;
-        const shapeRegex =
-          /<v:(rect|roundrect|shape|line|oval|polyline)\b[^>]*\/>|<v:(rect|roundrect|shape|line|oval|polyline)\b[\s\S]*?<\/v:\2>/g;
-        const shapes = Array.from(pStr.matchAll(shapeRegex)).map((m) => m[0]);
+        const shapes = Array.from(pStr.matchAll(vmlShapePattern)).map((m) => m[0]);
         const hasInlineVml = shapes.some((s) => !s.includes('id="bg_') && isInlineVmlShape(s));
 
         const outerParagraph = pStr.replace(/<w:pict\b[\s\S]*?<\/w:pict>/g, "");
@@ -1981,7 +1982,7 @@ export class DocxCanvasParser {
                 }
               }
             } else {
-              for (const [shape] of part.xml.matchAll(shapeRegex)) {
+              for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
                 if (shape.includes('id="bg_')) {
                   const attrs = parseXmlAttributes(shape);
                   if (attrs.fillcolor && attrs.filled !== "f") currentBgColor = vmlColor(attrs.fillcolor);
@@ -2233,6 +2234,7 @@ export class DocxCanvasParser {
     const attrs = parseXmlAttributes(openTagStr);
     const styleStr = attrs["style"] || "";
     const styleMap = parseVmlStyle(styleStr);
+    if (styleMap.visibility?.toLowerCase() === "hidden" || styleMap.display?.toLowerCase() === "none") return null;
 
     // Attribute values are already decoded, including literal entity text in layer names.
     const altText = attrs.alt ?? "";
@@ -2978,6 +2980,16 @@ export class DocxCanvasParser {
           else for (const picture of pictures) {
             elements.push(picture);
             if (/<wp:positionV\b[^>]*relativeFrom=["'](?:page|margin|topMargin|bottomMargin)["']/.test(part.xml)) fixed.add(picture);
+          }
+        } else if (part.kind === "pict" && !part.xml.includes("<v:group")) {
+          // Floating text boxes have their own coordinates. They neither
+          // reserve space for the story nor move with its final offset.
+          for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
+            if (!shape.includes("<v:textbox") || isInlineVmlShape(shape)) continue;
+            const box = this.parseVmlShape(shape, images, pageNumber, elements.length, styles);
+            if (!box) continue;
+            elements.push(box);
+            fixed.add(box);
           }
         } else if (inline && part.kind === "text") {
           row.push(part.element);

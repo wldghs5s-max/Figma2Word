@@ -121,6 +121,54 @@ it("uses the opening section's running area until a continuous section reaches a
   expect(pages.map(p => p.elements.find(e => e.id.startsWith("header_"))!.textRuns![0].text)).toEqual(["Title", "Next"]);
 });
 
+it.each(["header", "footer"])("keeps page-positioned VML text boxes in a repeated %s", async kind => {
+  const shape = (tag: string, label: string, left: number) =>
+    '<v:' + tag + ' id="' + label + '" style="position:absolute;left:0;margin-left:' + left +
+    'pt;margin-top:43pt;width:64pt;height:27pt;mso-position-horizontal-relative:page;' +
+    'mso-position-vertical-relative:page"><v:textbox inset="0,0,0,0"><w:txbxContent>' +
+    paragraph(label, 14) + '</w:txbxContent></v:textbox></v:' + tag + '>';
+  const boxes = '<w:r><w:pict>' + shape("rect", "One", 40) + shape("shape", "Two", 130) + '</w:pict></w:r>';
+  const story = '<w:p>' + boxes + '</w:p>';
+  const { pages, doc, xml } = await convert(paragraph("Body").repeat(9) + section(reference(kind)), { [kind]: story });
+  expect(pages.map(p => bodyOf(p).length)).toEqual([8, 1]);
+  const check = (page: CanvasPage) => {
+    const items = page.elements.filter(e => e.wordStory?.kind === kind);
+    expect(items.map(e => [e.textRuns?.[0].text, e.bounds.x, e.bounds.y])).toEqual([["One", 40, 43], ["Two", 130, 43]]);
+  };
+  pages.forEach(check);
+  const expected = ["One", "Two", "One", "Two"];
+  expect(labels(xml).filter(t => t !== "Body")).toEqual(expected);
+  const word = await new DocxCanvasRenderer().renderToBuffer(doc);
+  const via = await new CanvasPipeline().convertDocxToHwpx(word);
+  expect(via.canvasDocument.pages).toHaveLength(2);
+  via.canvasDocument.pages.forEach(check);
+  const output = await JSZip.loadAsync(via.hwpxBuffer!);
+  expect(labels(await output.file("Contents/section0.xml")!.async("string")).filter(t => t !== "Body")).toEqual(expected);
+});
+
+it("keeps a positioned VML label independent of its surrounding header text", async () => {
+  const shape = '<w:r><w:pict><v:rect id="label" style="position:absolute;margin-left:70pt;margin-top:75pt;' +
+    'width:80pt;height:25pt"><v:textbox><w:txbxContent>' + paragraph("Label") +
+    '</w:txbxContent></v:textbox></v:rect></w:pict></w:r>';
+  const header = paragraph("Top").replace("</w:p>", shape + "</w:p>");
+  const { pages, xml } = await convert(paragraph("Body") + section(reference("header")), { header });
+  expect(bodyOf(pages[0])[0].bounds.y).toBe(30);
+  expect(labels(xml)).toEqual(["Top", "Label", "Body"]);
+  expect(pages[0].elements.find(e => e.textRuns?.[0].text === "Label")!.bounds.y).toBe(75);
+});
+
+it.each(["body", "header", "footer"])("does not expose hidden VML boxes or hidden runs in the %s", async kind => {
+  const shape = (label: string, style: string, props = "") =>
+    '<w:r>' + props + '<w:pict><v:rect style="position:absolute;width:80pt;height:20pt;' + style +
+    '"><v:textbox><w:txbxContent>' + paragraph(label) + '</w:txbxContent></v:textbox></v:rect></w:pict></w:r>';
+  const boxes = '<w:p>' + shape("Hidden", "visibility:hidden") + shape("Omitted", "display:none") +
+    shape("Private", "", "<w:rPr><w:vanish/></w:rPr>") + shape("Visible", "visibility:visible") + "</w:p>";
+  const { xml } = kind === "body"
+    ? await convert(boxes + section(""), {})
+    : await convert(paragraph("Body") + section(reference(kind)), { [kind]: boxes });
+  expect(labels(xml).filter(t => t !== "Body")).toEqual(["Visible"]);
+});
+
 it("does not reserve body space for an anchored header drawing", async () => {
   const fixed = '<w:p><w:r><w:drawing><wp:anchor><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
     '<wp:positionV relativeFrom="page"><wp:posOffset>381000</wp:posOffset></wp:positionV><wp:extent cx="381000" cy="762000"/>' +
