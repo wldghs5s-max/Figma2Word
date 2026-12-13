@@ -188,10 +188,15 @@ interface RowSlice {
 
 /** The frame, header and shared margins have to fit again on each page.
  * Keep the original row untouched while testing how many later rows fit. */
-function sliceRow(table: WordTableSource, row: number, available: number, cursors?: CellCursor[]): RowSlice | undefined {
+function sliceRow(
+  table: WordTableSource, row: number, available: number, standalone: number, cursors?: CellCursor[]
+): RowSlice | undefined {
   if (row < table.headerRowCount || !table.splittableRows.has(row)) return;
   const { top, bottom } = table.rowMarginsPt[row];
   const room = available - top - bottom;
+  // A later paragraph can occupy a sheet without the repeated heading.
+  // Only veto the whole split if it cannot fit even on that sheet.
+  const fullRoom = standalone - top - bottom;
   const cells: CanvasTableCell[] = [];
   const next: CellCursor[] = [];
   let more = false;
@@ -206,7 +211,7 @@ function sliceRow(table: WordTableSource, row: number, available: number, cursor
       continue;
     }
     if (!parts) return;
-    if (!cursors && parts.some(p => p.heightPt > room + fitTolerancePt && !p.takeLines)) return;
+    if (!cursors && parts.some(p => p.heightPt > fullRoom + fitTolerancePt && !p.takeLines)) return;
     original = Math.max(original, cell.heightPt);
     const cursor = cursors?.[i];
     const fragment = cellFragment(parts, cursor, room, room, true);
@@ -381,7 +386,7 @@ export function* wordTableFragments(
         // A row that fits on its own still takes precedence over a repeated header.
         const alone = repeat || low > first ? measure(table, group.start, group.end, 0, consumed, page, group.continued) : best;
         if (cursors || alone.extent > page + fitTolerancePt) {
-          slice = sliceRow(table, group.start, best.lastRowRoom, cursors);
+          slice = sliceRow(table, group.start, best.lastRowRoom, alone.lastRowRoom, cursors);
           if (slice) best = candidate(low);
         }
       }

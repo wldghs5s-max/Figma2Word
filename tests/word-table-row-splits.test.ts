@@ -407,3 +407,27 @@ it.each(["top", "center", "bottom"])("keeps a completed column editable on the n
     expect(tail).toMatch(/<hp:cellMargin [^>]*top="600" bottom="400"/);
   }
 });
+
+it.each([420, 430])("keeps a heading above the first slice when a later %ipt paragraph needs its own sheet", async height => {
+  const rows = row(paragraph("Name"), paragraph("Value"), "<w:tblHeader/>") +
+    row(lines(46), paragraph("First") + paragraph("Second", height));
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {
+    const frames = canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData));
+    expect(frames.map(e => e.bounds.height)).toEqual([420, height, 120]);
+    const tables = frames.map(e => e.tableData!);
+    expect(tables.map(t => t.headerRowCount)).toEqual([1, 0, 1]);
+    expect(tables.map(t => t.cells.at(-1)![1].textRuns.map(r => r.text).join(""))).toEqual(["First", "Second", ""]);
+    const xml = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/A\d+(?=<\/hp:t>)/g)).toEqual(labels(46));
+    expect(xml.match(/(?:Name|First|Second)(?=<\/hp:t>)/g)).toEqual(["Name", "First", "Second", "Name"]);
+  }
+});
+
+it("keeps an oversized paragraph that cannot fit even without the heading indivisible", async () => {
+  const rows = row(paragraph("Name"), paragraph("Value"), "<w:tblHeader/>") +
+    row(lines(46), paragraph("First") + paragraph("Too tall", 430.05));
+  const { canvasDocument } = await convert(rows);
+  const frames = canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData));
+  expect(frames.map(e => e.bounds.height)).toEqual([20, 920]);
+  expect(canvasDocument.diagnostics.warnings.some(s => s.includes("indivisible"))).toBe(true);
+});
