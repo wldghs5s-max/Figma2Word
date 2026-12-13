@@ -5,7 +5,7 @@ import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { lineHeightSuffix } from "../geometry/vmlLineHeight.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
-import { wordParagraphTitle } from "../utils/wordParagraph.js";
+import { wordParagraphTitle, wordShapeParagraphs } from "../utils/wordParagraph.js";
 import { autoFitHint, fontSizeHint } from "../utils/wordFontSize.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import { inlineParagraphs, renderPageRuns, textFontSize } from "./inlineParagraphs.js";
@@ -1667,9 +1667,10 @@ export class DocxCanvasRenderer {
       const vAnchor = elem.verticalAlign === "center" ? "v-text-anchor:middle" : elem.verticalAlign === "bottom" ? "v-text-anchor:bottom" : "v-text-anchor:top";
       // In OpenXML ECMA-376 Part 1 §17.3.1.44, disabling word wrap in paragraph properties is <w:wordWrap w:val="0"/>
       // (Note: <w:noWrap/> is only valid in table cell properties w:tcPr per §17.4.38 and causes Word corruption dialogs)
-      const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph) => {
+      const shape = !isTableCell && wordShapeParagraphs(elem.textRuns);
+      const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph, shapeWrap?: boolean) => {
         const disableWrap = isSingleLine || elem.unfittedWordWrap === false || layout?.breakHangulWords || elem.breakHangulWords;
-        const wordWrap = elem.vmlTextBox ? elem.vmlTextBox.wordWrap : disableWrap ? false : undefined;
+        const wordWrap = shape ? shapeWrap : elem.vmlTextBox ? elem.vmlTextBox.wordWrap : disableWrap ? false : undefined;
         const wordWrapXml = wordWrap === undefined ? "" : `<w:wordWrap w:val="${wordWrap ? 1 : 0}"/>\n              `;
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
         const indent = paragraphIndentXml(layout?.paragraphIndent ?? boxIndent, runs);
@@ -1690,10 +1691,13 @@ export class DocxCanvasRenderer {
       // A hard break is part of a paragraph. Only a real paragraph boundary
       // should start a new alignment, line height and pair of spacing values.
       const paragraphs = layouts?.length && tableCell?.paragraphs?.length ? tableCell.paragraphs : [elem.textRuns];
+      const contents = shape
+        ? shape.map(({ runs, layout }) => paragraphXml(runs, layout, layout.wordWrap))
+        : paragraphs.map((runs, i) => paragraphXml(runs, layouts?.[i]));
       textboxContentXml = `
       <v:textbox style="${fitTextAttr};mso-next-textbox:none;${vAnchor}" ${insetAttr}>
         <w:txbxContent>
-          ${paragraphs.map((runs, i) => paragraphXml(runs, layouts?.[i])).join("\n          ")}
+          ${contents.join("\n          ")}
         </w:txbxContent>
       </v:textbox>`;
     }

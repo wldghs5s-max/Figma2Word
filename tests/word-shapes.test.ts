@@ -133,3 +133,53 @@ it.each([false, true])("decodes native and fallback names once, including numeri
   expect(element.name).toBe('결재 & A "x" 📝 &lt;');
   if (!native) expect(element.id).toBe("old&id");
 });
+
+it.each(["VML", "DrawingML"])("retains editable paragraphs and their separate line rules in a %s shape", async kind => {
+  const body = '<w:p><w:pPr><w:jc w:val="right"/><w:wordWrap w:val="1"/><w:ind w:left="120" w:firstLine="80"/>' +
+    '<w:spacing w:line="300" w:lineRule="exact" w:after="80"/></w:pPr><w:r><w:t>First</w:t><w:br/><w:t>Next</w:t></w:r></w:p>' +
+    '<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="140" w:line="440" w:lineRule="exact"/><w:rPr><w:sz w:val="28"/></w:rPr></w:pPr></w:p>' +
+    '<w:p><w:pPr><w:wordWrap w:val="0"/><w:spacing w:line="380" w:lineRule="exact"/></w:pPr><w:r><w:t>Last</w:t></w:r></w:p>';
+  const shape = kind === "VML" ? textBox(body) : picture("rect").replace(
+    /<w:txbxContent>[\s\S]*?<\/w:txbxContent>/, "<w:txbxContent>" + body + "</w:txbxContent>");
+  let result = await convert(shape);
+  for (let i = 0; i < 2; i++) {
+    const doc = await JSZip.loadAsync(result.hwpxBuffer!);
+    const header = await doc.file("Contents/header.xml")!.async("string");
+    const section = await doc.file("Contents/section0.xml")!.async("string");
+    const lines = section.match(/<hp:subList\b[\s\S]*?<\/hp:subList>/)![0];
+    const formats = [...lines.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(([, id]) =>
+      header.match(new RegExp('<hh:paraPr id="' + id + '"[^>]*>[\\s\\S]*?</hh:paraPr>'))![0]);
+    expect(formats.map(f => f.match(/horizontal="(\w+)"/)![1])).toEqual(["RIGHT", "RIGHT", "CENTER", "LEFT"]);
+    expect(formats.map(f => f.match(/lineSpacing type="FIXED" value="(\d+)"/)![1])).toEqual(["3000", "3000", "4400", "3800"]);
+    expect(formats.map(f => f.match(/intent value="(\d+)"/)![1])).toEqual(["800", "0", "0", "0"]);
+    expect(formats.map(f => f.match(/next value="(\d+)"/)![1])).toEqual(["0", "800", "0", "0"]);
+    // Preserve both Word settings, but the gap is max(4pt, 7pt), even after a manual break.
+    expect(formats.map(f => f.match(/prev value="(\d+)"/)![1])).toEqual(["0", "0", "600", "0"]);
+    const runs = result.canvasDocument.pages[0].elements[0].textRuns!;
+    if (!i) runs.find(run => run.text === "Last")!.text = "Edited";
+    const data = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+    const xml = await (await JSZip.loadAsync(data)).file("word/document.xml")!.async("string");
+    const content = xml.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/)![0];
+    expect(content.match(/<w:p>/g)).toHaveLength(3);
+    expect(content.match(/<w:br\b/g)).toHaveLength(1);
+    expect(content.match(/<w:wordWrap[^>]*>/g)).toEqual(['<w:wordWrap w:val="1"/>', '<w:wordWrap w:val="0"/>']);
+    expect(content).toContain('<w:sz w:val="28"/>');
+    expect(content).toContain('w:before="140"');
+    expect(content).toContain('w:after="80"');
+    expect(content).toContain("Edited");
+    result = await new CanvasPipeline().convertDocxToHwpx(data);
+  }
+});
+
+it("uses replacement text when an edit discards shape paragraph boundaries", async () => {
+  const result = await convert(textBox("<w:p><w:r><w:t>Old</w:t></w:r></w:p><w:p/>"));
+  result.canvasDocument.pages[0].elements[0].textRuns = [{ text: "New\nvalue" }];
+  const data = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  const xml = await (await JSZip.loadAsync(data)).file("word/document.xml")!.async("string");
+  const content = xml.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/)![0];
+  expect(content).not.toContain("Old");
+  expect(content.match(/<w:p>/g)).toHaveLength(1);
+  expect(content.match(/<w:br\b/g)).toHaveLength(1);
+  const via = await new CanvasPipeline().convertDocxToHwpx(data);
+  expect(via.canvasDocument.pages[0].elements[0].textRuns!.map(run => run.text).join("")).toBe("New\nvalue");
+});

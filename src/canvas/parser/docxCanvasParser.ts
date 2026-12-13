@@ -463,18 +463,21 @@ function endMarkRun(xml: string, runs: CanvasTextRun[], style: PartialParagraphS
   return run;
 }
 
-/** Text boxes use one editable stream. Every paragraph boundary contributes
- * a line break, even beside an empty paragraph or an explicit w:br. */
+/** Keep manual breaks in their runs. Mark real paragraph boundaries separately,
+ * even for adjacent blank paragraphs or after a terminal break. */
 function finishShapeParagraph(
-  xml: string, runs: CanvasTextRun[], style: PartialParagraphStyle, sheet: WordStyleSheet, last: boolean
+  xml: string, runs: CanvasTextRun[], style: PartialParagraphStyle, sheet: WordStyleSheet,
+  last: boolean, indent?: CanvasParagraphIndent
 ) {
-  if (last) {
-    if (runs.length) endMarkRun(xml, runs, style, sheet);
-    return;
-  }
-  const tail = runs.at(-1);
-  if (tail && !tail.inlinePicture && !tail.listTabWidthPt) tail.text += "\n";
-  else runs.push({ ...wordRunStyle(paragraphMark(xml).mark ?? "", style, sheet), text: "\n" });
+  const mark = endMarkRun(xml, runs, style, sheet);
+  if (!indent) return;
+  if (mark && !runs.length) runs.push(mark);
+  runs.push({ text: last ? "" : "\n", shapeParagraphEnd: {
+    align: style.align ?? "left", wordWrap: style.wordWrap, breakHangulWords: breakHangulWords(style, runs),
+    paragraphIndent: indent, spaceBeforePt: style.spaceBeforePt ?? 0, spaceAfterPt: style.spaceAfterPt ?? 0,
+    lineHeightPt: style.lineHeightPt, lineHeightRule: style.lineHeightRule, lineHeightPct: style.lineHeightPct,
+    fontSizePt: mark?.fontSizePt ?? style.fontSizePt,
+  } });
 }
 
 function breakHangulWords(style: PartialParagraphStyle, runs: CanvasTextRun[]) {
@@ -2312,14 +2315,15 @@ export class DocxCanvasParser {
 
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
-      const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap);
+      const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap || parasToProcess.length > 1);
       if (vmlTextBox && parasToProcess.length === 1) vmlTextBox.wordWrap = pStyle.wordWrap;
       if (wordBoxWrap && !savedParagraph) unfittedWordWrap = pStyle.wordWrap ?? true;
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
       const indent = wordIndent(pStyle, undefined, innerWidth);
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet,
         wordTextBox(0, innerWidth, indent).followingWidth, relsMap);
-      finishShapeParagraph(pXml, pRuns, pStyle, styleSheet, pIdx === parasToProcess.length - 1);
+      finishShapeParagraph(pXml, pRuns, pStyle, styleSheet, pIdx === parasToProcess.length - 1,
+        parasToProcess.length > 1 ? indent : undefined);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
       // A real paragraph indent survives even if the box was resized and
@@ -2871,11 +2875,13 @@ export class DocxCanvasParser {
         const runs: CanvasTextRun[] = [];
         let paragraphAlign: CanvasElement["paragraphAlign"];
         const paragraphs = outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g);
+        const inner = widthPt - (shape.innerPaddingPt?.left ?? 0) - (shape.innerPaddingPt?.right ?? 0);
         for (const [i, paragraph] of paragraphs.entries()) {
-          const paragraphStyle = this.resolveParagraphStyle(paragraph.xml, sheet, false);
+          const paragraphStyle = this.resolveParagraphStyle(paragraph.xml, sheet, paragraphs.length > 1);
           if (!i) paragraphAlign = paragraphStyle.align;
+          const indent = paragraphs.length > 1 ? wordIndent(paragraphStyle, undefined, inner) : undefined;
           const pRuns = this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet);
-          finishShapeParagraph(paragraph.xml, pRuns, paragraphStyle, sheet, i === paragraphs.length - 1);
+          finishShapeParagraph(paragraph.xml, pRuns, paragraphStyle, sheet, i === paragraphs.length - 1, indent);
           runs.push(...pRuns);
         }
         const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");

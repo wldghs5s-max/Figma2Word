@@ -216,6 +216,8 @@ export interface CanvasTextRun {
   text: string;
   /** Zero-length formatting for the empty line after a terminal Word break. */
   paragraphMark?: boolean;
+  /** A real Word shape paragraph ends here. The separator is a newline, or empty at the end of the box. */
+  shapeParagraphEnd?: CanvasCellParagraph & { wordWrap?: boolean };
   /** A trailing space represents a measured Word tab, including list labels. */
   listTabWidthPt?: number;
   /** Explicit left tab position relative to the start of following lines, in points. */

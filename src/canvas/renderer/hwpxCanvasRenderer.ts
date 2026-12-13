@@ -2,6 +2,7 @@ import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
+import { wordShapeParagraphs } from "../utils/wordParagraph.js";
 import { expandHangulRatios, hangulFont, resolveEastAsiaFont, scriptFontRuns } from "../utils/scriptFonts.js";
 import {
   CanvasDocument,
@@ -1422,9 +1423,32 @@ ${paraPrEntries}
       const wrappedLeading = fixedLine ? undefined : wrappedPictureLeading(elem.textRuns, elem.firstLineLeadingPt, spacingRun);
       const measuredAuto = spacingRun?.lineHeightRule === "auto" && elem.autoLineSpacingPct !== undefined;
       const padding = (elem.innerPaddingPt?.left ?? 0) + (elem.innerPaddingPt?.right ?? 0);
-      characters.calibri.observe(elem.textRuns, shapeW / 100 - padding, elem.paragraphIndent);
-      const parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, characters, renderPicture,
-        fixedLine || wrappedLeading !== undefined || measuredAuto);
+      const paragraphs = wordShapeParagraphs(elem.textRuns);
+      let parasXml: string[];
+      if (paragraphs) {
+        parasXml = [];
+        let previousAfter = 0;
+        for (const { runs, layout } of paragraphs) {
+          // Word takes the greater adjacent gap. Keep only its unaccounted
+          // part before this paragraph, outside all manual line breaks.
+          const before = Math.max(0, layout.spaceBeforePt - previousAfter);
+          const size = runs.reduce((max, run) => Math.max(max, textFontSize(run)), 10);
+          const id = (line: number, count: number) => getParaPrId(
+            layout.align, layout.lineHeightPt, layout.lineHeightRule, layout.lineHeightPct,
+            runs.length ? size : layout.fontSizePt, line === 0 ? before : 0,
+            line === count - 1 ? layout.spaceAfterPt : 0, layout.paragraphIndent, line > 0,
+            { breakHangulWords: layout.breakHangulWords });
+          characters.calibri.observe(runs, shapeW / 100 - padding, layout.paragraphIndent);
+          const xml = this.renderRunParagraphs(runs, id, parasXml.length, characters, renderPicture,
+            false, undefined, runs.length ? undefined : layout.fontSizePt);
+          for (const line of xml) parasXml.push(line);
+          previousAfter = layout.spaceAfterPt;
+        }
+      } else {
+        characters.calibri.observe(elem.textRuns, shapeW / 100 - padding, elem.paragraphIndent);
+        parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, characters, renderPicture,
+          fixedLine || wrappedLeading !== undefined || measuredAuto);
+      }
 
       const fitLine = (fixedLine && elem.singleLine) || (measuredAuto && elem.hwpxFitSingleLine);
       const lineWrap = fitLine && parasXml.length === 1 ? "SQUEEZE" : "BREAK";
