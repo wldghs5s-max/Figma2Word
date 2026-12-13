@@ -94,6 +94,12 @@ function cellTrailingSpace(cell: CanvasTableCell, heightPt: number, offsets: (nu
   return Math.max(0, Math.min(descent, room + lastHeight - offset - tallest));
 }
 
+// Subtracting the line offset can leave an exact half unit just below
+// the boundary (e.g. 0.125pt + 1.4pt). Round the completed margin once.
+function cellMarginUnits(pt: number): number {
+  return Math.round(pt * 100 + 1e-8);
+}
+
 /** The local geometry stays unrotated. Hancom sizes the display box after applying the matrix. */
 function shapeRotation({ w, h, rotation = 0 }: { w: number; h: number; rotation?: number }) {
   const angle = ((rotation % 360) + 360) % 360;
@@ -2140,7 +2146,7 @@ ${paraPrEntries}
         const top = (pad.top ?? 0) + (offsets[0] ?? cell.firstLineLeadingPt ?? 0);
         const bottom = (pad.bottom ?? 0) + cellTrailingSpace(cell, cellHHwpu / 100, offsets);
         const hasPadding = cell.innerPaddingPt !== undefined || top > 0 || bottom > 0;
-        const marginXml = hasPadding ? `<hp:cellMargin left="${ptToHwpu(pad.left ?? 0)}" right="${ptToHwpu(pad.right ?? 0)}" top="${ptToHwpu(top)}" bottom="${ptToHwpu(bottom)}"/>` : "";
+        const marginXml = hasPadding ? `<hp:cellMargin left="${cellMarginUnits(pad.left ?? 0)}" right="${cellMarginUnits(pad.right ?? 0)}" top="${cellMarginUnits(top)}" bottom="${cellMarginUnits(bottom)}"/>` : "";
 
         trCells.push(`    <hp:tc id="${cellId}" name="" header="${isHeader}" hasMargin="${hasPadding ? 1 : 0}" protect="0" editable="1" dirty="0" borderFillIDRef="${cellBorderFillId}">
       <hp:cellAddr colAddr="${c}" rowAddr="${r}"/>

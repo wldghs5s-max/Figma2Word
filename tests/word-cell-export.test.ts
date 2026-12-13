@@ -793,3 +793,38 @@ it("ignores a grid hint on foreign rectangles or on a later cell", async () => {
     expect(source.rowHeightsPt).toEqual([90, 90]);
   }
 });
+
+it.each([
+  // The extra 7pt above and below a 13pt run splits into 5.6pt and 1.4pt.
+  ["single", 2, 20, 13, "center", 0.125, 573, 153],
+  ["single", 14, 20, 13, "bottom", 0.875, 648, 228],
+  ["double", 10, 15.75, 12.5, "top", 1.875, 448, 188],
+  ["single", 1, 20, 13, "top", 0.0625, 566, 6],
+  ["single", 8, 20, 13, "center", 0.5, 610, 190],
+] as const)("rounds %s rules of %i eighths after adding the text offset", async (kind, size, pitch, font, align, inset, top, bottom) => {
+  const edges = ["top", "bottom"].map(side => '<w:' + side + ' w:val="' + kind + '" w:sz="' + size + '"/>').join("");
+  const xml = '<w:document><w:body><w:tbl><w:tblPr><w:tblBorders>' + edges +
+    '</w:tblBorders></w:tblPr><w:tr><w:tc><w:tcPr><w:vAlign w:val="' + align + '"/></w:tcPr>' +
+    '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="' + pitch * 20 + '"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Courier New"/><w:sz w:val="' + font * 2 + '"/></w:rPr><w:t>Data</w:t></w:r>' +
+    '</w:p></w:tc></w:tr></w:tbl></w:body></w:document>';
+  const pipe = new CanvasPipeline();
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const direct = await pipe.convertDocxToHwpx(input);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  for (const route of [direct, await pipe.convertDocxToHwpx(docx)]) {
+    const data = route.canvasDocument.pages[0].elements[0].tableData!;
+    expect(data.cells[0][0].innerPaddingPt).toMatchObject({ top: inset, bottom: inset });
+    const section = await (await JSZip.loadAsync(route.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(section).toContain('top="' + top + '" bottom="' + bottom + '"/>');
+  }
+});
+
+it("preserves sixteenth-point cell insets when compensating for a Word outline", async () => {
+  const box = savedRect(0, "middle", 'strokeweight="1pt"', 'inset="0.0625pt,0.1875pt,1.5625pt,0.875pt"', "s_2_0_hdr0")
+    .replace("report_c_", "flow_tbl_0_c_");
+  const { source, target, word } = await tableRoundtrip(await savedBoxes(box));
+  expect(word).toContain("_inset20_hdr0");
+  expect(source.cells[0][0].innerPaddingPt).toEqual({ left: 0.0625, top: 0.1875, right: 1.5625, bottom: 0.875 });
+  expect(target.cells[0][0].innerPaddingPt).toEqual(source.cells[0][0].innerPaddingPt);
+});

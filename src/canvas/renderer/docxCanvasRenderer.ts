@@ -1568,7 +1568,13 @@ export class DocxCanvasRenderer {
         insetCorrection = Math.min(2 * halfStroke, Math.max(0, ptToTwip(padLeft + padRight)));
         padRight -= twipToPt(insetCorrection);
       }
-      const insetAttr = `inset="${padLeft.toFixed(2)}pt,${padTop.toFixed(2)}pt,${padRight.toFixed(2)}pt,${padBottom.toFixed(2)}pt"`;
+      // Half a Word border can be one sixteenth of a point. Preserve it
+      // through the textbox round trip before HWPX adds the line offset.
+      const insetValue = (pt: number) => {
+        const precise = isTableCell && Math.round(pt * 10000) % 100 !== 0;
+        return pt.toFixed(precise ? 4 : 2) + "pt";
+      };
+      const insetAttr = `inset="${[padLeft, padTop, padRight, padBottom].map(insetValue).join(",")}"`;
 
       const firstLineHeight = elem.textRuns.find((r) => r.lineHeightPt)?.lineHeightPt;
       const maxFontSize = elem.textRuns.reduce((max, r) => Math.max(max, textFontSize(r, 12)), 0) || 10;

@@ -2083,7 +2083,7 @@ export class DocxCanvasParser {
       if (innerPaddingPt && cellShape?.[1]) {
         const correction = twipToPt(Number(cellShape[1]));
         if (correction <= width) {
-          innerPaddingPt.right = Math.round(((innerPaddingPt.right ?? 0) + correction) * 100) / 100;
+          innerPaddingPt.right = Math.round(((innerPaddingPt.right ?? 0) + correction) * 10000) / 10000;
         }
       }
       const tbStyle = parseVmlStyle(tbAttrs.style ?? "");
