@@ -971,6 +971,67 @@ it.each([
   }
 });
 
+// A whole paragraph in the second merge starts on a fresh sheet.
+// The first merge needs some of those rows to keep its last pair together.
+it.each([
+  { start: 8, end: 9, header: 0, pitch: 21.05 },
+  { start: 8, end: 9, header: 1, pitch: 21.05, neighbor: true },
+  { start: 7, end: 10, header: 2, pitch: 21.65 },
+  { start: 8, end: 9, header: 0, pitch: 21.70, spill: true },
+  { start: 58, end: 59, header: 0, pitch: 21.9, lines: 31, left: 21.9 },
+])("checks the linked pair ending at $end beside $pitch pt lines and $header headings", async ({
+  start, end, header, pitch, lines = 6, left = 20, spill = false, neighbor = false,
+}) => {
+  const room = 22 * (lines + header) + 2;
+  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const labels = Array.from({ length: lines }, (_, i) => "Mid" + (start + i));
+  const rows = Array.from({ length: start + lines + header }, (_, n) => {
+    const i = n - header;
+    const height = i === start + lines - 1 ? "" : '<w:trHeight w:val="440" w:hRule="exact"/>';
+    const mid = i === start
+      ? '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' +
+        paragraph(run(labels.join("</w:t><w:br/><w:t>")), '<w:widowControl w:val="0"/>', pitch) + "</w:tc>"
+      : linkedCell("Mid", i, start, [lines]);
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") + height + "</w:trPr>" +
+      linkedCell("Left", i, 1, [lines - 3, 1, end - lines + 1], i === 1 ? left : 20) + mid +
+      (neighbor ? linkedCell("Next", i, end, [1, 3]) : "") +
+      "<w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>";
+  }).join("");
+  const first = lines - 2;
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, neighbor ? 4 : 3, room, props)) {
+    for (const frame of frames) {
+      expect(frame.bounds.y + frame.bounds.height + 1).toBeLessThanOrEqual(30 + room + 0.001);
+    }
+    for (const name of ["Left", "Mid", "Side"]) {
+      expect(xml.match(new RegExp(name + "\\d+", "g")))
+        .toEqual(Array.from({ length: start + lines }, (_, i) => name + i));
+    }
+    if (spill) {
+      // Six 21.70 pt lines exceed the 130 pt slot by 0.20 pt.
+      expect(tables).toHaveLength(4);
+      const tail = tables[3].cells[0].find(c => c.col === 1)!;
+      expect(tail.textRuns.map(r => r.text).join("")).toBe(labels.at(-1));
+      continue;
+    }
+    const last = neighbor ? end : first + lines;
+    expect(tables.map(t => t.rowCount - header)).toEqual([first, last - first, start + lines - last]);
+    if (neighbor) {
+      const next = tables[2].cells[header].find(c => c.col === 2)!;
+      expect(next.rowSpan).toBe(4);
+      expect(next.textRuns.map(r => r.text).join("").split("\n")).toEqual(["Next9", "Next10", "Next11", "Next12"]);
+    }
+    expect(tables.map(t => t.headerRowCount)).toEqual([header, header, header]);
+    const pair = tables[1].cells[header][0];
+    expect(pair.textRuns.map(r => r.text).join("").split("\n"))
+      .toEqual(Array.from({ length: end - first }, (_, i) => "Left" + (first + i)));
+    expect(pair.heightPt).toBeGreaterThanOrEqual(left * (end - first) + 2 - 0.001);
+    const mid = tables[2].cells[header].find(c => c.col === 1)!;
+    expect(mid.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels);
+    expect(mid.heightPt).toBeGreaterThanOrEqual(pitch * lines + 2 - 0.001);
+  }
+});
+
 function overlappingLabels(
   row: number, rule: string, header: number, pitch: number, room: number,
   { leftLinks = 1, midLinks = 1, stroke = 2 } = {}

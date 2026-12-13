@@ -708,6 +708,9 @@ function alignMergedRows(
         const cut = r + 1;
         if (cut <= table.headerRowCount || blocked.has(cut) ||
             limits.get(cut)?.some(({ cell, maxSpent }) => (spent.get(cell) ?? 0) > maxSpent + fitTolerancePt)) continue;
+        // Only the deferred paragraph can acquire a new leading fragment.
+        if (cut > part.end && plan.singleRow(cut).continued?.some(cell =>
+          cell.row >= part.end && cell !== deferred)) continue;
         if (frame) {
           const below = bottomInset(r);
           const [height] = gridTrackSizes([frame.bodyTop + body + below]);
@@ -719,7 +722,23 @@ function alignMergedRows(
     };
     const candidate = (end: number) => measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
       undefined, headingRows, tracked, existing ? undefined : largest);
-    let end = lastCut(part.end);
+    // A single paragraph may have moved its entire merge to the next
+    // sheet. Allow its empty leading rows to finish the overlapping label,
+    // leaving the adjustable row and at least one row on the next sheet.
+    let until = part.end;
+    let deferred: CanvasTableCell | undefined;
+    const following = frames[replacement.length + 1];
+    if (growable && following) {
+      for (const cell of table.cells[part.end]) {
+        const last = growable.get(cell);
+        if (last !== undefined && table.splitParagraphs.get(cell)?.length === 1) {
+          deferred = cell;
+          until = Math.min(last, following.part.end - 1);
+          break;
+        }
+      }
+    }
+    let end = lastCut(until);
     if (end === start) return;
     let next = candidate(end);
     // The optimistic body fit excludes the frame and repeated heading
@@ -809,7 +828,7 @@ function trackedMerges(table: WordTableSource, plan: ReturnType<typeof rowGroups
     const parts = table.splitParagraphs.get(cell);
     const fixedEnd = table.fixedRows.has(end(cell) - 1);
     if (parts?.some(p => p.keepHeightPt || (fixedEnd && p.takeLines))) tracked.add(cell);
-    else if (!fixedEnd && parts && parts.length > 1) flexible.push(cell);
+    else if (!fixedEnd && parts?.length) flexible.push(cell);
   }
   if (!tracked.size) return tracked;
   // An adjacent merge may start inside a protected label and end on a
