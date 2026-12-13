@@ -571,6 +571,36 @@ const leftStops = '<w:tabs><w:tab w:val="left" w:pos="2880"/><w:tab w:pos="1440"
 const tabFont = '<w:rFonts w:ascii="Arial" w:eastAsia="맑은 고딕"/>';
 const tabToken = "</w:t><w:tab/><w:t>";
 
+it.each(["body", "table"])("uses the 36pt Word grid when the tab interval is omitted in the %s", async where => {
+  const p = paragraph("가나다" + tabToken + tabToken + "끝")
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const control = await convert(body, "", "", '<w:defaultTabStop w:val="720"/>');
+  expect(control.xml.match(/<hp:tab width="3600"/g)).toHaveLength(2);
+  for (const settings of ["", "<w:zoom w:percent=\"100\"/>"]) {
+    const { xml, canvasDocument } = await convert(body, "", "", settings);
+    expect(xml).toEqual(control.xml);
+    const pkg = await new DocxCanvasRenderer().buildZip(canvasDocument);
+    const doc = await pkg.file("word/document.xml")!.async("string");
+    expect(doc.match(/<w:tab\/>/g)).toHaveLength(2);
+    expect(doc).not.toContain("<w:tabs>");
+  }
+});
+
+it("resumes the implicit tab grid from the margin when an edit crosses the last custom stop", async () => {
+  const props = '<w:tabs><w:tab w:val="left" w:pos="840"/></w:tabs><w:ind w:left="160"/>';
+  const p = paragraph("가나" + tabToken + "끝", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const { canvasDocument } = await convert(p);
+  const pkg = await new DocxCanvasRenderer().buildZip(canvasDocument);
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  pkg.file("word/document.xml", xml.replace("가나", "가나다라마바"));
+  const edited = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const section = await (await JSZip.loadAsync(edited.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(section).toContain('<hp:tab width="2800"');
+});
+
 it.each(["body", "table"])("uses the document tab interval after an exact hit and adjacent tabs in the %s", async where => {
   const p = paragraph("가나다라" + tabToken + tabToken + "끝", 0, 0)
     .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
@@ -723,7 +753,10 @@ it.each(["body", "cell"])("preserves tab stops relative to the indented %s and r
   const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
   const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
   const positions = Array.from(word.matchAll(/<w:tab w:val="left" w:pos="(\d+)"/g), m => Number(m[1]));
-  expect(positions).toEqual(where === "body" ? [1075, 2515] : [1440, 2880]);
+  // Retain the page ruler for later edits past the final custom stop.
+  expect(positions).toEqual([1440, 2880]);
+  expect(word).toContain('w:left="365"');
+  if (where === "body") expect(word).toContain("margin-left:30.000pt");
   const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
   const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
   expect(tabs(section)).toEqual(tabs(xml));
@@ -744,11 +777,17 @@ it("leaves unrelated tab stops and tab leaders outside list alignment", async ()
   const p = paragraph("X</w:t><w:tab/><w:t>Y", 0, 0, props);
   const body = [p.replace('w:pos="720"', 'w:pos="600"'), p.replace('w:val="left"', 'w:val="right"'),
     p.replace('w:pos', 'w:leader="dot" w:pos'), p.replace("</w:tabs>", '<w:tab w:pos="960" w:val="left"/></w:tabs>'),
-    p.replace('w:hanging="720"', 'w:firstLine="0"'), p.replace("X</w:t>", "An unusually long label</w:t>")];
+    p.replace("X</w:t>", "An unusually long label</w:t>")];
   const { pages, xml } = await convert(body.join(""));
   expect(pages[0].elements).toHaveLength(body.length);
   expect(pages[0].elements.every(e => e.textRuns![0].text.endsWith("    Y"))).toBe(true);
   expect(xml).not.toMatch(/<hp:tab\b/);
+
+  // With no hanging indent, the 36pt custom stop is at the text origin.
+  // Advance to the next automatic position (72pt) after the 5.6pt label.
+  const regular = await convert(p.replace('w:hanging="720"', 'w:firstLine="0"'));
+  expect(regular.xml.match(/<hp:tab width="(\d+)"/g)).toEqual(['<hp:tab width="3040"']);
+  expect(regular.pages[0].elements[0].textRuns!.map(r => r.text)).toEqual(["X", " ", "Y"]);
 });
 
 it("keeps the first-line offset on mixed text and picture paragraphs and inside table cells", async () => {

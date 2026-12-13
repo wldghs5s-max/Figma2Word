@@ -501,7 +501,7 @@ export interface CanvasResource {
 
 export interface CanvasDocument {
   title: string;
-  /** Explicit Word document tab interval, measured from the page margin. */
+  /** Effective Word document tab interval, measured from the page margin. */
   wordDefaultTabPt?: number;
   /** A Word source can leave the Latin language unspecified independently of East Asian text. */
   defaultLanguages?: { latin?: string; eastAsia?: string; bidi?: string };

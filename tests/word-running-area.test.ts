@@ -440,11 +440,14 @@ it.each([
 it.each([
   ["decimal", 8, 1280, [5440, 5440, 4480, 4480]],
   ["upperRoman", 7, 1280, [3520, 2559, 4480, 5440]],
-  ["upperRoman", 7, 500, [580, 1540]],
+  // VII and VIII pass 25pt and advance to 36pt and 72pt. IX and X still fit.
+  ["upperRoman", 7, 500, [720, 3359, 580, 1540]],
 ] as const)("measures tabs following a repeated %s PAGE field at %i with stop %i", async (format, start, stop, widths) => {
   const { pages, xml } = await numberedHeader(format, start, 110, "", stop);
   expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual(widths);
-  expect(pages.map(p => p.elements[0].tableData!.rowHeightsPt![0])).toEqual([20, 20, 20, 20]);
+  // At 72pt the four 9.6pt letters of "Page" exceed this 104pt cell.
+  const heights = stop === 500 ? [20, 40, 20, 20] : [20, 20, 20, 20];
+  expect(pages.map(p => p.elements[0].tableData!.rowHeightsPt![0])).toEqual(heights);
   expect(pages.at(-1)!.elements.at(-1)!.bounds.y).toBe(150);
 });
 

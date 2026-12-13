@@ -34,7 +34,9 @@ interface LeftTabStops {
 
 export function defaultTabStopPt(settings: string) {
   const tag = settings.match(/<w:defaultTabStop\b[^>]*>/)?.[0];
-  if (!tag) return;
+  // WordprocessingML defaultTabStop uses 720 twips when omitted, including
+  // after the last custom stop. An invalid explicit value is not omission.
+  if (!tag) return 36;
   const twips = Number(parseXmlAttributes(tag)["w:val"]);
   if (Number.isSafeInteger(twips) && twips > 0) return twips / 20;
 }

@@ -560,9 +560,16 @@ describe("DOCX -> Canvas IR -> HWPX Practical Conversion Suite", () => {
       <w:t>A</w:t><w:tab/><w:t>B</w:t><w:t/><w:t xml:space="preserve"> &amp;lt; &#xAC00;&#44033; &#x1F600;</w:t>
     </w:r></w:p></w:body></w:document>`);
     const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
-    expect(result.canvasDocument.pages[0].elements[0].textRuns?.[0].text).toBe("A    B &lt; 가각 😀");
+    const runs = result.canvasDocument.pages[0].elements[0].textRuns!;
+    expect(runs.map(r => [r.text, r.listTabWidthPt])).toEqual([
+      ["A", undefined], [" ", 30.4], ["B &lt; 가각 😀", undefined],
+    ]);
     const hwpx = await JSZip.loadAsync(result.hwpxBuffer!);
-    expect(await hwpx.file("Contents/section0.xml")!.async("string")).toContain("A    B &amp;lt; 가각 😀");
+    const section = await hwpx.file("Contents/section0.xml")!.async("string");
+    expect(section.match(/<hp:t>.*?<\/hp:t>/g)).toEqual([
+      "<hp:t>A</hp:t>", '<hp:t><hp:tab width="3040" leader="0" type="1"/></hp:t>',
+      "<hp:t>B &amp;lt; 가각 😀</hp:t>",
+    ]);
   });
 
   it("converts Word-authored flow DOCX (headings, styled runs, merged table, DrawingML image) into editable HWPX", async () => {
