@@ -54,6 +54,37 @@ it("advances following paragraphs by the measured automatic height and restores 
   }
 });
 
+it.each(["body", "table"])("retains the Word font and spacing without an eastAsia override in a %s", async area => {
+  const text = "가나다라마바 사아자차카타파하";
+  const p = '<w:p><w:pPr><w:spacing w:line="240" w:lineRule="auto"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Apple SD Gothic Neo"/><w:sz w:val="24"/></w:rPr>' +
+    '<w:t>' + text + '</w:t></w:r></w:p>';
+  const body = area === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="3200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const source = '<w:document><w:body>' + body + '<w:p><w:r><w:t>End</w:t></w:r></w:p>' +
+    '<w:sectPr><w:pgSz w:w="4400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/>' +
+    '</w:sectPr></w:body></w:document>';
+  const direct = await convert(await new JSZip().file("word/document.xml", source).generateAsync({ type: "nodebuffer" }));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  const word = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(word).not.toContain("f2w:fitPct");
+  for (const { header, section } of [direct, await convert(docx)]) {
+    expect(faces(header, section, text)[0][1]).toBe("Apple SD 산돌고딕 Neo");
+    expect(section).toMatch(/<hp:(?:textMargin|cellMargin)\b[^>]*top="336"/);
+    expect(header).toContain('<hh:lineSpacing type="PERCENT" value="156"');
+  }
+});
+
+it("keeps distinct high ANSI and implicit East Asian fonts on Word runs and terminal marks", async () => {
+  const font = '<w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Courier New"/><w:sz w:val="24"/></w:rPr>';
+  const source = '<w:document><w:body><w:p><w:pPr>' + font + '</w:pPr><w:r>' + font +
+    '<w:t>검토 É</w:t><w:br/></w:r></w:p></w:body></w:document>';
+  const direct = await convert(await new JSZip().file("word/document.xml", source).generateAsync({ type: "nodebuffer" }));
+  const pkg = await new DocxCanvasRenderer().buildZip(direct.doc);
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  expect(xml.match(/w:ascii="Arial" w:hAnsi="Courier New" w:eastAsia="Arial"/g)).toHaveLength(2);
+});
+
 it("keeps Word's automatic line multiple for plain text without inline drawings", async () => {
   for (const [font, multiple, text] of [["Apple SD Gothic Neo", 320, "본문"], ["Arial", 360, "Memo"]] as const) {
     const { doc } = await convert(await automaticBody([text, text], font, multiple));

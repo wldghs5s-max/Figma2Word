@@ -81,12 +81,21 @@ function cellSpacingXml(layout: CanvasCellParagraph) {
 
 const defaultHalfPoints = 20;
 
+function runFontsXml(run: CanvasTextRun, fromFigma: boolean) {
+  // Word layout and HWPX use the run's primary face for an omitted
+  // East Asian slot. Only Figma text uses the substitute and its fit.
+  const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
+  const high = run.highAnsiFontFamily || ascii;
+  const east = run.eastAsiaFontFamily || (fromFigma ? eastAsia : ascii);
+  const cs = run.paragraphMark ? "" : ' w:cs="' + escapeXml(ascii) + '"';
+  return '<w:rFonts w:ascii="' + escapeXml(ascii) + '" w:hAnsi="' + escapeXml(high) +
+    '" w:eastAsia="' + escapeXml(east) + '"' + cs + '/>';
+}
+
 function paragraphMarkXml(runs: CanvasTextRun[]) {
   const mark = runs.at(-1);
   if (!mark?.paragraphMark) return "";
-  const { ascii, eastAsia } = resolveEastAsiaFont(mark.fontFamily);
-  return '<w:rPr><w:rFonts w:ascii="' + escapeXml(ascii) + '" w:hAnsi="' + escapeXml(mark.highAnsiFontFamily || ascii) +
-    '" w:eastAsia="' + escapeXml(mark.eastAsiaFontFamily || eastAsia) + '"/><w:sz w:val="' +
+  return '<w:rPr>' + runFontsXml(mark, false) + '<w:sz w:val="' +
     Math.round((mark.fontSizePt ?? 10) * 2) + '"/></w:rPr>';
 }
 
@@ -95,10 +104,6 @@ function wordRunXml(
   isTableCell = false, textScalePct = 100, fromFigma = false
 ) {
   if (run.paragraphMark) return "";
-  const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
-  const fontAscii = escapeXml(ascii);
-  const fontEastAsia = escapeXml(run.eastAsiaFontFamily || eastAsia);
-  const fontHighAnsi = escapeXml(run.highAnsiFontFamily || ascii);
   const fontSizeHalfPt = Math.round((run.fontSizePt || 10) * 2);
   const colorHex = cleanHex(run.color, "000000");
 
@@ -143,7 +148,7 @@ function wordRunXml(
 
   return `<w:r>
   <w:rPr>
-    <w:rFonts w:ascii="${fontAscii}" w:hAnsi="${fontHighAnsi}" w:eastAsia="${fontEastAsia}" w:cs="${fontAscii}"/>
+    ${runFontsXml(run, fromFigma)}
     <w:sz w:val="${fontSizeHalfPt}"${fromFigma && run.fontSizePt ? fontSizeHint(run.fontSizePt) : ""}/>
     <w:szCs w:val="${fontSizeHalfPt}"/>
     <w:color w:val="${colorHex}"/>
@@ -1610,13 +1615,9 @@ export class DocxCanvasRenderer {
                 elem.bounds.height <= maxFontSize * 1.6))))
       );
 
-      const textScalePct = computeEastAsiaTextScalePct(
-        elem,
-        isSingleLine,
-        hasHardNewline,
-        hasStroke,
-        isTableCell
-      );
+      const textScalePct = elem.sourceNodeType
+        ? computeEastAsiaTextScalePct(elem, isSingleLine, hasHardNewline, hasStroke, isTableCell)
+        : 100;
 
       const renderRun = (run: CanvasTextRun) =>
         wordRunXml(run, imageRelMap, nextDrawingId, isTableCell, textScalePct, !!elem.sourceNodeType);
