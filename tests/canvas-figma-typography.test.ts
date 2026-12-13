@@ -67,3 +67,55 @@ it.each([11, 13])("keeps hundredths of a point for a %i px font in direct HWPX",
   const { direct } = await render({ fontSize }, false);
   expect(direct.map(p => p.size)).toEqual([fontSize * 75]);
 });
+
+async function reimport(docx: Buffer, edit: (xml: string) => string) {
+  const zip = await JSZip.loadAsync(docx);
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const modified = edit(xml);
+  expect(modified).not.toEqual(xml);
+  zip.file("word/document.xml", modified);
+  const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  return appliedStyles(result.hwpxBuffer!);
+}
+
+it.each([true, false])("keeps authored fixed spacing while Word protects tight glyphs (table=%s)", async table => {
+  for (const [lineHeightPx, expected] of [[12, 1800], [25.125, 3768]]) {
+    const { docx, direct, via } = await render({ fontSize: 16, lineHeightPx }, table);
+    const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+    if (lineHeightPx === 12) expect(xml).toContain('w:line="180" w:lineRule="atLeast"');
+    else if (!table) expect(xml).toContain('w:line="377" w:lineRule="exact"');
+    expect(direct.map(p => p.line)).toEqual(Array(table ? 9 : 1).fill("FIXED " + expected));
+    expect(via.map(p => p.line)).toEqual(direct.map(p => p.line));
+  }
+});
+
+it.each([true, false])("honors edited and removed Word spacing (table=%s)", async table => {
+  const { docx } = await render({ fontSize: 16, lineHeightPx: 12 }, table);
+  const before = 'w:line="180" w:lineRule="atLeast"';
+  for (const [replacement, expected] of [
+    ['w:line="360" w:lineRule="atLeast"', "PERCENT 150"],
+    ['w:line="360" w:lineRule="exact"', "FIXED 3600"],
+    ['w:line="180" w:lineRule="auto"', "PERCENT 90"],
+    ["", "PERCENT 120"],
+  ]) {
+    const values = await reimport(docx, xml => xml.replaceAll(before, replacement));
+    expect(values.map(p => p.line)).toEqual(Array(table ? 9 : 1).fill(expected));
+  }
+});
+
+it.each([true, false])("keeps fixed spacing in saved shapes only while the export hint survives (table=%s)", async table => {
+  const { docx, direct } = await render({ fontSize: 16, lineHeightPx: 12 }, table);
+  const saved = await reimport(docx, xml => {
+    let id = 1024;
+    return xml.replace(/ o:title="[^"]*"/g, "").replace(/<v:rect /g, () => '<v:rect o:spid="_x0000_s' + (++id) + '" ');
+  });
+  expect(saved.map(p => p.line)).toEqual(direct.map(p => p.line));
+  const unmarked = await reimport(docx, xml => xml.replace(/_lhm900/g, ""));
+  expect(unmarked.map(p => p.line)).toEqual(Array(table ? 9 : 1).fill("PERCENT 120"));
+});
+
+it("ignores an old Figma line height when the author splits the paragraph", async () => {
+  const { docx } = await render({ fontSize: 16, lineHeightPx: 12 }, false);
+  const split = await reimport(docx, xml => xml.replace(/(<w:txbxContent>\s*)(<w:p>[\s\S]*?<\/w:p>)/, "$1$2$2"));
+  expect(split.map(p => p.line)).toEqual(["PERCENT 120", "PERCENT 120"]);
+});

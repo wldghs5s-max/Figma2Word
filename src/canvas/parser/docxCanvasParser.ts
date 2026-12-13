@@ -2,6 +2,7 @@ import { gridTrackSizes } from "../geometry/gridTrackSizes.js";
 import JSZip from "jszip";
 import { lineFromEndpoints } from "../geometry/lineGeometry.js";
 import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
+import { readLineHeightHint } from "../geometry/vmlLineHeight.js";
 import { tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import {
@@ -1861,10 +1862,12 @@ export class DocxCanvasParser {
     // A cell-like suffix alone isn't enough to promote an isolated label.
     const savedRect = tag === "rect" && !!attrs["o:spid"];
     const cellAddress = tag === "rect" ? altText?.match(cellIdPattern) : undefined;
+    const heightHint = readLineHeightHint(attrs.id ?? "");
+    const shapeId = heightHint?.shapeId ?? attrs.id ?? "";
     const cellShape = cellAddress
-      ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+)(?:_grid_(.*))?)?$/) : undefined;
+      ? shapeId.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+)(?:_grid_(.*))?)?$/) : undefined;
     const savedCell = savedRect && cellShape && cellAddress;
-    const exportedShapeId = /^s_\d+_\d+$/.test(attrs.id ?? "");
+    const exportedShapeId = /^s_\d+_\d+$/.test(shapeId);
     // Use the story position in alt only for exported shapes, including
     // Word's saved form with o:spid in place of the title.
     const wordStory = (cellShape || exportedShapeId) && (titleText || attrs["o:spid"])
@@ -2113,6 +2116,11 @@ export class DocxCanvasParser {
 
     const pRegex = /<w:p[\s>][\s\S]*?<\/w:p>/g;
     const paragraphs = Array.from(shapeXml.matchAll(pRegex)).map((m) => m[0]);
+    // Measure the actual Word layout first. Only restore a matching, single
+    // Figma paragraph for downstream renderers, never inherited spacing.
+    const authored = heightHint && (cellShape || exportedShapeId) && paragraphs.length === 1
+      ? heightHint.restore(parseParagraphSpacing(paragraphs[0].match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] ?? ""))
+      : undefined;
     // Older canvas exports use a single flat label with manual breaks.
     // Preserve those while retaining true cell paragraphs and paragraph marks.
     if (tag === "rect" && cellIdPattern.test(elementId) && paragraphs.length &&
@@ -2120,6 +2128,10 @@ export class DocxCanvasParser {
           /<w:rPr\b/.test(paragraphs[0].match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1] ?? ""))) {
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
       const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap);
+      if (authored) {
+        for (const run of content.textRuns) Object.assign(run, authored);
+        for (const layout of content.paragraphLayouts) Object.assign(layout, authored);
+      }
       return {
         id: elementId, wordStory, name: elementName, type: "text", bounds: { x, y, width, height }, zIndex,
         rotation, style, innerPaddingPt, verticalAlign, textRuns: content.textRuns,
@@ -2201,6 +2213,7 @@ export class DocxCanvasParser {
       textRuns.push(...pRuns);
     }
 
+    if (authored) for (const run of textRuns) Object.assign(run, authored);
     const hasText = textRuns.length > 0;
     let type: CanvasElementType = hasText ? "text" : "card";
     if (tag === "oval") {

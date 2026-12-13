@@ -2,6 +2,7 @@ import { resolveEastAsiaFont } from "../utils/scriptFonts.js";
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
+import { lineHeightSuffix } from "../geometry/vmlLineHeight.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
@@ -1074,6 +1075,7 @@ export class DocxCanvasRenderer {
           const borders = separateBorders ? cell.borders : undefined;
           const cellElem: CanvasElement = {
             id: `${elem.id}_c_${r}_${c}`,
+            sourceNodeType: elem.sourceNodeType,
             wordStory: elem.wordStory,
             name: `${elem.name || "Table"}_Cell_${r}_${c}`,
             type: "card",
@@ -1545,6 +1547,7 @@ export class DocxCanvasRenderer {
 
     let textboxContentXml = "";
     let insetCorrection = 0;
+    let heightHint = "";
     if (isText && elem.textRuns) {
       const pad = elem.innerPaddingPt || {};
       const padTop = pad.top ?? 0;
@@ -1614,6 +1617,9 @@ export class DocxCanvasRenderer {
       const spacingRun = !isTableCell
         ? elem.textRuns.find(run => useWordSpacing ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
       const lineRule = spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
+      if (elem.sourceNodeType && firstLineHeight && !layouts?.length && lineRule !== "auto") {
+        heightHint = lineHeightSuffix(firstLineHeight, lineRule);
+      }
 
       const spacingXml = lineRule === "auto"
         ? `<w:spacing w:before="0" w:after="0" w:line="${Math.round((spacingRun?.lineHeightPct ?? 120) * 2)}" w:lineRule="auto"/>`
@@ -1693,7 +1699,7 @@ export class DocxCanvasRenderer {
     const header = headerRowCount !== undefined && headerRowCount >= 0 && Number.isSafeInteger(headerRowCount) ? `_hdr${headerRowCount}` : "";
     // Reserve the marker for Word-saved boxes, even if the title survived.
     const savedBox = elem.wordBoxWrap && elem.unfittedWordWrap === undefined;
-    const rectId = shapeId(elemIdx, inset + header + gridSuffix + (savedBox ? "_flow" : ""));
+    const rectId = shapeId(elemIdx, heightHint + inset + header + gridSuffix + (savedBox ? "_flow" : ""));
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"
