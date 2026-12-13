@@ -698,8 +698,11 @@ function measurePictureParagraph(
     : style.lineHeightRule === "auto" ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split) : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
+    const onlyPictures = runs.some(r => r.inlinePicture) && runs.every(r => !/[^\r\n]/.test(r.text));
     const boxes = lines.map(({ start, end }) => {
-      const span = slice(start, end);
+      // An empty line gets its height from the break that ends it.
+      // For an unmarked terminal line, use the preceding break as on export.
+      const span = slice(start, end, onlyPictures && start === end);
       return {
         start, heightPt: span.reduce((max, r) => Math.max(max, size(r)), 0),
         hasPicture: span.some(r => r.inlinePicture) || undefined,

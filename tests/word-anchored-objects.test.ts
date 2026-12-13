@@ -654,3 +654,25 @@ it("keeps a small first picture on its baseline when the next picture wraps in a
     expect(await hwpx.file("Contents/section0.xml")!.async("string")).toMatch(/<hp:cellMargin\b[^>]* top="533"/);
   }
 });
+
+it.each(["drawing", "vml"])("keeps fixed %s picture baselines when empty lines have no explicit mark", async kind => {
+  const icon = (height: number) => kind === "drawing"
+    ? asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="304800" cy="' + height * 12700 + '"'))
+    : inlineVmlImage.replace("height:8pt", "height:" + height + "pt");
+  for (const [first, second] of [[5, 24], [24, 5], [5, 12]]) {
+    for (const end of [1, 2]) {
+      const row = paragraph("").replace('w:line="400"', 'w:line="600"')
+        .replace("<w:t></w:t>", icon(first) + "<w:br/>" + icon(second) + "<w:br/>".repeat(end));
+      for (const { canvasDocument, hwpxBuffer } of await paths("body", icon(first), true, row)) {
+        const table = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+        expect(table.rowHeightsPt).toEqual([30 * (2 + end)]);
+        const cell = table.cells[0][0];
+        const boxes = cell.paragraphLayouts?.[0].wrappedLines?.boxes;
+        expect(boxes?.map(b => b.heightPt)).toEqual([first, second, ...Array(end).fill(10)]);
+        const section = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+        const margin = section.match(/<hp:cellMargin\b[^>]* top="(\d+)"/);
+        expect(margin?.[1] ?? "0").toBe(String((24 - Math.max(first, second)) * 100));
+      }
+    }
+  }
+});
