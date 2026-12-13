@@ -2120,6 +2120,11 @@ it.each([
   }
 });
 
+function blankFontSizes(xml: string, header: string) {
+  return Array.from(xml.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t\/>/g), m =>
+    Number(header.match(new RegExp('<hh:charPr id="' + m[1] + '" height="(\\d+)"'))![1]));
+}
+
 it.each([undefined, 14])("sizes the last picture cell line independently of the break (mark size %s)", async size => {
   const end = '<w:r><w:br/></w:r><w:r><w:rPr><w:sz w:val="36"/></w:rPr><w:br/></w:r>';
   const { direct, via, hwpx, word } = await mixedPictureCell("", end, size);
@@ -2136,8 +2141,7 @@ it.each([undefined, 14])("sizes the last picture cell line independently of the 
     const xml = await pkg.file("Contents/section0.xml")!.async("string");
     const header = await pkg.file("Contents/header.xml")!.async("string");
     const cell = xml.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
-    const blanks = Array.from(cell.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t\/>/g), m =>
-      Number(header.match(new RegExp('<hh:charPr id="' + m[1] + '" height="(\\d+)"'))![1]));
+    const blanks = blankFontSizes(cell, header);
     expect(blanks).toEqual([1800, mark * 100]);
   }
 });
@@ -2152,5 +2156,42 @@ it("keeps the picture paragraph's line pitch on earlier text-only pages", async 
     expect(heights).toHaveLength(2);
     expect(heights[0]).toBeCloseTo(11 * pitch, 1);
     expect(heights[1]).toBeCloseTo(7 * pitch + 24 + 10 * 550 / 2048, 1);
+  }
+});
+
+it.each([
+  ["default", 1, 12],
+  ["direct", 2, 18],
+  ["character style", 2, 18],
+] as const)("keeps editable blank lines after a body picture with a %s mark", async (kind, count, pt) => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("입장", "안내"));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const fonts = '<w:rFonts w:ascii="맑은 고딕" w:eastAsia="맑은 고딕"/>';
+  const large = '<w:rPr>' + fonts + '<w:sz w:val="36"/></w:rPr>';
+  const mark = kind === "direct" ? large : kind === "default" ? "" :
+    '<w:rPr><w:rStyle w:val="LargeMark"/></w:rPr>';
+  const blank = '<w:r><w:rPr>' + fonts + '<w:sz w:val="32"/></w:rPr><w:cr/></w:r>';
+  zip.file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr>' + fonts +
+    '<w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>' +
+    '<w:style w:type="character" w:styleId="LargeMark">' + large + '</w:style></w:styles>');
+  zip.file("word/document.xml", xml.replace("</w:pPr>", mark + "</w:pPr>")
+    .replace("</w:p>", blank.repeat(count) + "</w:p>"));
+  const { direct, via, word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g)).toHaveLength(count);
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(1);
+  expect(word.match(/<w:pPr>[\s\S]*?<\/w:pPr>/)![0]).toContain('w:sz w:val="' + 2 * pt + '"');
+  for (const doc of [direct, via]) {
+    const next = doc.pages[0].elements.at(-1)!;
+    expect(next.textRuns![0].text).toBe("Next");
+    const blankHeight = (16 * (count - 1) + pt) * 1.3 * 2724 / 2048;
+    expect(next.bounds.y).toBeCloseTo(30 + 29.295 + blankHeight + 8, 1);
+  }
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const xml = await pkg.file("Contents/section0.xml")!.async("string");
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const blanks = blankFontSizes(xml, header);
+    expect(blanks).toEqual(count === 1 ? [1200] : [1600, 1800]);
+    expect(xml.match(/<hp:pic\b/g)).toHaveLength(1);
   }
 });

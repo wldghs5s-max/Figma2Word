@@ -3024,13 +3024,12 @@ export class DocxCanvasParser {
     if (trailingBreak) {
       // A final empty line uses the paragraph mark, not the preceding glyph.
       if (reflow && style.lineHeightRule === "auto") {
-        const { mark, markSize } = paragraphMark(xml);
-        trailingBreak = emptyWordLineHeight({
-          ...style, ...sheet.fonts.read(mark ?? ""), text: "",
-          fontSizePt: markSize > 0 ? markSize : style.fontSizePt,
-        });
+        const { mark } = paragraphMark(xml);
+        const breakRun = { ...wordRunStyle(mark ?? "", style, sheet), text: "", paragraphMark: true };
+        yield { kind: "break" as const, height: emptyWordLineHeight(breakRun), breakRun };
+      } else {
+        yield { kind: "break" as const, height: trailingBreak };
       }
-      yield { kind: "break" as const, height: trailingBreak };
     }
   }
 
