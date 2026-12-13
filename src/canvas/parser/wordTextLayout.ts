@@ -155,7 +155,9 @@ function runAdvances(run: CanvasTextRun) {
 }
 
 function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof runAdvances>, wide: boolean) {
-  if (/^\p{M}$/u.test(ch)) return 0;
+  if (ch === "\u00ad" || /^\p{M}$/u.test(ch)) return 0;
+  if (ch === "\u2011") ch = "-";
+  if (ch === "\u00a0") ch = " ";
   const em = wide ? (/[가-힣]/u.test(ch) ? widths.hangul : widths.wide)
     : ch === " " && widths.space ? widths.space
     : typeof widths.latin === "number" ? widths.latin : widths.latin?.get(ch) ?? 0.56;
@@ -171,7 +173,7 @@ export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
     for (const ch of run.text) {
       remaining -= ch.length;
       width += !remaining && ch === " " && run.listTabWidthPt ? run.listTabWidthPt : advancePt(ch, run, widths, eastAsian.test(ch));
-      if (trimEnd && !/\s/u.test(ch)) visible = width;
+      if (trimEnd && (ch === "\u00a0" || (ch !== "\u00ad" && !/\s/u.test(ch)))) visible = width;
     }
   }
   return trimEnd ? visible : width;
@@ -768,6 +770,10 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
   const hangulGroup = /[(\[]?[가-힣]+[.,!?:;)\]]*/uy;
   const closing = /[.,!?:;)\]]/u;
   let hangulEnd = 0;
+  // Keep identifiers and labels joined even across style or script changes.
+  const joined = /[\u00a0\u2011]/u.test(text)
+    ? /(?<![\p{L}\p{M}\p{N}])[\p{L}\p{M}\p{N}]+(?:[\u00a0\u2011][\p{L}\p{M}\p{N}]+)+/uy : undefined;
+  let joinedEnd = 0;
   let lastSyllable: { index: number; advance: number; height: number; before: number } | undefined;
   const take = wordRunSlicer(runs);
   function textLine(end: number, height: number, nextEnd = end): TextLine {
@@ -810,14 +816,25 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       emptyHeight = lh;
       continue;
     }
+    const limit = lines.length ? width : firstWidth;
+    if (ch === "\u00ad") {
+      // A discretionary hyphen offers a break only if the printed dash fits.
+      // On a continuous line it adds neither glyph width nor letter spacing.
+      if (used + advancePt("-", run, widths, false) <= limit + 1e-6) inWord = false;
+      continue;
+    }
+    if (joined && index >= joinedEnd) {
+      joined.lastIndex = index;
+      if (joined.test(text)) joinedEnd = joined.lastIndex;
+    }
     const wide = eastAsian.test(ch);
-    const space = /^\s$/u.test(ch);
+    const space = ch !== "\u00a0" && /^\s$/u.test(ch);
     if (!breakHangulWords && index > start && text[index - 1] === " ") {
       hangulGroup.lastIndex = index;
       if (hangulGroup.test(text)) hangulEnd = hangulGroup.lastIndex;
     }
-    const hangul = index < hangulEnd;
-    const word = hangul || (!wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch));
+    const hangul = index >= joinedEnd && index < hangulEnd;
+    const word = index < joinedEnd || hangul || (!wide && !space && /[\p{L}\p{M}\p{N}]/u.test(ch));
     const tab = ch === " " && index + ch.length === runEnd ? run.listTabWidthPt : undefined;
     const advance = tab ?? picture?.widthPt ?? advancePt(ch, run, widths, wide);
     const loss = widths.latin === courierNew && !wide && !picture && !tab && advance > 0
@@ -827,7 +844,6 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       wordWidth = wordHeight = wordRounding = 0;
       precedingHeight = height;
     }
-    const limit = lines.length ? width : firstWidth;
     if (!space && used + advance > limit + 1e-6 && index > start) {
       // Keep a space-delimited Korean word together if it fits the next
       // measure. A longer word still needs syllable breaks to make progress.

@@ -108,7 +108,10 @@ function wordRunXml(
 
   const tab = !!run.listTabWidthPt && run.text.endsWith(" ");
   const lines = (tab ? run.text.slice(0, -1) : run.text).split(/\r\n|\r|\n/);
-  const textParts = lines.map((l) => `<w:t xml:space="preserve">${escapeXml(l)}</w:t>`);
+  const textParts = lines.map(line => line.split(/([\u2011\u00ad])/u).map(part =>
+    part === "\u2011" ? "<w:noBreakHyphen/>" : part === "\u00ad" ? "<w:softHyphen/>" :
+    part || !line ? `<w:t xml:space="preserve">${escapeXml(part)}</w:t>` : ""
+  ).join(""));
   const picture = run.inlinePicture;
   const relationship = picture && imageRelMap.get(picture.imageRef);
   const drawing = picture && relationship ? inlinePictureXml(picture, relationship, nextDrawingId()) : "";

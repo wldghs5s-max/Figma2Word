@@ -197,7 +197,7 @@ function supportsBodyFlow(
       (attrs("vAlign")["w:val"] ?? "top") !== "top") return false;
   // The canvas can contain independent objects and partially decoded stories.
   // Do not mistake those fragments for a complete native body.
-  return !/<wp:anchor\b|<w:(?:pict|object|txbxContent|fldChar|fldSimple|tab|col|altChunk|sym|noBreakHyphen|softHyphen|footnoteReference|endnoteReference|headerReference|footerReference)\b/.test(body)
+  return !/<wp:anchor\b|<w:(?:pict|object|txbxContent|fldChar|fldSimple|tab|col|altChunk|sym|footnoteReference|endnoteReference|headerReference|footerReference)\b/.test(body)
     && !/<w:br\b[^>]*w:type=["'](?:column|page)["']|<a:xfrm\b[^>]*\s(?:rot|flipH|flipV)=/.test(body);
 }
 
@@ -2398,7 +2398,7 @@ export class DocxCanvasParser {
     let firstTab: { run: number; offset: number } | undefined;
 
     for (const rXml of runs) {
-      const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|tab)\b[^>]*>/g;
+      const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|tab|noBreakHyphen|softHyphen)\b[^>]*>/g;
       let text = "";
       let tokenMatch: RegExpExecArray | null;
       let hasContent = false;
@@ -2414,6 +2414,10 @@ export class DocxCanvasParser {
           } else {
             text += unescapeXmlEntities(tokenMatch[1]);
           }
+        } else if (tokenMatch[0].startsWith("<w:noBreakHyphen")) {
+          text += "\u2011";
+        } else if (tokenMatch[0].startsWith("<w:softHyphen")) {
+          text += "\u00ad";
         } else if (tokenMatch[0].startsWith("<w:tab")) {
           firstTab ??= { run: out.length, offset: text.length };
           text += tabSpaces;

@@ -863,3 +863,42 @@ it("does not squeeze Korean text based on an estimated advance", () => {
     expect(lines[0].fitSingleLine).toBeUndefined();
   }
 });
+
+it.each(["Arial", "Calibri", "Courier New", "맑은 고딕"])("measures nonbreaking and optional separators in %s", fontFamily => {
+  const width = (text: string, trim = false) => wordTextWidth([{ text, fontFamily, fontSizePt: 12, letterSpacingPt: .3 }], trim);
+  expect(width("A\u00adB")).toBeCloseTo(width("AB"), 6);
+  expect(width("A\u2011B")).toBeCloseTo(width("A-B"), 6);
+  expect(width("A\u00a0B")).toBeCloseTo(width("A B"), 6);
+  expect(width("A\u00a0", true)).toBeCloseTo(width("A "), 6);
+});
+
+it.each(["AB\u2011CD", "AB\u00a0CD", "한글\u2011라벨", "문서\u00a0ID"])("moves %s together across runs", token => {
+  const run = (text: string) => ({ text, fontFamily: "Arial", fontSizePt: 12 });
+  const prefix = "ABC ";
+  const runs = [run(prefix + token.slice(0, 2)), run(token[2]), run(token.slice(3))];
+  const width = wordTextWidth([run(prefix + token.slice(0, 3))]) + .1;
+  const lines = wordTextLines(runs, Math.max(width, wordTextWidth([run(token)]) + .1), width);
+  expect(lines.map(l => (prefix + token).slice(l.start, l.end))).toEqual([prefix, token]);
+});
+
+it("keeps soft hyphens invisible until a line uses the optional break", () => {
+  const run = (text: string) => ({ text, fontFamily: "Courier New", fontSizePt: 10 });
+  const text = "AB\u00adCDE";
+  const lines = (width: number) => wordTextLines([run(text)], width).map(l => text.slice(l.start, l.end));
+  expect(lines(wordTextWidth([run("ABCDE")]) + .01)).toEqual([text]);
+  expect(lines(wordTextWidth([run("AB-")]) + .01)).toEqual(["AB\u00ad", "CDE"]);
+});
+
+it("round trips the two native Word hyphen elements while keeping their run style", async () => {
+  const body = '<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>one</w:t><w:noBreakHyphen/><w:t>two</w:t>' +
+    '<w:softHyphen/><w:t>three</w:t></w:r></w:p>';
+  const src = new JSZip().file("word/document.xml", "<w:document><w:body>" + body + "</w:body></w:document>");
+  const result = await convert(await src.generateAsync({ type: "nodebuffer" }));
+  const expected = "one\u2011two\u00adthree";
+  expect(result.pages[0].elements[0].textRuns).toMatchObject([{ text: expected, fontWeight: 700 }]);
+  expect(result.section).toContain(expected);
+  const exported = await new DocxCanvasRenderer().renderToBuffer(result.doc);
+  const xml = await (await JSZip.loadAsync(exported)).file("word/document.xml")!.async("string");
+  expect(xml.match(/<w:(?:noBreakHyphen|softHyphen)\/>/g)).toEqual(["<w:noBreakHyphen/>", "<w:softHyphen/>"]);
+  expect((await convert(exported)).section).toContain(expected);
+});
