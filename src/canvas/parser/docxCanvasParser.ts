@@ -642,6 +642,37 @@ interface InlineRow {
   manual?: { leading: number; em: number; text: CanvasElement };
 }
 
+/** Splitting a fixed paragraph into boxes can move the ruler by its
+ * first-line indent. Share it only when every line fits the same pitch. */
+function linkFixedTabRows(rows: InlineRow[], box: ReturnType<typeof wordTextBox>, height: number) {
+  if (rows.length < 2 || box.followingWidth !== box.width) return;
+  let size = 0, picture = 0;
+  for (const row of rows) {
+    if (row.index || row.height !== height || !row.elements.some(e => e.type === "text")) return;
+    for (const part of row.elements) {
+      if (!part.inlineRow && row.elements.length !== 1) return;
+      if (part.type === "image") picture = Math.max(picture, part.bounds.height);
+      for (const run of part.textRuns ?? []) {
+        const em = run.fontSizePt ?? 10;
+        if (size && size !== em) return;
+        size = em;
+      }
+    }
+  }
+  if (!picture || picture > size || size > height * 0.8) return;
+  const first = rows[0].elements[0];
+  first.paragraphIndent = box.paragraphIndent;
+  for (const [i, row] of rows.entries()) {
+    for (const [j, part] of row.elements.entries()) {
+      part.inlineRow = {
+        id: first.id, leftPt: box.x, widthPt: box.width, align: part.inlineRow?.align ?? part.paragraphAlign,
+        hardBreakBefore: (i > 0 && j === 0) || undefined,
+        firstLineLeadingPt: part.inlineRow?.firstLineLeadingPt ?? part.firstLineLeadingPt,
+      };
+    }
+  }
+}
+
 /** A wrapped text row continues its hard line. Keep separate boxes if a
  * line is missing or a drawing itself wraps and needs its own spacing. */
 function linkManualRows(rows: InlineRow[], nextId: () => string) {
@@ -1712,7 +1743,8 @@ export class DocxCanvasParser {
           const pending: InlineRow[] | undefined =
             fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
           if (!pending) kept = undefined;
-          let indent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
+          const initialIndent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
+          let indent = initialIndent;
           const tabTokens = pending && pStr.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
@@ -1789,6 +1821,9 @@ export class DocxCanvasParser {
             if (splitLines && pStyle.lineHeightRule === "auto" &&
                 (!pending.some(r => r.emptyRun) || (!pStyle.keepNext && wordTextHeight(pending) <= available))) {
               linkManualRows(pending, nextPartId);
+            } else if (splitLines && tabTokens?.size && pStyle.lineHeightRule === "exact" && pStyle.lineHeightPt &&
+                !pStyle.keepNext && !listLabel && wordTextHeight(pending) <= available) {
+              linkFixedTabRows(pending, wordTextBox(spec.margin.left, contentW, initialIndent), pStyle.lineHeightPt);
             }
             for (const { first, end } of wordLinePages(pending, available, lineHeights(pageStart), pStyle.widowControl ?? true)) {
               if (first > 0) flushPage(true);

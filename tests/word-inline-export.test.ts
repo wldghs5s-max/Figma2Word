@@ -1240,6 +1240,43 @@ it.each([
   }
 });
 
+it.each([
+  ["\tXYZ\nAB\t", "", 8],
+  ["AB\t", "\n\tXYZ", 8],
+  ["\tXYZ\nAB\t", "\n\tXYZ", 8],
+  ["AB\t", "\n\tXYZ", 20],
+] as const)("keeps a fixed-height picture paragraph editable across %s / %s with a %ipt image", async (before, after, height) => {
+  const zip = await JSZip.loadAsync(await manualPictureReport(before, after));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace('w:line="240" w:lineRule="auto"', 'w:line="400" w:lineRule="exact"')
+    .replaceAll('cy="304800"', 'cy="' + height * 12700 + '"')
+    .replace("<w:pPr>", '<w:pPr><w:ind w:left="240" w:firstLine="120"/><w:tabs><w:tab w:val="right" w:pos="2000"/></w:tabs>')
+    .replaceAll("\t", "</w:t><w:tab/><w:t>"));
+  const { word, via, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const lines = (before + "#" + after).split("\n");
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(1);
+  expect(word.match(/<w:tab\/>/g)).toHaveLength(lines.length);
+  if (height === 20) {
+    // The tall picture and the text-only line need different leading.
+    expect(word.match(/<w:txbxContent>/g)).toHaveLength(3);
+    return;
+  }
+  expect(word.match(/<w:br\b/g)).toHaveLength(lines.length - 1);
+  expect(word.match(/<w:tabs>/g)).toHaveLength(1);
+  const [box, next] = via.pages[0].elements;
+  expect(box.bounds.height).toBe(20 * lines.length);
+  expect(next.bounds.y).toBe(box.bounds.y + box.bounds.height + 8); // 160 twips after the paragraph.
+  const widths = await Promise.all(hwpx.map(async buffer => {
+    const section = await (await JSZip.loadAsync(buffer)).file("Contents/section0.xml")!.async("string");
+    const first = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+    expect(first.match(/<hp:p\b/g)).toHaveLength(lines.length);
+    expect(first.match(/<hp:pic\b/g)).toHaveLength(1);
+    return Array.from(first.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+  }));
+  expect(widths[0]).toHaveLength(lines.length);
+  expect(widths[1]).toEqual(widths[0]);
+});
+
 it("retains a Korean wrapping override when the first manual line has only Latin letters", async () => {
   const zip = await JSZip.loadAsync(await manualPictureReport("First ", " End\n본인 확인"));
   const xml = await zip.file("word/document.xml")!.async("string");
