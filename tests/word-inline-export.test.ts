@@ -1969,6 +1969,81 @@ it.each(["header", "footer"])("keeps each fixed tab ruler with its own manual br
   }
 });
 
+async function multilineBeforePicture(align: string, width: number, tail: boolean, count: number) {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const source = await zip.file("word/document.xml")!.async("string");
+  const image = source.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="165100"').replaceAll('cy="152400"', 'cy="419100"');
+  const lines = ["Longer", "Two", "OK", "More"].slice(0, count - 1).concat("AB");
+  const props = '<w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>';
+  const p = '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/><w:jc w:val="' + align + '"/></w:pPr>' +
+    '<w:r>' + props + '<w:t>' + lines.join("</w:t><w:br/><w:t>") + '</w:t></w:r><w:r>' + image + '</w:r>' +
+    (tail ? '<w:r>' + props + '<w:t>XYZ</w:t></w:r>' : "") + '</w:p>';
+  zip.file("word/document.xml", source.replace(/<w:body>[\s\S]*?<w:sectPr>/,
+    "<w:body>" + p + "<w:p><w:r><w:t>Next</w:t></w:r></w:p><w:sectPr>")
+    .replace('w:w="8400"', 'w:w="' + (width + 60) * 20 + '"'));
+  return { lines, ...await roundtrip(await zip.generateAsync({ type: "nodebuffer" })) };
+}
+
+it.each([
+  ["left", 43, true, 2, 42], ["center", 260, true, 3, 150.5], ["right", 60, true, 5, 59],
+  ["center", 40, false, 2, 49.5], ["right", 40, false, 4, 57], ["both", 43, true, 2, 42],
+] as const)("aligns only the last of the lines before a picture (%s, %ipt, tail=%s, %i lines)", async (
+  align, width, tail, count, pictureX
+) => {
+  const { lines, direct, via, word, hwpx } = await multilineBeforePicture(align, width, tail, count);
+  const joined = lines.join("\n");
+  expect(direct.pages[0].elements[0].textRuns?.map(r => r.text)).toEqual([joined]);
+  for (const doc of [direct, via]) {
+    const elements = doc.pages[0].elements;
+    const picture = elements.find(e => e.type === "image")!;
+    const label = elements.find(e => e.textRuns?.map(r => r.text).join("") === joined)!;
+    expect(picture.bounds.x).toBe(pictureX);
+    expect(picture.bounds.y).toBe(30 + 20 * (count - 1));
+    expect(label.bounds).toEqual({ x: 30, y: 30, width, height: 20 * count + 23 });
+    expect(label.firstLineLeadingPt).toBe(8);
+    expect(elements.at(-1)!.bounds.y).toBe(30 + 20 * count + 23);
+  }
+  // The gap and right indent apply to the last line only, inside one editable shape.
+  const box = word.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g)!.find(x => x.includes("Longer"))!;
+  expect(box.match(/<w:p>/g)).toHaveLength(2);
+  expect(box.match(/<w:br\b/g) ?? []).toHaveLength(count - 2);
+  expect(box).toContain('w:before="460"');
+  expect(box).toContain('w:right="' + (tail ? 31 : 13) * 20 + '"');
+  for (const bytes of hwpx) {
+    const hp = await JSZip.loadAsync(bytes);
+    const section = await hp.file("Contents/section0.xml")!.async("string");
+    const header = await hp.file("Contents/header.xml")!.async("string");
+    const text = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!.find(x => x.includes("Longer"))!;
+    const formats = [...text.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(([, id]) =>
+      header.match(new RegExp('<hh:paraPr id="' + id + '"[^>]*>[\\s\\S]*?</hh:paraPr>'))![0]);
+    expect(formats).toHaveLength(count);
+    for (const [i, f] of formats.entries()) {
+      expect(f).toContain('lineSpacing type="FIXED" value="4000"');
+      expect(f).toContain('prev value="' + (i === count - 1 ? 4600 : 0) + '"');
+      expect(f).toContain('right value="' + (i === count - 1 ? (tail ? 6200 : 2600) : 0) + '"');
+    }
+  }
+});
+
+it("updates the last-line spacing after the user edits a label before a picture", async () => {
+  const { direct } = await multilineBeforePicture("center", 260, true, 2);
+  const label = direct.pages[0].elements[0].textRuns![0];
+  const writer = new DocxCanvasRenderer();
+  for (const text of ["Title\nRef", "Single"]) {
+    label.text = text;
+    const output = await writer.renderToBuffer(direct);
+    const xml = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+    const content = xml.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/)![0];
+    expect(content.match(/<w:p>/g)).toHaveLength(text.includes("\n") ? 2 : 1);
+    expect(content.includes('w:before="460"')).toBe(text.includes("\n"));
+    expect(content.includes('w:right="620"')).toBe(text.includes("\n"));
+    expect(label.text).toBe(text);
+    const result = await new CanvasPipeline().convertDocxToHwpx(output);
+    expect(result.canvasDocument.pages[0].elements[0].textRuns!.map(r => r.text).join("")).toBe(text);
+  }
+});
+
 it.each([
   ["left", 50, 42, true, 2],
   ["center", 260, 150.5, true, 2],

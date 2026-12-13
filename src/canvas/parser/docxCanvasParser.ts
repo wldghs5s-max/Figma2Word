@@ -675,7 +675,7 @@ function objectRows(parts: CanvasElement[], width: number, firstWidth: number) {
 interface InlineLayout {
   tabTokens?: Set<CanvasTextRun>;
   separatePictures?: boolean;
-  suffixHeightLimit?: number;
+  groupHeightLimit?: number;
   id?: string;
   indent?: CanvasParagraphIndent;
   reflow: boolean;
@@ -861,6 +861,46 @@ function setPageSpacing(rows: InlineRow[], first: number, end: number) {
   }
 }
 
+/** Only the last line of a multiline label shares the picture baseline.
+ * Measure the entire group before changing any object or moving to a new page. */
+function picturePrefixRow(
+  parts: CanvasElement[], left: number, width: number, style: PartialParagraphStyle, limit: number
+): InlineRow | undefined {
+  const pitch = style.lineHeightPt;
+  if (!pitch || style.lineHeightRule !== "exact" || (parts.length !== 2 && parts.length !== 3)) return;
+  const [prefix, picture, suffix] = parts;
+  if (prefix.type !== "text" || prefix.textRuns?.length !== 1 || picture.type !== "image" ||
+      !picture.imageRef || picture.rotation || picture.bounds.height <= pitch) return;
+  const run = prefix.textRuns[0];
+  const lines = run.text.split(/\r\n?|\n/);
+  if (lines.length < 2 || (suffix && (!suffix.textRuns?.length || suffix.bounds.height !== pitch ||
+      suffix.textRuns.some(r => /[\r\n]/.test(r.text) || r.fontSizePt !== run.fontSizePt)))) return;
+  const beforePt = picture.bounds.height - Math.min(pitch, run.fontSizePt ?? 10);
+  const height = lines.length * pitch + beforePt;
+  if (height > limit + 1e-6) return;
+  const suffixWidth = suffix?.textRuns ? wordTextWidth(suffix.textRuns) : 0;
+  const rightPt = picture.bounds.width + suffixWidth;
+  const widths = lines.map(text => wordTextWidth([{ ...run, text }]));
+  const lastWidth = widths[widths.length - 1];
+  if (widths.some(w => !w || w > width + 1e-6) || lastWidth + rightPt > width + 1e-6) return;
+
+  prefix.bounds.width = lastWidth;
+  prefix.bounds.height = pitch;
+  if (suffix) suffix.bounds.width = suffixWidth;
+  layoutInlineRow(parts, left, width, style, undefined, false, true);
+  const offset = (lines.length - 1) * pitch;
+  picture.bounds.y += offset;
+  prefix.bounds = { x: left, y: 0, width, height };
+  prefix.firstLineLeadingPt = wordFirstLineLeading([run], lines[0].length);
+  prefix.paragraphAlign = style.align ?? "left";
+  if (suffix) {
+    suffix.bounds.y += offset;
+    suffix.firstLineLeadingPt = prefix.firstLineLeadingPt;
+  }
+  run.pictureOnLastLine = { rightPt, beforePt };
+  return { elements: parts, height };
+}
+
 /** A standalone multiline run after a tall picture can stay in one text box.
  * Only the first line needs to reserve space for the preceding objects. */
 function pictureSuffixMetrics(parts: CanvasElement[], width: number, pitch?: number, heightLimit?: number) {
@@ -892,7 +932,7 @@ function* measureInlineRows(
     if (layout.emptyHeight) yield { elements: [], height: layout.emptyHeight };
     return;
   }
-  const suffixMetrics = layout.suffixHeightLimit && pictureSuffixMetrics(parts, width, style.lineHeightPt, layout.suffixHeightLimit);
+  const suffixMetrics = layout.groupHeightLimit && pictureSuffixMetrics(parts, width, style.lineHeightPt, layout.groupHeightLimit);
   if (suffixMetrics) {
     // Align the mixed row using only the text before the break. The rest
     // of the box uses the paragraph width and starts one line lower.
@@ -1863,9 +1903,9 @@ export class DocxCanvasParser {
           let indent = initialIndent;
           const tabTokens = pending && pStr.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
           // The image and its text must fit together on a single page.
-          const suffixHeightLimit = groupedText ? Math.max(bodyArea().bottom - flowCursorY - before,
+          const groupHeightLimit = groupedText ? Math.max(bodyArea().bottom - flowCursorY - before,
             currentElements.length ? nextHeight() : 0) : undefined;
-          const layout = { manual: splitLines, reflow: !!pending, separatePictures, tabTokens, suffixHeightLimit };
+          const layout = { manual: splitLines, reflow: !!pending, separatePictures, tabTokens, groupHeightLimit };
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
               element.bounds.y += flowCursorY + before;
@@ -1876,6 +1916,10 @@ export class DocxCanvasParser {
             before = 0;
             placedInline = true;
           };
+          const placeRow = (line: InlineRow) => {
+            if (ensureVerticalSpace(before + line.height)) before = 0;
+            appendRow(line.elements, line.height);
+          };
           const finishRow = (emptyHeight = 0, breakRun?: CanvasTextRun) => {
             const rows = measureInlineRows(row, spec.margin.left, contentW, pStyle, {
               ...layout, id: hasInlineVml || separatePictures ? undefined : row[0]?.id, indent, emptyHeight,
@@ -1885,10 +1929,7 @@ export class DocxCanvasParser {
                 pending.push({ ...line, emptyRun: { ...breakRun, text: "", listTabWidthPt: undefined },
                   baseIndent: wordTextBox(spec.margin.left, contentW, indent).paragraphIndent });
               } else if (pending) pending.push(line);
-              else {
-                if (ensureVerticalSpace(before + line.height)) before = 0;
-                appendRow(line.elements, line.height);
-              }
+              else placeRow(line);
             }
             indent = continuedIndent(indent);
             row = [];
@@ -1897,24 +1938,28 @@ export class DocxCanvasParser {
           const addInline = (element: CanvasElement) => {
             // A multiline box can be wider than the text sharing the picture line.
             if (!pending && rowWidth + element.bounds.width > contentW &&
-                !(suffixHeightLimit && pictureSuffixMetrics([...row, element], contentW, pStyle.lineHeightPt, suffixHeightLimit))) finishRow();
+                !(groupHeightLimit && pictureSuffixMetrics([...row, element], contentW, pStyle.lineHeightPt, groupHeightLimit))) finishRow();
             row.push(element);
             rowWidth += element.bounds.width;
           };
+          // The last line may fit even when the entire label plus picture
+          // would exceed the width. Defer the split until the tail is known.
+          const group: CanvasElement[] | undefined = groupedText && pStyle.lineHeightRule === "exact" ? [] : undefined;
+          const collect = group ? (element: CanvasElement) => group.push(element) : addInline;
           const label = segIdx === 0 ? listLabel : undefined;
           for (const part of this.inlineParts(pStr, pStyle, styleSheet, label, contentW, layout, indent?.firstLinePt)) {
             if (part.kind === "break") {
               finishRow(part.height, part.breakRun);
             } else if (part.kind === "text") {
               part.element.id = nextPartId();
-              addInline(part.element);
+              collect(part.element);
             } else if (part.kind === "drawing") {
               const elements = this.parseDrawingElements(
                 part.xml, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet, part.inlinePictureStyle
               );
               for (const element of elements) {
                 element.id = nextPartId();
-                if (part.xml.includes("<wp:inline")) addInline(element);
+                if (part.xml.includes("<wp:inline")) collect(element);
                 else {
                   nextFlowZ++;
                   currentElements.push(element);
@@ -1934,7 +1979,12 @@ export class DocxCanvasParser {
               }
             }
           }
-          finishRow();
+          const prefixRow = group && groupHeightLimit && picturePrefixRow(group, spec.margin.left, contentW, pStyle, groupHeightLimit);
+          if (prefixRow) placeRow(prefixRow);
+          else {
+            group?.forEach(addInline);
+            finishRow();
+          }
           if (pending?.length) {
             if (ensureVerticalSpace(before + wordMinimumHeight(pending, nextHeight(), pStyle))) before = 0;
             const available = bodyArea().bottom - flowCursorY - before;
@@ -2866,13 +2916,14 @@ export class DocxCanvasParser {
       const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
       const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
-      const layout = { manual: splitLines, reflow, separatePictures, tabTokens, suffixHeightLimit: groupedText ? size.height : undefined };
+      const layout = { manual: splitLines, reflow, separatePictures, tabTokens, groupHeightLimit: groupedText ? size.height : undefined };
       const fixedRows: InlineRow[] | undefined = splitLines && tabTokens && !label && !anchored &&
         !separatePictures && style.lineHeightRule === "exact" ? [] : undefined;
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
-        const rows = [...measureInlineRows(row, margin.left, width, style, {
+        const prefixRow = groupedText && picturePrefixRow(row, margin.left, width, style, size.height);
+        const rows = prefixRow ? [prefixRow] : [...measureInlineRows(row, margin.left, width, style, {
           ...layout, id: separatePictures ? undefined : `${kind}_${i}_${line++}`, indent, emptyHeight,
         })];
         setPageSpacing(rows, 0, rows.length);

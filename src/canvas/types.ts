@@ -223,6 +223,8 @@ export interface CanvasTextRun {
   paragraphMark?: boolean;
   /** A real Word shape paragraph ends here. The separator is a newline, or empty at the end of the box. */
   shapeParagraphEnd?: CanvasCellParagraph & { wordWrap?: boolean };
+  /** An independent picture shares only the final line of this multiline run. */
+  pictureOnLastLine?: { rightPt: number; beforePt: number };
   /** A trailing space represents a measured Word tab, including list labels. */
   listTabWidthPt?: number;
   /** Explicit tab position relative to the start of following lines, in points. */

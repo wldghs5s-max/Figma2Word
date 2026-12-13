@@ -1435,7 +1435,7 @@ ${paraPrEntries}
       const wrappedLeading = fixedLine ? undefined : wrappedPictureLeading(elem.textRuns, elem.firstLineLeadingPt, spacingRun);
       const measuredAuto = spacingRun?.lineHeightRule === "auto" && elem.autoLineSpacingPct !== undefined;
       const padding = (elem.innerPaddingPt?.left ?? 0) + (elem.innerPaddingPt?.right ?? 0);
-      const paragraphs = wordShapeParagraphs(elem.textRuns);
+      const paragraphs = wordShapeParagraphs(elem.textRuns, elem.paragraphAlign);
       let parasXml: string[];
       if (paragraphs) {
         parasXml = [];
