@@ -115,3 +115,25 @@ it("filters unselected direct frames alongside canvases in the web input", () =>
   expect(filtered.children?.[0].children).toEqual([short]);
   expect(document.children).toEqual([sheet, loose]);
 });
+
+const nested = { ...first, children: [{ ...short, id: "nested", type: "GROUP", children: first.children }] };
+
+it.each([true, false])("keeps the selected ancestor in its response position (child first = %s)", childFirst => {
+  const child = { document: label("2:2", 500) };
+  const parent = { document: nested };
+  const sibling = label("8:1", 0);
+  const entries = childFirst
+    ? { "2:2": child, "8:1": sibling, alias: parent }
+    : { alias: parent, "8:1": sibling, "2:2": child };
+  const result = new FigmaCanvasParser({ selectedFrameIds: ["alias", "8:1", "2:2"] }).parse({ nodes: entries });
+  expect(result.pages.map(p => p.frameId)).toEqual(childFirst ? ["8:1", "2:1"] : ["2:1", "8:1"]);
+  expect(result.title).toBe(childFirst ? sibling.name : nested.name);
+  expect(result.pages.flatMap(p => p.elements).filter(e => e.id === "2:2")).toHaveLength(1);
+});
+
+it("preserves independent node exports and an explicitly selected child without a selected parent", () => {
+  const input = { nodes: { "2:2": label("2:2", 500), "2:1": nested } };
+  expect(new FigmaCanvasParser().parse(input).pages.map(p => p.frameId)).toEqual(["2:2", "2:1"]);
+  const child = new FigmaCanvasParser({ selectedFrameIds: ["2:2"] }).parse(input);
+  expect(child.pages.map(p => p.frameId)).toEqual(["2:2"]);
+});

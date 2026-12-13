@@ -620,9 +620,9 @@ export class FigmaCanvasParser {
       this.imageMap = { ...input.imageMap, ...this.imageOverrides };
     }
 
-    const roots: FigmaNode[] = [];
+    let roots: FigmaNode[] = [];
     const selected = this.selectedFrameIds;
-    const seen = new Set<string>();
+    const rootIds = new Set<string>();
     const addRoot = (root: FigmaNode, key?: string) => {
       if (!selected) {
         roots.push(root);
@@ -634,8 +634,8 @@ export class FigmaCanvasParser {
       const visit = (node: FigmaNode) => {
         if (node.visible === false) return;
         if (selected.has(node.id) || (node === root && key !== undefined && selected.has(key))) {
-          if (!seen.has(node.id)) {
-            seen.add(node.id);
+          if (!rootIds.has(node.id)) {
+            rootIds.add(node.id);
             matches.push(node);
           }
           return;
@@ -679,6 +679,17 @@ export class FigmaCanvasParser {
           continue;
         }
         addRoot(node, key);
+      }
+      // A nodes response can also include a separate copy of a descendant.
+      // Resolve overlaps after collecting all entries so a later parent wins
+      // without moving it ahead of unrelated choices.
+      if (selected && roots.length > 1) {
+        const excludeChild = (child: FigmaNode) => {
+          rootIds.delete(child.id);
+          child.children?.forEach(excludeChild);
+        };
+        for (const root of roots) root.children?.forEach(excludeChild);
+        roots = roots.filter(root => rootIds.has(root.id));
       }
       if (invalid) warnings.push(`Skipped ${invalid} invalid Figma nodes.`);
     } else {
