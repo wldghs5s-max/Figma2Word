@@ -1968,3 +1968,41 @@ it.each(["header", "footer"])("keeps each fixed tab ruler with its own manual br
     expect(widths).toEqual([6400, 6400, 6400, 6400]);
   }
 });
+
+it.each([
+  ["left", 50, 42, true, 2],
+  ["center", 260, 150.5, true, 2],
+  ["right", 260, 259, true, 2],
+  ["center", 40, 34.5, false, 2],
+  ["right", 60, 59, true, 3],
+  ["left", 40, 30, false, 5],
+] as const)("keeps manual breaks after a tall picture in one %s-aligned %spt box", async (align, width, pictureX, prefix, count) => {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const source = await zip.file("word/document.xml")!.async("string");
+  const image = source.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="165100"').replaceAll('cy="152400"', 'cy="266700"');
+  const lines = ["XYZ", "OK", "More", "Longer", "End"].slice(0, count);
+  const props = '<w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>';
+  const p = '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/><w:jc w:val="' + align + '"/></w:pPr>' +
+    (prefix ? '<w:r>' + props + '<w:t>AB</w:t></w:r>' : "") + '<w:r>' + image + '</w:r>' +
+    '<w:r>' + props + '<w:t>' + lines.join("</w:t><w:br/><w:t>") + '</w:t></w:r></w:p>';
+  zip.file("word/document.xml", source.replace(/<w:body>[\s\S]*?<w:sectPr>/,
+    "<w:body>" + p + "<w:p><w:r><w:t>Next</w:t></w:r></w:p><w:sectPr>")
+    .replace('w:w="8400"', 'w:w="' + (width + 60) * 20 + '"'));
+  const { direct, via, word } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  // Only the first line starts after the optional 12pt prefix and 13pt picture.
+  const start = (prefix ? 12 : 0) + 13;
+  for (const doc of [direct, via]) {
+    const elements = doc.pages[0].elements;
+    const picture = elements.find(e => e.type === "image")!;
+    const suffix = elements.find(e => e.textRuns?.[0].text === lines.join("\n"))!;
+    expect(picture.bounds.x).toBe(pictureX);
+    expect(picture.inlineRow).toBeUndefined();
+    expect(suffix.paragraphIndent?.firstLinePt).toBe(start);
+    expect(suffix.bounds.y).toBe(41);
+    expect(suffix.bounds.height).toBe(20 * count);
+    expect(elements.at(-1)!.bounds.y).toBe(41 + 20 * count);
+  }
+  expect(word.match(/<w:br\b/g)).toHaveLength(count - 1);
+  expect(word).toContain('w:firstLine="' + start * 20 + '"');
+});
