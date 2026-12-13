@@ -546,3 +546,78 @@ it.each([
     }
   }
 });
+
+type LinkedLabel = { sizes: number[]; links?: number[]; canSplit?: boolean };
+
+async function checkLinkedRows(capacity: number, counts: number[], labels: LinkedLabel[], lengths: number[][]) {
+  const total = counts.reduce((a, b) => a + b, 0);
+  const text = (col: number, i: number) => (col ? "B" : "A") + i;
+  const content = labels.map(({ sizes, links, canSplit }, col) => {
+    let n = 0;
+    return sizes.map((size, i) => {
+      const lines = Array.from({ length: size }, () => text(col, n++));
+      const props = (links?.includes(i) ? "<w:keepNext/>" : "") +
+        (canSplit ? '<w:widowControl w:val="0"/>' : "<w:keepLines/>");
+      return paragraph(run(lines.join("</w:t><w:br/><w:t>")), props);
+    }).join("");
+  });
+  const rows = Array.from({ length: total }, (_, i) =>
+    '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr>' +
+    content.map(label => "<w:tc><w:tcPr>" + (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') +
+      "</w:tcPr>" + (i ? "<w:p/>" : label) + "</w:tc>").join("") +
+    "<w:tc>" + paragraph(run("Row" + i)) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, labels.length + 1, capacity * 20)) {
+    expect(tables.map(t => t.rowCount)).toEqual(counts);
+    expect(xml.match(/Row\d+/g)).toEqual(Array.from({ length: total }, (_, i) => "Row" + i));
+    labels.forEach(({ sizes }, col) => {
+      const expected = Array.from({ length: sizes.reduce((a, b) => a + b, 0) }, (_, i) => text(col, i));
+      expect(xml.match(col ? /B\d+/g : /A\d+/g)).toEqual(expected);
+      let first = 0;
+      tables.forEach((t, page) => {
+        const cell = t.cells[0][col];
+        const end = first + lengths[col][page];
+        expect(cell.rowSpan ?? 1).toBe(counts[page]);
+        expect(cell.heightPt).toBe(counts[page] * 20);
+        expect(cell.textRuns.map(r => r.text).join("").split("\n")).toEqual(expected.slice(first, end));
+        first = end;
+      });
+      expect(first).toBe(expected.length);
+    });
+  }
+}
+
+it.each([
+  { sizes: [1, 2, 3], links: [0], counts: [4, 3], lines: [3, 3] },
+  { sizes: [3, 2, 2], links: [1], counts: [3, 4], lines: [3, 4] },
+  { sizes: [3, 2, 2], links: [], counts: [5, 2], lines: [5, 2] },
+  { sizes: [3, 2, 2], links: [0, 1], counts: [5, 2], lines: [5, 2] },
+  { sizes: [3, 1, 4, 1, 4], links: [1, 3], counts: [3, 5, 5], lines: [3, 5, 5] },
+])("respects links $links within fixed labels $sizes", async ({ sizes, links, counts, lines }) => {
+  await checkLinkedRows(5, counts, [{ sizes, links }], [lines]);
+});
+
+it("keeps a linked group intact when line-level recovery would split its first paragraph", async () => {
+  await checkLinkedRows(5, [4, 4], [{ sizes: [4, 3, 1], links: [1], canSplit: true }], [[4, 4]]);
+});
+
+it.each([
+  { right: 14, links: [8, 9], counts: [9, 6], lines: [8, 6] },
+  { right: 15, links: [8, 9], counts: [6, 9], lines: [6, 9] },
+  { right: 15, links: Array.from({ length: 10 }, (_, i) => i), counts: [9, 6], lines: [9, 6] },
+])("checks the available space for $right linked labels alongside another merge ($counts)", async ({
+  right, links, counts, lines,
+}) => {
+  await checkLinkedRows(10, counts, [
+    { sizes: [3, 3, 3, 3, 3] }, { sizes: Array.from({ length: right }, () => 1), links },
+  ], [counts, lines]);
+});
+
+it("accounts for space spent deferring a linked group before choosing the next shared cut", async () => {
+  await checkLinkedRows(5, [4, 3, 5], [
+    { sizes: [4, 3, 2, 3] }, { sizes: Array.from({ length: 11 }, () => 1), links: [3, 7] },
+  ], [[4, 3, 5], [3, 3, 5]]);
+});
+
+it("retains the row cuts for an unprotected link that fits without clipping", async () => {
+  await checkLinkedRows(5, [5, 2], [{ sizes: [3, 2, 2], links: [1], canSplit: true }], [[5, 2]]);
+});

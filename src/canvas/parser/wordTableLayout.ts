@@ -163,12 +163,15 @@ function cellFragment(
   const visible: MeasuredCellParagraph[] = [];
   let used = 0;
   let widow = false;
+  let splitKeep = false;
   while (paragraph < parts.length) {
     const source = parts[paragraph];
     // Move the whole group only if a fresh sheet can hold it. Otherwise
     // use the existing paragraph and line cuts to guarantee progress.
-    if (!line && source.keepHeightPt && (visible.length || !forceFirst) && options?.nextRoom &&
-        used + source.keepHeightPt > room + fitTolerancePt && source.keepHeightPt <= options.nextRoom() + fitTolerancePt) break;
+    const group = !line && source.keepHeightPt && used + source.keepHeightPt > room + fitTolerancePt
+      ? source.keepHeightPt : 0;
+    if (group && (visible.length || !forceFirst) && options?.nextRoom &&
+        group <= options.nextRoom() + fitTolerancePt) break;
     // Preserve intact paragraphs unless the selected fixed cells would
     // overflow. A continuation can always use its remaining lines.
     const limit = options?.fillFixed && !source.keepLines ? room - used : page;
@@ -176,6 +179,7 @@ function cellFragment(
     const selection = split ? source.takeLines?.(line, room - used) : undefined;
     const part = selection?.part ?? source;
     if ((visible.length || !forceFirst) && (selection?.orphan || used + part.heightPt > room + fitTolerancePt)) break;
+    if (group && group <= page + fitTolerancePt) splitKeep = true;
     visible.push(part);
     used += part.heightPt;
     line = selection?.nextLine ?? 0;
@@ -185,7 +189,7 @@ function cellFragment(
     }
     paragraph++;
   }
-  return { visible, used, widow, next: { paragraph, line }, more: paragraph < parts.length };
+  return { visible, used, widow, splitKeep, next: { paragraph, line }, more: paragraph < parts.length };
 }
 
 function applyFragment(copy: CanvasTableCell, cursor: CellCursor | undefined, fragment: ReturnType<typeof cellFragment>) {
@@ -256,6 +260,7 @@ interface MergePiece {
   room: number;
   more: boolean;
   splitLine: boolean;
+  splitKeep: boolean;
   used: number;
   overfull: boolean;
   widow: boolean;
@@ -282,6 +287,7 @@ function fitFixedLines(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
     // Keep a complete fit as the fallback if there is no shared row cut
     // that also avoids leaving a single final line on the next sheet.
     pieces[i].widow = fragment.widow;
+    pieces[i].splitKeep = fragment.splitKeep;
     cell.verticalAlign = source.verticalAlign;
     applyFragment(cell, start, fragment);
     cell.heightPt = height;
@@ -295,6 +301,7 @@ function fitMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[
   if (pieces.length < 2) return;
   if (pieces.some(p => p.overfull)) return fitFixedLines(parts, pieces);
   if (pieces.some(p => p.splitLine) || !parts.some(p => p.keepHeightPt)) return;
+  const largest = pieces.reduce((max, p) => Math.max(max, p.room), 0);
   const earliest = new Array<number>(pieces.length);
   let first = parts.length;
   for (let i = pieces.length - 1; i >= 0; i--) {
@@ -307,17 +314,24 @@ function fitMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[
   if (first) return;
   for (const [i, { cell, source, room }] of pieces.entries()) {
     let free = room;
+    pieces[i].splitKeep = false;
     const start = first;
     while (first < parts.length) {
       const { keepHeightPt, heightPt } = parts[first];
       if (heightPt > free + fitTolerancePt) break;
       const next = pieces[i + 1];
-      if (keepHeightPt && keepHeightPt > free + fitTolerancePt && next &&
-          first >= earliest[i + 1] && keepHeightPt <= next.room + fitTolerancePt) break;
+      if (keepHeightPt && keepHeightPt > free + fitTolerancePt && next) {
+        if (first >= earliest[i + 1] && keepHeightPt <= next.room + fitTolerancePt) break;
+        // A plain keepNext can move text within the available slots.
+        // Only a protected group justifies moving other columns when
+        // all content already fits the original row cuts.
+        if (parts[first].keepLines && keepHeightPt <= largest + fitTolerancePt) pieces[i].splitKeep = true;
+      }
       free -= heightPt;
       first++;
     }
     const height = cell.heightPt;
+    pieces[i].used = room - free;
     if (first === start) blankContinuation(cell);
     else Object.assign(cell, wordCellContent(parts.slice(start, first)));
     cell.verticalAlign = start ? "top" : source.verticalAlign;
@@ -327,7 +341,7 @@ function fitMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[
 
 function measure(table: WordTableSource, start: number, end: number, repeat: number,
   consumed: ReadonlyMap<CanvasTableCell, CellCursor>, page: number, continued?: CanvasTableCell[], slice?: RowSlice,
-  headingRows?: RepeatedHeader, tracked?: ReadonlySet<CanvasTableCell>) {
+  headingRows?: RepeatedHeader, tracked?: ReadonlySet<CanvasTableCell>, keepRooms?: ReadonlyMap<CanvasTableCell, number>) {
   let pieces: MergePiece[] | undefined;
   const split: { source: CanvasTableCell; copy: CanvasTableCell; more: boolean }[] = [];
   const nextMerged = new Map<CanvasTableCell, CellCursor>();
@@ -409,10 +423,11 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     }
     // A trial cannot predict the final row cuts, repeated headings or
     // the other column's height. Repack only the selected rectangles.
-    const fragment = cellFragment(paragraphs, cursor, room, capacity, !more);
+    const fragment = cellFragment(paragraphs, cursor, room, capacity, !more,
+      keepRooms && { nextRoom: () => keepRooms.get(source) ?? 0 });
     if (tracked?.has(source)) {
       (pieces ??= []).push({ source, cell: copy, room: available, used: fragment.used, more: more || fragment.more,
-        splitLine: !!cursor?.line || !!fragment.next.line, widow: fragment.widow,
+        splitLine: !!cursor?.line || !!fragment.next.line, splitKeep: fragment.splitKeep, widow: fragment.widow,
         overfull: fragment.used > available + fitTolerancePt &&
           heights.slice(copy.row, stop).every((_, i) => fixed(copy.row + i)) });
     }
@@ -478,7 +493,7 @@ function alignFixedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
   tracked: ReadonlySet<CanvasTableCell>
 ) {
-  if (!frames.some(f => f.part.pieces?.some(p => p.overfull || p.widow))) return;
+  if (!frames.some(f => f.part.pieces?.some(p => p.overfull || p.widow || p.splitKeep))) return;
   if (frames.some(f => f.part.continuation || f.part.carryLastRow)) return;
   const begin = frames[0].part.start;
   const limit = frames[frames.length - 1].part.end;
@@ -496,7 +511,8 @@ function alignFixedRows(
     for (const cell of table.cells[r]) {
       if (!cell.rowSpan) continue;
       const parts = table.splitParagraphs.get(cell);
-      if (!parts || parts.some(p => p.keepHeightPt)) return;
+      if (!parts) return;
+      const capacity = largest.get(cell) ?? 0;
       let height = 0;
       for (let j = r; j < r + cell.rowSpan; j++) height += table.rowHeightsPt[j];
       const slack = height - parts.reduce((sum, p) => sum + p.heightPt, 0);
@@ -504,12 +520,20 @@ function alignFixedRows(
       spare.set(cell, Math.max(0, slack));
       let i = 0;
       let text = 0;
+      let groupEnd = 0;
       let rows = 0;
       for (let end = r + 1; end <= r + cell.rowSpan; end++) {
         rows += table.rowHeightsPt[end - 1];
-        // Any extra space can sit before or after a cut. Find the first
-        // paragraph boundary whose suffix still fits below this row.
-        while (i < parts.length && text + slack < rows - fitTolerancePt) text += parts[i++].heightPt;
+        // Find the first boundary whose suffix fits below this row.
+        // A linked group that fits a slot counts as a single paragraph.
+        // Larger groups still permit ordinary paragraph cuts.
+        while (i < parts.length && (text + slack < rows - fitTolerancePt || text < groupEnd - fitTolerancePt)) {
+          const part = parts[i++];
+          if (part.keepHeightPt && part.keepHeightPt <= capacity + fitTolerancePt) {
+            groupEnd = text + part.keepHeightPt;
+          }
+          text += part.heightPt;
+        }
         if (text <= rows + fitTolerancePt) {
           // A cut that works at the start may no longer fit after earlier
           // sheets have left some of the merge empty. Record only cuts
@@ -544,7 +568,7 @@ function alignFixedRows(
       limits.get(end)?.some(({ cell, maxSpent }) => (spent.get(cell) ?? 0) > maxSpent + fitTolerancePt))) end--;
     if (end <= Math.max(start, table.headerRowCount)) return;
     const next = measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
-      undefined, headingRows, tracked);
+      undefined, headingRows, tracked, largest);
     if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
     for (const p of next.pieces ?? []) {
       const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used);
