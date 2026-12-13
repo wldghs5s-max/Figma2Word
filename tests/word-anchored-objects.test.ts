@@ -20,8 +20,8 @@ const wordLine = anchor('<wps:wsp><wps:spPr><a:prstGeom prst="line"/><a:ln w="25
 const paragraph = (text: string) => '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' +
   '<w:r><w:t>' + text + '</w:t></w:r></w:p>';
 
-async function paths(kind: string, objects: string, inCell = true) {
-  const xml = paragraph("First</w:t>" + objects + "<w:t>Last");
+async function paths(kind: string, objects: string, inCell = true, paragraphs?: string) {
+  const xml = paragraphs ?? paragraph("First</w:t>" + objects + "<w:t>Last");
   const content = inCell ? '<w:tbl><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc>' +
     xml + '</w:tc></w:tr></w:tbl>' : xml;
   const body = kind === "body";
@@ -359,6 +359,51 @@ it("keeps a single negative source edge for a stretched picture and ignores it f
       const output = await JSZip.loadAsync(hwpxBuffer!);
       expect(await output.file("Contents/section0.xml")!.async("string"))
         .toContain('<hp:imgClip left="-9" right="75" top="0" bottom="75"/>');
+    }
+  }
+});
+
+it.each(["plain", "break", "indent", "last", "tall", "header", "footer"])(
+  "uses the same line positions for DrawingML and VML pictures in %s flow", async scenario => {
+    const tall = ["tall", "header", "footer"].includes(scenario);
+    const width = tall ? 60 : 12, height = tall ? 36 : 8;
+    const story = ["header", "footer"].includes(scenario) ? scenario : "body";
+    const measure = async (picture: string) => {
+      const lead = tall ? "North</w:t><w:br/><w:t>South" : "First";
+      const content = tall ? lead + "</w:t></w:r><w:r>" + picture + "</w:r><w:r><w:t>East" :
+        lead + "</w:t>" + (scenario === "break" || scenario === "last" ? "<w:br/>" : "") + picture +
+        "<w:t>" + (scenario === "last" ? "" : "Last");
+      let xml = paragraph(content) + paragraph("Next");
+      if (scenario === "indent") xml = xml.replace("<w:pPr>", '<w:pPr><w:ind w:left="400" w:firstLine="180"/>')
+        .replace('w:line="400" w:lineRule="exact"', 'w:line="288" w:lineRule="auto"');
+      return (await paths(story, picture, false, xml)).map(({ canvasDocument }) =>
+        canvasDocument.pages.map(page => page.elements.map(e => ({
+          text: e.textRuns?.map(r => r.inlinePicture ? "*" : r.text).join(""),
+          image: !!e.imageRef, bounds: e.bounds,
+        })).sort((a, b) => a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x)));
+    };
+    const dml = asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="' + width * 12700 + '" cy="' + height * 12700 + '"'));
+    const target = await measure(dml);
+    expect(target[0].flat().some(e => e.image && e.bounds.height === height)).toBe(true);
+    const legacy = inlineVmlImage.replace("12pt;height:8pt", width + "pt;height:" + height + "pt");
+    expect(await measure(legacy)).toEqual(target);
+  });
+
+it("keeps plain VML image paragraphs editable without flattening a rotated frame", async () => {
+  for (const rotated of [false, true]) {
+    const logo = rotated ? inlineVmlImage.replace("width:", "rotation:15;width:") : inlineVmlImage;
+    const line = paragraph("Alpha</w:t></w:r><w:r>" + logo + "</w:r><w:r><w:t>Beta")
+      .replaceAll("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:sz w:val="20"/></w:rPr>')
+      .replace('w:line="400" w:lineRule="exact"', 'w:line="300" w:lineRule="auto"');
+    const [direct, via] = await paths("body", logo, false, paragraph("Lead") + line + paragraph("Next"));
+    if (rotated) {
+      expect(direct.canvasDocument.pages[0].wordBody).toBeUndefined();
+      expect(direct.canvasDocument.pages[0].elements.find(e => e.imageRef)?.inlineRow).toBeUndefined();
+      continue;
+    }
+    for (const page of [direct.canvasDocument.pages[0], via.canvasDocument.pages[0]]) {
+      expect(page.wordBody?.paragraphs).toHaveLength(3);
+      expect(page.elements.filter(e => e.inlineRow)).toHaveLength(3);
     }
   }
 });

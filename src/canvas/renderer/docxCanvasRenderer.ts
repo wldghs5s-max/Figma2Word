@@ -215,7 +215,8 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
   // A failed attempt must not consume ids from the absolute-positioned export.
   let drawingId = 0;
   const nextDrawingId = () => ++drawingId;
-  if (page.elements.some(e => e.rotation || e.innerPaddingPt || Object.keys(e.style).length ||
+  // VML imports can carry optional style keys with undefined values.
+  if (page.elements.some(e => e.rotation || e.innerPaddingPt || Object.values(e.style).some(v => v !== undefined) ||
       (e.verticalAlign && e.verticalAlign !== "top") ||
       (e.type === "image" && (!e.imageRef || !images.has(e.imageRef))))) return;
   const elements = [...inlineParagraphs(page.elements)];
