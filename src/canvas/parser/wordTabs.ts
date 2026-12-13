@@ -1,6 +1,6 @@
 import type { CanvasTextRun } from "../types.js";
 import type { WordIndent } from "./wordIndent.js";
-import { wordTextWidth } from "./wordTextLayout.js";
+import { wordRunSlicer, wordTextLines, wordTextWidth } from "./wordTextLayout.js";
 import { parseXmlAttributes } from "./wordXml.js";
 
 /** Word inherits individual stops by position. Keep clears until all style levels are known. */
@@ -34,10 +34,18 @@ export function leftTabStops(style: WordIndent & { tabStops?: WordTabStop[]; ali
 }
 
 /** Only actual w:tab tokens advance to a stop. Literal spaces stay measurable text. */
-export function measureLeftTabs(runs: CanvasTextRun[], tabs: Set<number>, stops: number[]) {
+export function measureLeftTabs(
+  runs: CanvasTextRun[], tabs: Set<number>, stops: number[], width?: number, splitHangul = false
+) {
   let cursor = 0;
   for (const [index, run] of runs.entries()) {
     if (tabs.has(index)) {
+      // A soft wrap starts a new tab ruler just like a manual break.
+      if (width && width > 0 && cursor > width) {
+        const prefix = runs.slice(0, index);
+        const last = wordTextLines(prefix, width, width, splitHangul).at(-1)!;
+        cursor = wordTextWidth(wordRunSlicer(prefix)(last.start, last.end));
+      }
       const next = stops.find(pt => pt > cursor + 1e-6);
       if (next !== undefined) {
         run.text = " ";

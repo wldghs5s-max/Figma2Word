@@ -2350,7 +2350,7 @@ export class DocxCanvasParser {
         yield part;
         continue;
       }
-      const runs = this.extractRunsFromParagraphXml(part.xml, style, sheet);
+      const runs = this.extractRunsFromParagraphXml(part.xml, style, sheet, width);
       prependListLabel(runs, label, firstLinePt);
       label = undefined;
       if (!runs.length) continue;
@@ -2391,14 +2391,15 @@ export class DocxCanvasParser {
   }
 
   private paragraphRunsWithPictures(
-    xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>
+    xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>,
+    tabTokens?: Set<CanvasTextRun>
   ): CanvasTextRun[] {
-    if (!xml.includes("<w:drawing")) return this.extractRunsFromParagraphXml(xml, style, sheet);
+    if (!xml.includes("<w:drawing")) return this.extractRunsFromParagraphXml(xml, style, sheet, width, tabTokens);
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
     for (const part of paragraphParts(xml, style, sheet)) {
       if (part.kind !== "drawing") {
-        runs.push(...this.extractRunsFromParagraphXml(part.xml, style, sheet));
+        runs.push(...this.extractRunsFromParagraphXml(part.xml, style, sheet, width, tabTokens));
       } else if (part.xml.includes("<wp:inline")) {
         for (const picture of this.parseDrawingElements(part.xml, box, 0, images, 0, 0, sheet)) {
           if (!picture.imageRef) continue;
@@ -2419,7 +2420,9 @@ export class DocxCanvasParser {
   private extractRunsFromParagraphXml(
     pXml: string,
     paragraphStyle: PartialParagraphStyle,
-    styleSheet: WordStyleSheet
+    styleSheet: WordStyleSheet,
+    width?: number,
+    tabTokens?: Set<CanvasTextRun>
   ): CanvasTextRun[] {
     const out: CanvasTextRun[] = [];
     const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
@@ -2455,7 +2458,9 @@ export class DocxCanvasParser {
             const style = wordRunStyle(rXml, paragraphStyle, styleSheet);
             if (text) out.push({ text, ...style });
             tabs.add(out.length);
-            out.push({ text: tabSpaces, ...style });
+            const token = { text: tabSpaces, ...style };
+            tabTokens?.add(token);
+            out.push(token);
             text = "";
           } else {
             firstTab ??= { run: out.length, offset: text.length };
@@ -2471,7 +2476,7 @@ export class DocxCanvasParser {
       out.push({ text, ...wordRunStyle(rXml, paragraphStyle, styleSheet) });
     }
 
-    if (tabs?.size && stops) measureLeftTabs(out, tabs, stops);
+    if (tabs?.size && stops) measureLeftTabs(out, tabs, stops, width, breakHangulWords(paragraphStyle, out));
     // Word can split the tab into a separate run or join it with the body.
     if (firstTab) {
       const { run, offset } = firstTab;
@@ -2631,8 +2636,9 @@ export class DocxCanvasParser {
     lines: ReturnType<typeof wordTextLines>;
     emptyAdvancePt: number;
   } {
-    const runs = this.extractRunsFromParagraphXml(pXml, style, styleSheet);
     const indent = wordIndent(style, listLabel, contentWidthPt, continuation);
+    const box = wordTextBox(marginLeftPt, contentWidthPt, indent);
+    const runs = this.extractRunsFromParagraphXml(pXml, style, styleSheet, box.followingWidth);
     if (!continuation) prependListLabel(runs, listLabel, indent.firstLinePt);
 
     const mark = endMarkRun(pXml, runs, style, styleSheet);
@@ -2645,7 +2651,6 @@ export class DocxCanvasParser {
       };
     }
 
-    const box = wordTextBox(marginLeftPt, contentWidthPt, indent);
     const split = breakHangulWords(style, runs);
     const lines = wordTextLines(runs, box.followingWidth, box.firstWidth, split);
     const auto = style.lineHeightRule === "auto"
@@ -2802,7 +2807,10 @@ export class DocxCanvasParser {
       const label = native?.numbering.next(pStyle);
       const indent = wordIndent(pStyle, label, innerWidth);
       const box = wordTextBox(0, innerWidth, indent);
-      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images);
+      const repeat = pXml.includes("f2wPageField=") ? native?.repeatRun : undefined;
+      const stops = repeat && leftTabStops(pStyle);
+      const tabTokens = stops && new Set<CanvasTextRun>();
+      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images, tabTokens);
       prependListLabel(pRuns, label, indent.firstLinePt);
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
@@ -2829,10 +2837,18 @@ export class DocxCanvasParser {
         return { part, lines: layout.lines };
       };
       const { part, lines } = measure(pRuns, true, true);
-      const repeat = native?.repeatRun;
-      if (repeat && pXml.includes("f2wPageField=")) {
-        // Reuse the original list labels and picture runs without advancing numbering.
-        part.repeat = () => measure(pRuns.map(repeat), true, true).part;
+      if (repeat) {
+        // The displayed PAGE can move past a stop or make it reachable again.
+        // Keep the original tokens, including tabs that fell back to spaces.
+        const tabs = new Set(pRuns.flatMap((r, i) => tabTokens?.has(r) ? [i] : []));
+        part.repeat = () => {
+          const runs = pRuns.map(repeat);
+          if (tabs.size && stops) {
+            for (const i of tabs) runs[i] = { ...runs[i], text: "    ", tabStopPt: undefined, listTabWidthPt: undefined };
+            measureLeftTabs(runs, tabs, stops, box.width, breakHangulWords(pStyle, runs));
+          }
+          return measure(runs, true, true).part;
+        };
       }
       if (native && lines.length > 1) {
         // Match the offsets used by measurePictureParagraph without replacing

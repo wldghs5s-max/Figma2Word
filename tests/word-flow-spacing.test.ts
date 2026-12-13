@@ -597,6 +597,18 @@ it("skips passed stops, resets after breaks, and leaves literal spaces and leade
   expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([6400, 6200]);
 });
 
+it("advances from the last wrapped line before a tab, including after DOCX export", async () => {
+  const props = leftStops + '<w:ind w:right="5500"/>';
+  const body = paragraph("ABCDEFGHIJ ABCD" + tabToken + "XYZ", 0, 0, props, 20)
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier New"/><w:sz w:val="24"/></w:rPr>') + paragraph("Next");
+  const { canvasDocument, xml } = await convert(body);
+  expect(xml).toContain('<hp:tab width="4320"');
+  expect(canvasDocument.pages[0].elements[1].bounds.y).toBe(90);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  expect(via.canvasDocument.pages[0].elements[0].textRuns!.find(r => r.tabStopPt)?.tabStopPt).toBe(72);
+});
+
 it("merges inherited and direct stops by position, including an explicit clear", async () => {
   const styles = '<w:style w:styleId="Base" w:type="paragraph"><w:pPr>' + leftStops + '</w:pPr><w:rPr>' + tabFont + '</w:rPr></w:style>' +
     '<w:style w:styleId="Row" w:type="paragraph"><w:basedOn w:val="Base"/><w:pPr>' +
