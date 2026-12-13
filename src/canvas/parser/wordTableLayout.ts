@@ -13,7 +13,7 @@ export interface MeasuredCellParagraph {
   heightPt: number;
   firstLineLeadingPt?: number;
   keepHeightPt?: number;
-  repeat?: () => MeasuredCellParagraph;
+  repeat?: (offset: number) => MeasuredCellParagraph;
   takeLines?: (first: number, available: number) => {
     part: MeasuredCellParagraph; nextLine: number; orphan: boolean;
   };
@@ -75,7 +75,7 @@ export function wordCellContent(parts: MeasuredCellParagraph[]) {
 type RepeatedHeader = { cells: CanvasTableCell[][]; rowHeightsPt: number[] };
 
 export interface WordTableSource {
-  repeatHeader?: (count: number) => RepeatedHeader;
+  repeatHeader?: (count: number, offset: number) => RepeatedHeader;
   x: number;
   width: number;
   cells: CanvasTableCell[][];
@@ -152,7 +152,7 @@ interface CellCursor {
  * leave a short band empty and start on the next sheet instead. */
 function cellFragment(
   parts: MeasuredCellParagraph[], cursor: CellCursor | undefined, room: number, page: number, forceFirst: boolean,
-  canDefer: (paragraph: number, groupHeight: number) => boolean
+  nextRoom?: () => number
 ) {
   let { paragraph, line } = cursor ?? { paragraph: 0, line: 0 };
   const visible: MeasuredCellParagraph[] = [];
@@ -161,8 +161,8 @@ function cellFragment(
     const source = parts[paragraph];
     // Move the whole group only if a fresh sheet can hold it. Otherwise
     // use the existing paragraph and line cuts to guarantee progress.
-    if (!line && source.keepHeightPt && (visible.length || !forceFirst) &&
-        used + source.keepHeightPt > room + fitTolerancePt && canDefer(paragraph, source.keepHeightPt)) break;
+    if (!line && source.keepHeightPt && (visible.length || !forceFirst) && nextRoom &&
+        used + source.keepHeightPt > room + fitTolerancePt && source.keepHeightPt <= nextRoom() + fitTolerancePt) break;
     // A paragraph that fits an empty page stays intact. Once split, only
     // the remaining lines are eligible, even when the next page is taller.
     const split = line > 0 || (source.heightPt > page + fitTolerancePt && room < Infinity);
@@ -208,7 +208,7 @@ function sliceRow(
   // A later paragraph can occupy a sheet without the repeated heading.
   // Only veto the whole split if it cannot fit even on that sheet.
   const fullRoom = standalone - top - bottom;
-  const canDefer = (_first: number, groupHeight: number) => groupHeight <= nextCapacity() - top - bottom + fitTolerancePt;
+  const nextRoom = () => nextCapacity() - top - bottom;
   const cells: CanvasTableCell[] = [];
   const next: CellCursor[] = [];
   let more = false;
@@ -226,7 +226,7 @@ function sliceRow(
     if (!cursors && parts.some(p => p.heightPt > fullRoom + fitTolerancePt && !p.takeLines)) return;
     original = Math.max(original, cell.heightPt);
     const cursor = cursors?.[i];
-    const fragment = cellFragment(parts, cursor, room, capacity - top - bottom, !partial, canDefer);
+    const fragment = cellFragment(parts, cursor, room, capacity - top - bottom, !partial, nextRoom);
     if (partial && !fragment.visible.length && parts.length) return;
     const copy = { ...cell };
     applyFragment(copy, cursor, fragment);
@@ -240,9 +240,53 @@ function sliceRow(
   return { row, cells, height: height + top + bottom, next: more ? next : undefined };
 }
 
+interface MergePiece {
+  source: CanvasTableCell;
+  cell: CanvasTableCell;
+  room: number;
+  more: boolean;
+  splitLine: boolean;
+}
+
+/** Reserve enough room for the tail before postponing any group. Walking
+ * backwards over whole paragraphs finds the earliest safe start per piece
+ * in linear time, even when many groups cross a page boundary. */
+function keepMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
+  if (pieces.length < 2 || pieces.some(p => p.splitLine)) return;
+  const earliest = new Array<number>(pieces.length);
+  let first = parts.length;
+  for (let i = pieces.length - 1; i >= 0; i--) {
+    let free = pieces[i].room;
+    while (first && parts[first - 1].heightPt <= free + fitTolerancePt) {
+      free -= parts[--first].heightPt;
+    }
+    earliest[i] = first;
+  }
+  if (first) return;
+  for (const [i, { cell, source, room }] of pieces.entries()) {
+    let free = room;
+    const start = first;
+    while (first < parts.length) {
+      const { keepHeightPt, heightPt } = parts[first];
+      if (heightPt > free + fitTolerancePt) break;
+      const next = pieces[i + 1];
+      if (keepHeightPt && keepHeightPt > free + fitTolerancePt && next &&
+          first >= earliest[i + 1] && keepHeightPt <= next.room + fitTolerancePt) break;
+      free -= heightPt;
+      first++;
+    }
+    const height = cell.heightPt;
+    if (first === start) blankContinuation(cell);
+    else Object.assign(cell, wordCellContent(parts.slice(start, first)));
+    cell.verticalAlign = start ? "top" : source.verticalAlign;
+    cell.heightPt = height;
+  }
+}
+
 function measure(table: WordTableSource, start: number, end: number, repeat: number,
   consumed: ReadonlyMap<CanvasTableCell, CellCursor>, page: number, continued?: CanvasTableCell[], slice?: RowSlice,
-  headingRows?: RepeatedHeader, nextBody?: () => number) {
+  headingRows?: RepeatedHeader, kept?: ReadonlySet<CanvasTableCell>) {
+  let pieces: MergePiece[] | undefined;
   const split: { source: CanvasTableCell; copy: CanvasTableCell; more: boolean }[] = [];
   const nextMerged = new Map<CanvasTableCell, CellCursor>();
   let carryLastRow = false;
@@ -321,26 +365,13 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
         table.splittableRows.has(end - 1) && source.heightPt > capacity + fitTolerancePt) {
       room = innerPage - heights.slice(0, copy.row).reduce((a, b) => a + b, 0) - inset;
     }
-    // At a merge boundary, postponing even one paragraph can overfill
-    // the last fixed row. Reserve space for every remaining label, and
-    // only move them when the remaining rows can travel as one piece.
-    const canDefer = (first: number) => {
-      const limit = source.row + (source.rowSpan ?? 1);
-      if (!nextBody || slice?.next || end >= limit) return false;
-      const body = nextBody();
-      let free = 0;
-      for (let r = end; r < limit; r++) {
-        free += table.rowHeightsPt[r];
-        if (free > body + fitTolerancePt) return false;
-      }
-      free -= table.rowMarginsPt[end].top + table.rowMarginsPt[limit - 1].bottom;
-      for (let i = first; i < paragraphs.length; i++) {
-        free -= paragraphs[i].heightPt;
-        if (free < -fitTolerancePt) return false;
-      }
-      return true;
-    };
-    const fragment = cellFragment(paragraphs, cursor, room, capacity, !more, canDefer);
+    // A trial cannot predict the final row cuts, repeated headings or
+    // the other column's height. Repack only the selected rectangles.
+    const fragment = cellFragment(paragraphs, cursor, room, capacity, !more);
+    if (kept?.has(source)) {
+      (pieces ??= []).push({ source, cell: copy, room: available, more: more || fragment.more,
+        splitLine: !!cursor?.line || !!fragment.next.line });
+    }
     applyFragment(copy, cursor, fragment);
     copy.heightPt += inset;
     if (more || last) nextMerged.set(source, fragment.next);
@@ -383,7 +414,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
   const height = Math.round(rowHeightsPt.reduce((a, b) => a + b, 0) * 100) / 100;
   const above = tops[0];
   const below = bottoms[bottoms.length - 1];
-  return { data, start, end, above, height, extent: above + height + below, lastRowRoom, nextMerged, carryLastRow };
+  return { data, start, end, above, height, extent: above + height + below, lastRowRoom, nextMerged, carryLastRow, pieces };
 }
 
 export type WordTableFragment = ReturnType<typeof measure> & { continuation: number };
@@ -393,7 +424,15 @@ export function* wordTableFragments(
   table: WordTableSource, remaining: number | ((required: (space: number, next: boolean) => number) => number) = Infinity,
   capacity: number | ((offset: number) => number) = Infinity
 ) {
-  const height = (offset: number) => typeof capacity === "number" ? capacity : capacity(offset);
+  // Page and field lookups include sheets waiting for a merge to close.
+  const kept = new Set<CanvasTableCell>();
+  for (const cell of table.mergeBorders.keys()) {
+    if (table.splitParagraphs.get(cell)?.some(p => p.keepHeightPt)) kept.add(cell);
+  }
+  const pending = new Map<CanvasTableCell, MergePiece[]>();
+  const buffered: (WordTableFragment & { newPage: boolean })[] = [];
+  let ahead = 0;
+  const height = (offset: number) => typeof capacity === "number" ? capacity : capacity(ahead + offset);
   // A heading merged into the body cannot be copied on its own. Work
   // backwards so an overlapping merge can shorten the repeatable prefix
   // again. This affects repetition only, not which rows are headings.
@@ -415,7 +454,7 @@ export function* wordTableFragments(
     const start = groups[first].start;
     let newPage = first > 0 || continuation > 0;
     // Measure the next heading once before trying row cuts on that sheet.
-    const headingRows = body > 0 && first >= body ? table.repeatHeader?.(header) : undefined;
+    const headingRows = body > 0 && first >= body ? table.repeatHeader?.(header, ahead + 1) : undefined;
     const headerMinimum = headingRows?.rowHeightsPt.reduce((a, b) => a + b, 0) ?? initialHeaderHeight;
     // The caller advances only after we yield. A continuation can already
     // target the next sheet, so its successor is two sheets ahead.
@@ -425,12 +464,11 @@ export function* wordTableFragments(
       checkedNext = true;
       return height(offset + 1);
     };
-    const nextBody = () => followingHeight() - headerMinimum;
     let splitStart: number | undefined;
     const trialGroup = (page: number, low: number, repeat: number, space = page, append = false) => {
       let slice: RowSlice | undefined;
       const candidate = (last: number) => measure(table, start, groups[last].end, repeat, consumed, page,
-        groups[first].continued, slice, headingRows, nextBody);
+        groups[first].continued, slice, headingRows, kept);
       let best = candidate(low);
       const group = groups[low];
       if ((cursors || best.extent > page + fitTolerancePt) && group.end === group.start + 1) {
@@ -578,7 +616,29 @@ export function* wordTableFragments(
     }
     // Commit each merged cell's paragraph and line only for the selected page.
     consumed = best.nextMerged;
-    yield { ...best, newPage, continuation };
+    // Wait only for open merges with keepNext. The caller emits text,
+    // pictures and anchors together, so finish the cuts before yielding.
+    for (const piece of best.pieces ?? []) {
+      const list = pending.get(piece.source) ?? [];
+      list.push(piece);
+      if (piece.more) pending.set(piece.source, list);
+      else {
+        keepMergedParagraphs(table.splitParagraphs.get(piece.source)!, list);
+        pending.delete(piece.source);
+      }
+    }
+    const selected = { ...best, newPage, continuation };
+    if (pending.size) {
+      buffered.push(selected);
+      if (newPage) ahead++;
+    } else {
+      if (buffered.length) {
+        yield* buffered;
+        buffered.length = 0;
+        ahead = 0;
+      }
+      yield selected;
+    }
     // A label-only continuation repeats the physical row and frame but
     // leaves all ordinary cells exhausted. No previous text is replayed.
     cursors = slice?.next;
@@ -592,4 +652,5 @@ export function* wordTableFragments(
     continuation = cursors ? continuation + 1 : 0;
     first = cursors ? low : low + 1;
   }
+  yield* buffered;
 }

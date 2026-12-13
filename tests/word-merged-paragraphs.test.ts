@@ -363,3 +363,31 @@ it.each([
     expect(xml.match(/Right\d/g)).toEqual(neighbors);
   }
 });
+
+it.each([
+  { rows: 12, at: 3, count: 11, delta: 0, expected: [3, 4, 4] },
+  { rows: 12, at: 3, count: 11, delta: 1, expected: [4, 4, 3] },
+  { rows: 12, at: 3, count: 12, delta: 0, expected: [4, 4, 4] },
+  { rows: 16, at: 7, count: 15, delta: -1, expected: [4, 3, 4, 4] },
+  { rows: 14, at: 3, count: 13, delta: 0, expected: [3, 4, 4, 2] },
+])("checks every later fragment before keeping a merged group at $at of $count ($delta twip)", async ({
+  rows, at, count, delta, expected,
+}) => {
+  const labels = Array.from({ length: count }, (_, i) => "L" + i);
+  const content = labels.map((s, i) =>
+    paragraph(run(s), i === at || i === at + 1 ? "<w:keepNext/>" : "", i === count - 1 ? 20 + delta / 20 : 20)).join("");
+  const heading = '<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>' + paragraph(run("Head")) + '</w:tc><w:tc>' +
+    paragraph('<w:fldSimple w:instr="PAGE">' + run("8") + '</w:fldSimple>') + '</w:tc></w:tr>';
+  const neighbors = Array.from({ length: rows }, (_, i) => "R" + i);
+  const body = neighbors.map((s, i) =>
+    '<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') + "</w:tcPr>" + (i ? "<w:p/>" : content) +
+    "</w:tc><w:tc>" + paragraph(run(s)) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(heading + body, 2, 100)) {
+    expect(tables.map(t => t.cells[0][1].textRuns[0].text)).toEqual(expected.map((_, i) => String(i + 1)));
+    expect(tables.map(t => t.cells[1][0].rowSpan)).toEqual(expected.map((_, i) => Math.min(4, rows - i * 4)));
+    expect(tables.map(t => t.cells[1][0].paragraphLayouts?.length)).toEqual(expected);
+    expect(xml.match(/L\d+/g)).toEqual(labels);
+    expect(xml.match(/R\d+/g)).toEqual(neighbors);
+  }
+});

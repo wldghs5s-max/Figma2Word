@@ -2391,7 +2391,7 @@ export class DocxCanvasParser {
         const spec = getActivePageSpec();
         const contentW = Math.max(100, spec.width - spec.margin.left - spec.margin.right);
         const table = this.parseNativeWordTable(content, spec.margin.left, contentW, styleSheet, numbering, relsMap, inlineBoxes,
-          bodyFields.present ? run => bodyFields.repeatedRun(run, pageStart.displayed + 1) : undefined);
+          bodyFields.present ? (run, offset) => bodyFields.repeatedRun(run, pageStart.displayed + offset) : undefined);
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
@@ -3840,7 +3840,7 @@ export class DocxCanvasParser {
       boxes: CellBoxes;
       inline?: WordCellTextBoxes;
       tableTextStyle?: PartialParagraphStyle;
-      repeatRun?: (run: CanvasTextRun) => CanvasTextRun;
+      repeatRun?: (run: CanvasTextRun, offset: number) => CanvasTextRun;
     },
     wrap?: string
   ) {
@@ -3955,8 +3955,8 @@ export class DocxCanvasParser {
         // The displayed PAGE can move past a stop or make it reachable again.
         // Keep the original tokens, including tabs that fell back to spaces.
         const tabs = new Set(pRuns.flatMap((r, i) => tabTokens?.has(r) ? [i] : []));
-        part.repeat = () => {
-          const runs = pRuns.map(repeat);
+        part.repeat = offset => {
+          const runs = pRuns.map(run => repeat(run, offset));
           if (tabs.size && stops) {
             for (const i of tabs) runs[i] = { ...runs[i], text: "    ", tabStopPt: undefined, listTabWidthPt: undefined };
             measureLeftTabs(runs, tabs, stops, box.followingWidth, breakHangulWords(pStyle, runs));
@@ -4035,7 +4035,7 @@ export class DocxCanvasParser {
     numbering: WordNumbering,
     images: Map<string, string>,
     inlineBoxes: WordCellTextBoxes,
-    repeatRun?: (run: CanvasTextRun) => CanvasTextRun
+    repeatRun?: (run: CanvasTextRun, offset: number) => CanvasTextRun
   ): NativeTable | null {
     const grid = wordTableGrid(tblXml);
     if (!grid) return null;
@@ -4198,13 +4198,13 @@ export class DocxCanvasParser {
     return {
       x: tableX, width: tableTotalW, boxes, inline,
       headerRowCount,
-      repeatHeader: !dynamicCells.size ? undefined : count => {
+      repeatHeader: !dynamicCells.size ? undefined : (count, offset) => {
         const heights = rowHeightsPt.slice(0, count);
         const rows = cells.slice(0, count).map((row, r) => {
           const updated = row.map(cell => {
             const original = dynamicCells.get(cell);
             if (!original) return cell;
-            const parts = original.map(part => part.repeat?.() ?? part);
+            const parts = original.map(part => part.repeat?.(offset) ?? part);
             const heightPt = Math.max(1, parts.reduce((sum, p) => sum + p.heightPt, 0));
             return { ...cell, ...wordCellContent(parts), heightPt };
           });
