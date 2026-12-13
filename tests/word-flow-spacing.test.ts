@@ -1228,14 +1228,88 @@ it("ignores a removed keepNext setting in the paragraph's change history", async
   expect(result.pages.map(p => p.elements.length)).toEqual([2, 1]);
 });
 
+const decimalNumbering = '<w:numbering><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">' +
+  '<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:suff w:val="space"/>' +
+  '</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>';
+const decimalList = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>';
+
+it.each(["body", "cell"])("keeps the fixed advance and inherited mark style of an empty numbered %s paragraph", async kind => {
+  const props = '<w:pStyle w:val="Entry"/>' + decimalList;
+  const styles = '<w:style w:type="paragraph" w:styleId="Entry"><w:pPr><w:spacing w:lineRule="exact" w:line="600"/>' +
+    '</w:pPr><w:rPr><w:rFonts w:ascii="Courier New"/><w:sz w:val="24"/></w:rPr></w:style>';
+  const entry = '<w:p><w:pPr>' + props + '<w:rPr><w:sz w:val="32"/></w:rPr></w:pPr></w:p>';
+  const wrap = (part: string) => kind === "body" ? part : "<w:tbl><w:tr><w:tc>" + part + "</w:tc></w:tr></w:tbl>";
+  const result = await convert(wrap(entry) + paragraph("Next"), styles, decimalNumbering);
+  const [first, next] = result.pages[0].elements;
+  const run = (kind === "body" ? first.textRuns : first.tableData!.cells[0][0].textRuns)![0];
+  expect(next.bounds.y).toBe(60);
+  expect(first.bounds.height).toBe(30);
+  expect(run).toMatchObject({ text: "1. ", fontSizePt: 16, fontFamily: "Courier New", lineHeightPt: 30, lineHeightRule: "exact" });
+  expect(run.paragraphMark).toBeUndefined();
+  expect(result.xml).toContain("1. ");
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  expect(via.canvasDocument.pages[0].elements.at(-1)!.bounds.y).toBe(60);
+});
+
+it("moves the next line to a new page when a number alone fills the remaining height", async () => {
+  const lead = paragraph("lead", 0, 0, "", 400);
+  const body = lead + paragraph("", 0, 0, decimalList, 30) + paragraph("next", 0, 0, decimalList);
+  const { pages } = await convert(body, "", decimalNumbering);
+  expect(pages.map(p => p.elements.map(e => e.textRuns!.map(r => r.text).join(""))))
+    .toEqual([["lead", "1. "], ["2. next"]]);
+});
+
+it.each(["auto", "atLeast"])("measures a bare list marker like explicit text at %s spacing", async rule => {
+  const base = '<w:spacing w:lineRule="' + rule + '" w:line="' + (rule === "auto" ? 312 : 440) + '"/>';
+  const font = '<w:rPr><w:rFonts w:ascii="Courier New"/><w:sz w:val="32"/></w:rPr>';
+  const bare = '<w:p><w:pPr>' + decimalList + base + font + '</w:pPr></w:p>';
+  const typed = '<w:p><w:pPr>' + base + '</w:pPr><w:r>' + font + '<w:t xml:space="preserve">1. </w:t></w:r></w:p>';
+  const metrics = async (p: string) => {
+    const { pages } = await convert(p + paragraph("Next"), "", decimalNumbering);
+    return pages[0].elements.map(e => [e.bounds, e.textRuns![0].fontSizePt, e.firstLineLeadingPt]);
+  };
+  expect(await metrics(bare)).toEqual(await metrics(typed));
+});
+
+it.each(["empty", "body", "cell", "override"])("applies an explicit number format only to the marker (%s)", async kind => {
+  const size = kind === "override" ? 17 : 15;
+  const format = '<w:rPr><w:sz w:val="' + size * 2 + '"/><w:color w:val="305A6F"/><w:b/><w:i w:val="0"/></w:rPr>';
+  const level = decimalNumbering.match(/<w:lvl\b[\s\S]*?<\/w:lvl>/)![0].replace("</w:lvl>", format + "</w:lvl>");
+  const numbering = kind === "override" ? decimalNumbering.replace("</w:num>",
+    '<w:lvlOverride w:ilvl="0">' + level + '</w:lvlOverride></w:num>') :
+    decimalNumbering.replace(/<w:lvl\b[\s\S]*?<\/w:lvl>/, level);
+  const font = '<w:rPr><w:i/><w:sz w:val="20"/><w:color w:val="993300"/></w:rPr>';
+  const item = paragraph(kind === "empty" ? "" : "Note", 0, 0, decimalList + font, 26)
+    .replace("<w:r>", "<w:r>" + font);
+  const body = kind === "cell" ? "<w:tbl><w:tr><w:tc>" + item + "</w:tc></w:tr></w:tbl>" : item;
+  const { canvasDocument } = await convert(body, "", numbering);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const round = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  for (const doc of [canvasDocument, round.canvasDocument]) {
+    const element = doc.pages[0].elements[0];
+    const runs = (kind === "cell" ? element.tableData!.cells[0][0].textRuns : element.textRuns)!;
+    expect(runs[0]).toMatchObject({ text: "1. ", fontSizePt: size, color: "#305A6F", fontWeight: 700, lineHeightPt: 26 });
+    expect(runs[0].italic).toBeFalsy();
+    if (kind !== "empty") expect(runs[1]).toMatchObject({ text: "Note", fontSizePt: 10, color: "#993300", italic: true });
+  }
+});
+
+it("ignores a previous number style captured in the revision history", async () => {
+  const history = '<w:rPr><w:rPrChange w:id="1" w:author="author"><w:rPr><w:sz w:val="44"/>' +
+    '<w:b/><w:color w:val="E00000"/></w:rPr></w:rPrChange></w:rPr>';
+  const numbering = decimalNumbering.replace("</w:lvl>", history + "</w:lvl>");
+  const item = paragraph("Entry", 0, 0, decimalList, 30)
+    .replace("<w:r>", '<w:r><w:rPr><w:sz w:val="24"/><w:color w:val="0044BB"/></w:rPr>');
+  const { pages } = await convert(item, "", numbering);
+  expect(pages[0].elements[0].textRuns![0]).toMatchObject({ text: "1. ", fontWeight: 400, fontSizePt: 12, color: "#0044BB" });
+});
+
 it("counts a numbered caption, cell and following paragraph once each across a move", async () => {
-  const list = '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>';
+  const list = decimalList;
   const body = paragraph("lead", 0, 0, "", 400) + paragraph("title", 0, 0, keepNext + list) +
     "<w:tbl><w:tr><w:tc>" + paragraph("cell", 0, 0, list) + "</w:tc></w:tr></w:tbl>" + paragraph("next", 0, 0, list);
-  const numbering = '<w:numbering><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0">' +
-    '<w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:suff w:val="space"/>' +
-    '</w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>';
-  const { pages } = await convert(body, "", numbering);
+  const { pages } = await convert(body, "", decimalNumbering);
   const [title, table, after] = pages[1].elements;
   expect([title.textRuns, table.tableData!.cells[0][0].textRuns, after.textRuns]
     .map(runs => runs!.map(r => r.text).join(""))).toEqual(["1. title", "2. cell", "3. next"]);

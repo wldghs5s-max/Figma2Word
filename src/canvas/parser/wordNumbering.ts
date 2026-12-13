@@ -1,4 +1,6 @@
-import { parseXmlAttributes } from "./wordXml.js";
+import { isWordToggleEnabled, parseXmlAttributes } from "./wordXml.js";
+import { readWordFontSize } from "../utils/wordFontSize.js";
+import { WordThemeColors } from "./wordThemeColors.js";
 import { wordTextWidth } from "./wordTextLayout.js";
 import { wordIndentProperties, type WordIndent } from "./wordIndent.js";
 import type { CanvasTextRun } from "../types.js";
@@ -14,10 +16,24 @@ export function wordListProperties(pPr: string) {
   return { ...(numId !== undefined && { numId }), ...(ilvl !== undefined && { listLevel: Number(ilvl) }) };
 }
 
-function readLevel(xml: string) {
+type MarkerStyle = Pick<CanvasTextRun, "fontSizePt" | "fontWeight" | "color" | "italic">;
+
+function readLevel(xml: string, theme: WordThemeColors) {
   const value = (name: string) => tagAttributes(xml, name)["w:val"];
   const indent = wordIndentProperties(xml);
   const fonts = tagAttributes(xml, "rFonts");
+  const props = xml.match(/<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/)?.[1] ?? "";
+  const size = readWordFontSize(tagAttributes(props, "sz"));
+  const bold = isWordToggleEnabled(props, "w:b");
+  const italic = isWordToggleEnabled(props, "w:i");
+  const color = theme.resolve(tagAttributes(props, "color"), "val");
+  // Level formatting overrides just the marker. Preserve explicit toggle
+  // resets without clearing inherited values for absent properties.
+  const markerStyle: MarkerStyle = {};
+  if (size > 0 && Number.isFinite(size)) markerStyle.fontSizePt = size;
+  if (bold !== undefined) markerStyle.fontWeight = bold ? 700 : 400;
+  if (italic !== undefined) markerStyle.italic = italic;
+  if (color) markerStyle.color = color;
   return {
     start: Number(value("start") ?? 0),
     format: value("numFmt") ?? "decimal",
@@ -29,6 +45,7 @@ function readLevel(xml: string) {
     right: indent.rightTwips ?? 0,
     hanging: -(indent.firstLineTwips ?? 0),
     font: fonts["w:ascii"] ?? fonts["w:hAnsi"],
+    markerStyle,
   };
 }
 
@@ -58,15 +75,21 @@ export function formatWordCounter(n: number, format: string) {
 export interface WordListLabel {
   text: string;
   fontFamily?: string;
+  markerStyle?: MarkerStyle;
   leftTwips: number;
   hangingTwips: number;
   rightTwips?: number;
   tab?: boolean;
 }
 
-export function prependListLabel(runs: CanvasTextRun[], label?: WordListLabel, firstLinePt = 0) {
+export function prependListLabel(
+  runs: CanvasTextRun[], label?: WordListLabel, firstLinePt = 0, emptyStyle?: () => Omit<CanvasTextRun, "text">
+) {
   if (!label?.text) return;
-  const marker: CanvasTextRun = { ...runs.find(run => !run.inlinePicture), text: label.text };
+  // A label can be the only text on the line. It still has the paragraph's
+  // spacing and the formatting of its mark, without an extra empty run.
+  const style = runs.find(run => !run.inlinePicture) ?? emptyStyle?.();
+  const marker: CanvasTextRun = { ...style, ...label.markerStyle, text: label.text };
   if (label.fontFamily) marker.fontFamily = label.fontFamily;
   if (label.tab && firstLinePt < 0) {
     const gap = -firstLinePt - wordTextWidth([marker], true);
@@ -95,12 +118,12 @@ export function hangingTabGap(xml: string, style: WordIndent, label: CanvasTextR
 export class WordNumbering {
   private lists = new Map<string, { levels: Map<number, Level>; values: Map<number, number> }>();
 
-  constructor(xml: string) {
+  constructor(xml: string, theme = new WordThemeColors("", "")) {
     const definitions = new Map<string, Map<number, Level>>();
     for (const [, attrs, body] of xml.matchAll(/<w:abstractNum\b([^>]*)>([\s\S]*?)<\/w:abstractNum>/g)) {
       const levels = new Map<number, Level>();
       for (const [, levelAttrs, levelBody] of body.matchAll(/<w:lvl\b([^>]*)>([\s\S]*?)<\/w:lvl>/g)) {
-        levels.set(Number(parseXmlAttributes(levelAttrs)["w:ilvl"]), readLevel(levelBody));
+        levels.set(Number(parseXmlAttributes(levelAttrs)["w:ilvl"]), readLevel(levelBody, theme));
       }
       definitions.set(parseXmlAttributes(attrs)["w:abstractNumId"], levels);
     }
@@ -109,7 +132,7 @@ export class WordNumbering {
       for (const [, levelAttrs, overrides] of body.matchAll(/<w:lvlOverride\b([^>]*)>([\s\S]*?)<\/w:lvlOverride>/g)) {
         const index = Number(parseXmlAttributes(levelAttrs)["w:ilvl"]);
         const detail = overrides.match(/<w:lvl\b[^>]*>([\s\S]*?)<\/w:lvl>/);
-        const level = detail ? readLevel(detail[1]) : levels.get(index);
+        const level = detail ? readLevel(detail[1], theme) : levels.get(index);
         const start = tagAttributes(overrides, "startOverride")["w:val"];
         if (level) levels.set(index, start === undefined ? level : { ...level, start: Number(start) });
       }
@@ -137,6 +160,7 @@ export class WordNumbering {
     return {
       text: (symbolBullet ? "•" : label) + (label && level.suffix !== "nothing" ? " " : ""),
       fontFamily: symbolBullet ? undefined : level.font,
+      markerStyle: level.markerStyle,
       leftTwips: level.left, rightTwips: level.right, hangingTwips: level.hanging, tab: level.suffix === "tab",
     };
   }

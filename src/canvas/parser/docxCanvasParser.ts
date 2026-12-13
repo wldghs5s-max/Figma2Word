@@ -1641,8 +1641,8 @@ export class DocxCanvasParser {
     if (wordDefaultTabPt) styleSheet.defaults.defaultTabPt = wordDefaultTabPt;
     const wordDecimalSymbol = decimalTabSymbol(settings);
     if (wordDecimalSymbol) styleSheet.defaults.decimalSymbol = wordDecimalSymbol;
-    const numberingXml = await readXml(zip.file(numberingPart));
-    const numbering = new WordNumbering(numberingXml);
+    const numberingXml = currentWordProperties(await readXml(zip.file(numberingPart)));
+    const numbering = new WordNumbering(numberingXml, styleSheet.theme);
     // Diagnostic Scope Checks (F-14):
     if (docXml.includes("<w:tbl")) {
       warnings.push("[SCOPE_NOTICE] Document contains native Word tables (<w:tbl>). Flow tables are converted into editable Canvas tables via flow-to-canvas layout.");
@@ -2689,7 +2689,7 @@ export class DocxCanvasParser {
         continue;
       }
       const runs = this.extractRunsFromParagraphXml(part.xml, style, sheet, width, tabTokens);
-      prependListLabel(runs, label, firstLinePt);
+      prependListLabel(runs, label, firstLinePt, () => wordRunStyle(paragraphMark(xml).mark ?? "", style, sheet));
       label = undefined;
       if (!runs.length) continue;
       if (!splitLines) {
@@ -2873,7 +2873,7 @@ export class DocxCanvasParser {
   ) {
     const elements: CanvasElement[] = [];
     const width = Math.max(24, size.width - margin.left - margin.right);
-    const numbering = new WordNumbering(numberingXml);
+    const numbering = new WordNumbering(numberingXml, styles.theme);
     const spec = { ...size, margin: { ...margin, top: Math.abs(margin.top), bottom: Math.abs(margin.bottom) } };
     const fixed = new Set<CanvasElement>();
     let cursor = 0;
@@ -2991,7 +2991,8 @@ export class DocxCanvasParser {
     const box = wordTextBox(marginLeftPt, contentWidthPt, indent);
     const lineStyle = continuation && style.firstLineTwips ? { ...style, firstLineTwips: 0 } : style;
     const runs = this.extractRunsFromParagraphXml(pXml, lineStyle, styleSheet, box.followingWidth);
-    if (!continuation) prependListLabel(runs, listLabel, indent.firstLinePt);
+    if (!continuation) prependListLabel(runs, listLabel, indent.firstLinePt,
+      () => wordRunStyle(paragraphMark(pXml).mark ?? "", lineStyle, styleSheet));
 
     const mark = endMarkRun(pXml, runs, style, styleSheet);
     if (runs.length === 0) {
@@ -3169,7 +3170,7 @@ export class DocxCanvasParser {
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, native?.tableTextStyle);
       // Word uses individual character advances in cells without w:kern.
       pStyle.kerningMinPt ??= 0;
-      const { markSize } = paragraphMark(pXml);
+      const { mark: markXml, markSize } = paragraphMark(pXml);
       const spaceBeforePt = paragraphGap(previous, pStyle);
       previous = pStyle;
       const spaceAfterPt = pIdx === tcParaXmls.length - 1 ? Math.max(0, pStyle.spaceAfterPt ?? 0) : 0;
@@ -3180,7 +3181,7 @@ export class DocxCanvasParser {
       const stops = repeat && leftTabStops(pStyle);
       const tabTokens = stops && new Set<CanvasTextRun>();
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens);
-      prependListLabel(pRuns, label, indent.firstLinePt);
+      prependListLabel(pRuns, label, indent.firstLinePt, () => wordRunStyle(markXml ?? "", pStyle, styleSheet));
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
       const measure = (runs: CanvasTextRun[], first: boolean, last: boolean) => {
