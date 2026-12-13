@@ -1609,6 +1609,78 @@ function wordTableGrid(tblXml: string) {
   return { tblPrXml, rows, colCount, rawColWidthsPt };
 }
 
+/** For fixed tables an absolute width gives the distance between two grid
+ * boundaries, even when the cell spans several columns. Resolve the boundaries
+ * in integer twips before wrapping text. Use the old estimate if any distance
+ * conflicts or if the grid cannot be determined uniquely. */
+function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
+  const { colCount, rows, rawColWidthsPt } = grid;
+  if (rawColWidthsPt.length === colCount && rawColWidthsPt.every(w => w > 0 && Number.isFinite(w))) return;
+  const properties = grid.tblPrXml.split(/<w:tblPrChange\b/, 1)[0];
+  const layout = properties.match(/<w:tblLayout\b[^>]*>/)?.[0] ?? "";
+  if (parseXmlAttributes(layout)["w:type"] !== "fixed") return;
+
+  const edges = new Map<number, Map<number, number>>();
+  function link(from: number, to: number, distance: number) {
+    let adjacent = edges.get(from);
+    if (!adjacent) {
+      adjacent = new Map();
+      edges.set(from, adjacent);
+    }
+    const previous = adjacent.get(to);
+    if (previous !== undefined && previous !== distance) return false;
+    adjacent.set(to, distance);
+    return true;
+  }
+  function add(start: number, span: number, twips: number) {
+    return !twips || (link(start, start + span, twips) && link(start + span, start, -twips));
+  }
+  function width(xml: string, tag: string) {
+    const element = xml.match(new RegExp("<w:" + tag + "\\b[^>]*>"))?.[0];
+    if (!element) return 0;
+    const attrs = parseXmlAttributes(element);
+    const w = Number(attrs["w:w"]);
+    return attrs["w:type"] === "dxa" && /^\d+$/.test(attrs["w:w"]) && Number.isSafeInteger(w) ? w : 0;
+  }
+
+  for (const [i, pt] of rawColWidthsPt.entries()) {
+    const twips = Math.round(pt * 20);
+    if (pt > 0 && (twips / 20 !== pt || !add(i, 1, twips))) return;
+  }
+  if (!add(0, colCount, width(properties, "tblW"))) return;
+  for (const row of rows) {
+    const trPr = row.trPr.split(/<w:trPrChange\b/, 1)[0];
+    if (row.before && !add(0, row.before, width(trPr, "wBefore"))) return;
+    let col = row.before;
+    for (const cell of row.cells) {
+      const tcPr = cell.tcPr.split(/<w:tcPrChange\b/, 1)[0];
+      if (!add(col, cell.span, width(tcPr, "tcW"))) return;
+      col += cell.span;
+    }
+    if (row.after && !add(col, row.after, width(trPr, "wAfter"))) return;
+  }
+  if (edges.size !== colCount + 1) return;
+
+  const positions = new Map([[0, 0]]);
+  const pending = [0];
+  while (pending.length) {
+    const from = pending.pop()!;
+    for (const [to, delta] of edges.get(from)!) {
+      const x = positions.get(from)! + delta;
+      if (x < 0 || !Number.isSafeInteger(x)) return;
+      if (positions.has(to)) {
+        if (positions.get(to) !== x) return;
+      } else {
+        positions.set(to, x);
+        pending.push(to);
+      }
+    }
+  }
+  if (positions.size !== colCount + 1) return;
+  const widths = Array.from({ length: colCount }, (_, i) => (positions.get(i + 1)! - positions.get(i)!) / 20);
+  if (widths.every(w => w > 0)) return widths;
+}
+
 /** Resolve each table independently before text boxes and nested tables
  * are flattened. Offsets refer to the story after tracked deletions. */
 function wordCellVisibility(xml: string, styles: WordStyleSheet) {
@@ -3819,7 +3891,8 @@ export class DocxCanvasParser {
     if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
     const knownWidths = rawColWidthsPt.filter(w => Number.isFinite(w) && w > 0);
     const typicalWidth = knownWidths.length ? knownWidths.reduce((a, b) => a + b, 0) / knownWidths.length : maxWidthPt / colCount;
-    const widths = Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
+    const widths = fixedGridWidths(grid) ??
+      Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
     const totalRawW = widths.reduce((a, b) => a + b, 0);
     const colWidthsPt = gridTrackSizes(widths, totalRawW > maxWidthPt ? maxWidthPt / totalRawW : 1);
 

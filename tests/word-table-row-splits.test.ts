@@ -431,3 +431,78 @@ it("keeps an oversized paragraph that cannot fit even without the heading indivi
   expect(frames.map(e => e.bounds.height)).toEqual([20, 920]);
   expect(canvasDocument.diagnostics.warnings.some(s => s.includes("indivisible"))).toBe(true);
 });
+
+// A missing grid track must be resolved before cells wrap and rows paginate.
+async function measuredGrid(widths: number[], body: string, props = "", layout = "fixed") {
+  const columns = widths.map(w => w ? '<w:gridCol w:w="' + w + '"/>' : '<w:gridCol/>').join("");
+  const grid = columns ? "<w:tblGrid>" + columns + "</w:tblGrid>" : "";
+  const xml = '<w:document><w:body><w:tbl><w:tblPr>' + props + '<w:tblLayout w:type="' + layout +
+    '"/></w:tblPr>' + grid + body + '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="3840"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>';
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  return new CanvasPipeline().convertDocxToHwpx(input);
+}
+
+function sizedCell(twips: number, text = "A", span = 1) {
+  const width = twips ? '<w:tcW w:type="dxa" w:w="' + twips + '"/>' : "";
+  const merge = span > 1 ? '<w:gridSpan w:val="' + span + '"/>' : "";
+  return '<w:tc><w:tcPr>' + width + merge + '</w:tcPr><w:p><w:pPr><w:widowControl w:val="0"/>' +
+    '<w:spacing w:before="0" w:after="0" w:lineRule="exact" w:line="240"/></w:pPr>' +
+    '<w:r><w:rPr><w:sz w:val="16"/></w:rPr><w:t>' + text + "</w:t></w:r></w:p></w:tc>";
+}
+
+it.each([[], [1000], [1000, 0, 3000]].map(widths => ({ widths })))(
+  "uses fixed Word cell widths before wrapping Korean text and repeating headers (case %#)", async ({ widths }) => {
+    const makeRow = (i: number) => "<w:tr><w:trPr><w:cantSplit/>" + (i ? "" : "<w:tblHeader/>") + "</w:trPr>" +
+      sizedCell(1000, "R" + i) + sizedCell(1400, i ? "가나다라마바사 아자차카타파하 가나다라 라인 테스트 텍스트" : "H") +
+      sizedCell(3000, "C" + i) + "</w:tr>";
+    const result = await measuredGrid(widths, Array.from({ length: 9 }, (_, i) => makeRow(i)).join(""));
+    const docx = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+    for (const route of [result, await new CanvasPipeline().convertDocxToHwpx(docx)]) {
+      expect(route.canvasDocument.pages).toHaveLength(4);
+      for (const [i, page] of route.canvasDocument.pages.entries()) {
+        const table = page.elements.find(e => e.tableData)!.tableData!;
+        expect(table.colWidthsPt).toEqual([50, 70, 150]);
+        expect(table.rowHeightsPt).toEqual([12, 48, 48]);
+        expect(table.cells.map(row => row[0].textRuns[0].text)).toEqual(["R0", "R" + (2 * i + 1), "R" + (2 * i + 2)]);
+      }
+      const hwpx = await JSZip.loadAsync(route.hwpxBuffer!);
+      const xml = await hwpx.file("Contents/section0.xml")!.async("string");
+      expect(xml.match(/<hp:cellSz width="7000" height="4800"/g)).toHaveLength(8);
+    }
+  });
+
+it("solves connected fixed widths across overlapping spans in either row order", async () => {
+  const left = "<w:tr>" + sizedCell(2400, "AB", 2) + sizedCell(0) + "</w:tr>";
+  const right = "<w:tr>" + sizedCell(0) + sizedCell(4400, "BC", 2) + "</w:tr>";
+  for (const rows of [left + right, right + left]) {
+    const doc = await measuredGrid([1000], rows);
+    expect(doc.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([50, 70, 150]);
+  }
+});
+
+it("resolves fixed widths across omitted columns and the table total", async () => {
+  const body = "<w:tr>" + sizedCell(0).repeat(3) + "</w:tr>";
+  const props = '<w:gridBefore w:val="1"/><w:gridAfter w:val="1"/>' +
+    '<w:wBefore w:type="dxa" w:w="1000"/><w:wAfter w:type="dxa" w:w="3000"/>';
+  const omitted = "<w:tr><w:trPr>" + props + "</w:trPr>" + sizedCell(0) + "</w:tr>";
+  const total = '<w:tblW w:type="dxa" w:w="5400"/>';
+  for (const doc of [await measuredGrid([0, 1400, 0], body + omitted), await measuredGrid([1000, 0, 3000], body, total)]) {
+    expect(doc.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([50, 70, 150]);
+  }
+});
+
+it("leaves conflicting, non-absolute, historical and auto-layout widths out of fixed grid recovery", async () => {
+  const body = "<w:tr>" + sizedCell(0) + sizedCell(1400) + sizedCell(0) + "</w:tr>";
+  const grid = [1000, 0, 3000];
+  for (const doc of [
+    await measuredGrid(grid, body + body.replace("1400", "1410")),
+    await measuredGrid(grid, body, '<w:tblW w:type="dxa" w:w="5500"/>'),
+    await measuredGrid(grid, body.replace("dxa", "pct")),
+    await measuredGrid(grid, body.replace("1400", "1e3")),
+    await measuredGrid(grid, body.replace(/<w:tcW[^>]*>/, "<w:tcPrChange><w:tcPr>$&</w:tcPr></w:tcPrChange>")),
+    await measuredGrid(grid, body, "", "autofit"),
+  ]) {
+    expect(doc.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([50, 100, 150]);
+  }
+});
