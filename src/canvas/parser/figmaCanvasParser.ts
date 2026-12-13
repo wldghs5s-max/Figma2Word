@@ -571,6 +571,15 @@ export function synthesizeVectorIconPath(
   );
 }
 
+// Group approximate rows, then read each row from left to right.
+function compareFramePosition(a: FigmaNode, b: FigmaNode): number {
+  const boxA = a.absoluteBoundingBox || { x: 0, y: 0 };
+  const boxB = b.absoluteBoundingBox || { x: 0, y: 0 };
+  const rowA = Math.round(boxA.y / 100);
+  const rowB = Math.round(boxB.y / 100);
+  return rowA - rowB || boxA.x - boxB.x;
+}
+
 export class FigmaCanvasParser {
   private imageMap: Record<string, string>;
   private scalePolicy: ScalePolicy;
@@ -608,7 +617,32 @@ export class FigmaCanvasParser {
       this.imageMap = { ...input.imageMap, ...this.imageMap };
     }
 
-    let roots: FigmaNode[];
+    const roots: FigmaNode[] = [];
+    const selected = this.selectedFrameIds;
+    const seen = new Set<string>();
+    const addRoot = (root: FigmaNode, key?: string) => {
+      if (!selected) {
+        roots.push(root);
+        return;
+      }
+      // Resolve explicit choices before page discovery can combine short
+      // sections with their siblings. A selected subtree is already complete.
+      const matches: FigmaNode[] = [];
+      const visit = (node: FigmaNode) => {
+        if (node.visible === false) return;
+        if (selected.has(node.id) || (node === root && key !== undefined && selected.has(key))) {
+          if (!seen.has(node.id)) {
+            seen.add(node.id);
+            matches.push(node);
+          }
+          return;
+        }
+        node.children?.forEach(visit);
+      };
+      visit(root);
+      roots.push(...matches.sort(compareFramePosition));
+    };
+
     const notices: string[] = [];
     const warnings: string[] = [];
     if (
@@ -616,13 +650,13 @@ export class FigmaCanvasParser {
       input.figmaNode &&
       typeof input.figmaNode === "object"
     ) {
-      roots = [input.figmaNode];
+      addRoot(input.figmaNode);
     } else if (
       "document" in input &&
       input.document &&
       typeof input.document === "object"
     ) {
-      roots = [input.document];
+      addRoot(input.document);
     } else if (
       "nodes" in input &&
       input.nodes &&
@@ -630,7 +664,6 @@ export class FigmaCanvasParser {
     ) {
       // Each entry is an independent selection, not a child of a synthetic
       // canvas. Preserve response order even when canvas coordinates overlap.
-      roots = [];
       let invalid = 0;
       for (const [key, entry] of Object.entries((input as FigmaNodesResponse).nodes)) {
         if (!entry || typeof entry !== "object") {
@@ -642,22 +675,16 @@ export class FigmaCanvasParser {
           invalid++;
           continue;
         }
-        if (!this.selectedFrameIds || this.selectedFrameIds.has(node.id) || this.selectedFrameIds.has(key)) {
-          roots.push(node);
-        } else if (node.type === "DOCUMENT" || node.type === "CANVAS") {
-          // A cached response may wrap the selected frames in their page.
-          // Never fall back to the entire container if nothing matched.
-          roots.push(...this.discoverPageFrames(node));
-        }
+        addRoot(node, key);
       }
       if (invalid) warnings.push(`Skipped ${invalid} invalid Figma nodes.`);
-      if (!roots.length && this.selectedFrameIds) {
-        throw new Error("No selected Figma nodes found in the response.");
-      }
     } else {
-      roots = [input as FigmaNode];
+      addRoot(input as FigmaNode);
     }
 
+    if (!roots.length && selected) {
+      throw new Error("No selected Figma nodes found in the response.");
+    }
     const rootNode = roots[0];
     if (
       !rootNode ||
@@ -741,9 +768,6 @@ export class FigmaCanvasParser {
             c.type === "VECTOR" ||
             c.type === "ELLIPSE",
         );
-        const allFramesSelected =
-          !this.selectedFrameIds ||
-          frameChildren.every((f) => this.selectedFrameIds!.has(f.id));
         const allFramesAreShortSections =
           frameChildren.length >= 1 &&
           frameChildren.every(
@@ -755,7 +779,6 @@ export class FigmaCanvasParser {
           leafChildren.length > 0 && frameChildren.length > 0;
 
         if (
-          allFramesSelected &&
           allFramesAreShortSections &&
           (hasMixedLeafAndFrames || frameChildren.length >= 2)
         ) {
@@ -806,11 +829,6 @@ export class FigmaCanvasParser {
           continue;
         }
 
-        // If frame selection filter is active
-        if (this.selectedFrameIds && !this.selectedFrameIds.has(child.id)) {
-          continue;
-        }
-
         // Check if child is a frame or component
         if (
           child.type === "FRAME" ||
@@ -818,7 +836,7 @@ export class FigmaCanvasParser {
           child.type === "GROUP"
         ) {
           // If it is a GROUP, filter out non-screen guide/measurement plugin containers
-          if (child.type === "GROUP" && !this.selectedFrameIds) {
+          if (child.type === "GROUP") {
             const name = (child.name || "").trim().toLowerCase();
             const hasGuideChildren =
               Array.isArray(child.children) &&
@@ -857,17 +875,7 @@ export class FigmaCanvasParser {
       candidateFrames.push(root);
     }
 
-    // Sort candidate frames in reading order (top-to-bottom, left-to-right)
-    candidateFrames.sort((a, b) => {
-      const boxA = a.absoluteBoundingBox || { x: 0, y: 0 };
-      const boxB = b.absoluteBoundingBox || { x: 0, y: 0 };
-      const rowA = Math.round(boxA.y / 100);
-      const rowB = Math.round(boxB.y / 100);
-      if (rowA !== rowB) return rowA - rowB;
-      return boxA.x - boxB.x;
-    });
-
-    return candidateFrames;
+    return candidateFrames.sort(compareFramePosition);
   }
 
   /**

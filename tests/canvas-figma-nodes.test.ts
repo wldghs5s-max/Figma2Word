@@ -3,6 +3,7 @@ import { expect, it } from "vitest";
 import type { FigmaNode } from "../src/parser/types.js";
 import { FigmaCanvasParser } from "../src/canvas/parser/figmaCanvasParser.js";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { filterFigmaNodeByFrames } from "../src/pipeline/index.js";
 
 function label(id: string, x: number): FigmaNode {
   return {
@@ -60,4 +61,57 @@ it("retains an explicitly selected frame inside a returned canvas without export
   const result = new FigmaCanvasParser({ selectedFrameIds: ["5:1"] })
     .parse({ nodes: { "0:1": { document: canvas }, "3:1": nodes["3:1"] } });
   expect(result.pages.map(p => p.frameId)).toEqual(["5:1"]);
+});
+
+const short = { ...first, absoluteBoundingBox: { ...first.absoluteBoundingBox!, height: 140 } };
+const loose = label("4:2", 0);
+const sheet: FigmaNode = { id: "0:1", type: "CANVAS", name: "Sheet", children: [short, loose] };
+
+it("keeps auto grouping only for implicit selections", () => {
+  const auto = new FigmaCanvasParser().parse(sheet);
+  expect(auto.pages.map(p => p.frameId)).toEqual(["0:1"]);
+  expect(JSON.stringify(auto.pages)).toContain("Page 4:2");
+  const result = new FigmaCanvasParser({ selectedFrameIds: ["2:1"] }).parse(sheet);
+  expect(result.pages.map(p => p.frameId)).toEqual(["2:1"]);
+  expect(JSON.stringify(result.pages)).not.toContain("Page 4:2");
+});
+
+it("keeps short frames separate and in reading order, skipping unknown IDs", () => {
+  const left = { ...short, id: "3:1", absoluteBoundingBox: { ...short.absoluteBoundingBox, x: 0 }, children: [loose] };
+  const result = new FigmaCanvasParser({ selectedFrameIds: ["2:1", "missing", "3:1"] })
+    .parse({ figmaNode: { ...sheet, children: [short, left] } });
+  expect(result.pages.map(p => p.frameId)).toEqual(["3:1", "2:1"]);
+});
+
+it.each(["GROUP", "SECTION", "FRAME"])("finds selected descendants inside a %s", type => {
+  const wrapper = { id: "0:2", type, name: "Wrapper", children: [loose, first] };
+  const document = { ...sheet, children: [wrapper] };
+  for (const input of [{ document }, { nodes: { "0:1": { document } } }, wrapper]) {
+    const result = new FigmaCanvasParser({ selectedFrameIds: ["2:1"] }).parse(input);
+    expect(result.pages.map(p => p.frameId)).toEqual(["2:1"]);
+    expect(JSON.stringify(result.pages)).not.toContain("Page 4:2");
+  }
+});
+
+it("does not export a selection twice through a page and an individual entry", () => {
+  const result = new FigmaCanvasParser({ selectedFrameIds: ["2:1", "alias"] })
+    .parse({ nodes: { "0:1": { document: { ...sheet, children: [first] } }, "2:1": first, alias: loose } });
+  expect(result.pages.map(p => p.frameId)).toEqual(["2:1", "4:2"]);
+});
+
+it("rejects empty, hidden and unmatched selections across input forms", () => {
+  expect(() => new FigmaCanvasParser({ selectedFrameIds: [] }).parse(first)).toThrow(/selected/i);
+  const parser = new FigmaCanvasParser({ selectedFrameIds: ["2:1"] });
+  for (const input of [loose, { figmaNode: loose }, { document: { ...sheet, visible: false } },
+    { nodes: { "2:1": { ...first, visible: false } } }]) {
+    expect(() => parser.parse(input)).toThrow(/selected/i);
+  }
+});
+
+it("filters unselected direct frames alongside canvases in the web input", () => {
+  const document: FigmaNode = { id: "0:0", name: "File", type: "DOCUMENT", children: [sheet, loose] };
+  const filtered = filterFigmaNodeByFrames(document, ["2:1"]) as FigmaNode;
+  expect(filtered.children?.map(child => child.id)).toEqual(["0:1"]);
+  expect(filtered.children?.[0].children).toEqual([short]);
+  expect(document.children).toEqual([sheet, loose]);
 });

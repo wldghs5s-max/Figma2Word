@@ -121,19 +121,15 @@ export function filterFigmaNodeByFrames(
   const root = "document" in input ? input.document : input;
 
   if (root.type === "DOCUMENT") {
-    const hasCanvasChild = (root.children || []).some((c) => c.type === "CANVAS");
     const newDocument: FigmaNode = {
       ...root,
-      children: hasCanvasChild
-        ? (root.children || []).map((child) =>
-            child.type === "CANVAS"
-              ? {
-                  ...child,
-                  children: (child.children || []).filter((c) => selectedSet.has(c.id)),
-                }
-              : child
-          )
-        : (root.children || []).filter((child) => selectedSet.has(child.id)),
+      children: (root.children || [])
+        .filter((child) => child.type === "CANVAS" || selectedSet.has(child.id))
+        .map((child) =>
+          child.type === "CANVAS"
+            ? { ...child, children: (child.children || []).filter((c) => selectedSet.has(c.id)) }
+            : child
+        ),
     };
     if ("document" in input) {
       return {
