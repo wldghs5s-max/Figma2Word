@@ -14,6 +14,7 @@ export interface MeasuredCellParagraph {
   firstLineLeadingPt?: number;
   keepHeightPt?: number;
   keepLines?: boolean;
+  keepNext?: boolean;
   repeat?: (offset: number) => MeasuredCellParagraph;
   takeLines?: (first: number, available: number) => {
     part: MeasuredCellParagraph; nextLine: number; orphan: boolean; widow: boolean;
@@ -261,9 +262,18 @@ interface MergePiece {
   more: boolean;
   splitLine: boolean;
   splitKeep: boolean;
+  brokenLink?: MeasuredCellParagraph;
   used: number;
   overfull: boolean;
   widow: boolean;
+}
+
+/** The original paragraph identifies an edge in its own cell. Equal
+ * labels or equal counts of separated paragraphs are not equivalent. */
+function brokenLink(parts: MeasuredCellParagraph[], next: CellCursor) {
+  if (next.line || next.paragraph >= parts.length) return;
+  const previous = parts[next.paragraph - 1];
+  return previous?.keepNext ? previous : undefined;
 }
 
 /** If preserving each paragraph would clip a fixed merge, try the same
@@ -288,6 +298,8 @@ function fitFixedLines(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
     // that also avoids leaving a single final line on the next sheet.
     pieces[i].widow = fragment.widow;
     pieces[i].splitKeep = fragment.splitKeep;
+    pieces[i].splitLine = !!start.line || !!fragment.next.line;
+    pieces[i].brokenLink = brokenLink(parts, fragment.next);
     cell.verticalAlign = source.verticalAlign;
     applyFragment(cell, start, fragment);
     cell.heightPt = height;
@@ -332,6 +344,7 @@ function fitMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[
     }
     const height = cell.heightPt;
     pieces[i].used = room - free;
+    pieces[i].brokenLink = brokenLink(parts, { paragraph: first, line: 0 });
     if (first === start) blankContinuation(cell);
     else Object.assign(cell, wordCellContent(parts.slice(start, first)));
     cell.verticalAlign = start ? "top" : source.verticalAlign;
@@ -427,7 +440,8 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
       keepRooms && { nextRoom: () => keepRooms.get(source) ?? 0 });
     if (tracked?.has(source)) {
       (pieces ??= []).push({ source, cell: copy, room: available, used: fragment.used, more: more || fragment.more,
-        splitLine: !!cursor?.line || !!fragment.next.line, splitKeep: fragment.splitKeep, widow: fragment.widow,
+        splitLine: !!cursor?.line || !!fragment.next.line, splitKeep: fragment.splitKeep,
+        brokenLink: brokenLink(paragraphs, fragment.next), widow: fragment.widow,
         overfull: fragment.used > available + fitTolerancePt &&
           heights.slice(copy.row, stop).every((_, i) => fixed(copy.row + i)) });
     }
@@ -536,7 +550,7 @@ function paddedMergePrefixes(
  * replacement on the original sheets. */
 function alignFixedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
-  tracked: ReadonlySet<CanvasTableCell>
+  tracked: ReadonlySet<CanvasTableCell>, existing?: ReadonlySet<MeasuredCellParagraph>
 ) {
   if (!frames.some(f => f.part.pieces?.some(p => p.overfull || p.widow || p.splitKeep))) return;
   if (frames.some(f => f.part.continuation || f.part.carryLastRow)) return;
@@ -564,7 +578,7 @@ function alignFixedRows(
       if (!cell.rowSpan) continue;
       const parts = table.splitParagraphs.get(cell);
       if (!parts) return;
-      const capacity = largest.get(cell) ?? 0;
+      const capacity = existing ? 0 : largest.get(cell) ?? 0;
       let height = 0;
       let padded = false;
       const stop = r + cell.rowSpan;
@@ -635,9 +649,10 @@ function alignFixedRows(
       limits.get(end)?.some(({ cell, maxSpent }) => (spent.get(cell) ?? 0) > maxSpent + fitTolerancePt))) end--;
     if (end <= Math.max(start, table.headerRowCount)) return;
     const next = measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
-      undefined, headingRows, tracked, largest);
+      undefined, headingRows, tracked, existing ? undefined : largest);
     if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
     for (const p of next.pieces ?? []) {
+      if (existing && (p.splitLine || (p.brokenLink && !existing.has(p.brokenLink)))) return;
       const inner = paddedCells.has(p.source) && p.more && end < limit
         ? table.rowMarginsPt[end - 1].bottom + table.rowMarginsPt[end].top : 0;
       const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used) + inner;
@@ -649,6 +664,22 @@ function alignFixedRows(
     start = end;
   }
   if (start === limit) return replacement;
+}
+
+/** If there is no shared cut preserving all links, a whole-paragraph
+ * cut can still remove clipping without separating any new pair. Only
+ * consider the exact links already split in the selected layout. */
+function retryClippedRows(
+  table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
+  tracked: ReadonlySet<CanvasTableCell>
+) {
+  if (!frames.some(f => f.part.pieces?.some(p => p.overfull))) return;
+  const existing = new Set<MeasuredCellParagraph>();
+  for (const { part } of frames) for (const piece of part.pieces ?? []) {
+    if (piece.splitLine) return;
+    if (piece.brokenLink) existing.add(piece.brokenLink);
+  }
+  if (existing.size) return alignFixedRows(table, frames, plan, tracked, existing);
 }
 
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
@@ -866,7 +897,8 @@ export function* wordTableFragments(
       buffered.push({ part: selected, page, space, repeat, headingRows });
       if (newPage) ahead++;
       if (!pending.size) {
-        const aligned = alignFixedRows(table, buffered, plan, tracked);
+        const aligned = alignFixedRows(table, buffered, plan, tracked) ??
+          retryClippedRows(table, buffered, plan, tracked);
         if (aligned) yield* aligned;
         else for (const frame of buffered) yield frame.part;
         buffered.length = 0;

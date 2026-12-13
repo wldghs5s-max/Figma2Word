@@ -3930,7 +3930,7 @@ export class DocxCanvasParser {
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;
         const part: MeasuredCellParagraph = {
-          runs, heightPt: before + layout.height + after, keepLines: pStyle.keepLines,
+          runs, heightPt: before + layout.height + after, keepLines: pStyle.keepLines, keepNext: pStyle.keepNext,
           firstLineLeadingPt: layout.firstLineLeadingPt,
           layout: {
             paragraphIndent: layout.paragraphIndent,

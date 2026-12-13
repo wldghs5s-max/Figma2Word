@@ -663,3 +663,27 @@ it.each([
     }
   }
 });
+
+it.each([
+  { neighbor: [5, 4], counts: [5, 4], lines: [5, 4] },
+  { neighbor: [3, 6], counts: [6, 3], lines: [3, 6] },
+  { neighbor: [2, 6, 1], counts: [6, 3], lines: [2, 7] },
+])("only reuses a broken link if the same paragraphs stay separated beside $neighbor", async ({
+  neighbor, counts, lines,
+}) => {
+  await checkLinkedRows(6, counts, [
+    { sizes: [3, 1, 1, 4], links: [0, 2] }, { sizes: neighbor },
+  ], [[5, 4], lines]);
+});
+
+it("recovers both fixed columns at an existing separation without breaking another link", async () => {
+  await checkLinkedRows(5, [4, 4], [
+    { sizes: [3, 1, 4], links: [1] }, { sizes: [4, 4] },
+  ], [[4, 4], [4, 4]]);
+});
+
+it("does not introduce a new broken link in another merged column just to fit its neighbor", async () => {
+  await checkLinkedRows(6, [6, 3], [
+    { sizes: [3, 1, 1, 4], links: [0, 2] }, { sizes: [5, 1, 3], links: [0] },
+  ], [[5, 4], [6, 3]]);
+});
