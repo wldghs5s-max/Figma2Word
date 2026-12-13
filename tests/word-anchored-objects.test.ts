@@ -676,3 +676,61 @@ it.each(["drawing", "vml"])("keeps fixed %s picture baselines when empty lines h
     }
   }
 });
+
+async function characterStyles(buffer: Uint8Array) {
+  const pkg = await JSZip.loadAsync(buffer);
+  const section = await pkg.file("Contents/section0.xml")!.async("string");
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  const styles = [...header.matchAll(/<hh:charPr id="(\d+)"[^>]*>[\s\S]*?<\/hh:charPr>/g)];
+  const refs = new Set(Array.from((header + section).matchAll(/\bcharPrIDRef="(\d+)"/g), m => Number(m[1])));
+  expect(styles.map(m => Number(m[1]))).toEqual(styles.map((_, i) => i));
+  expect(Number(header.match(/<hh:charProperties itemCnt="(\d+)"/)?.[1])).toBe(styles.length);
+  expect([...refs].sort((a, b) => a - b)).toEqual(styles.map((_, i) => i));
+  expect(header).toMatch(/<hh:style\b[^>]*engName="Normal"[^>]*charPrIDRef="0"/);
+  return { section, resolve: (id: string) => styles[Number(id)][0] };
+}
+
+it.each(["drawing", "vml"])("emits only referenced HWPX styles for %s pictures and their trailing blank lines", async kind => {
+  const icon = (h: number) => kind === "drawing"
+    ? asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="304800" cy="' + h * 12700 + '"'))
+    : inlineVmlImage.replace("height:8pt", "height:" + h + "pt");
+  const row = paragraph("").replace('w:line="400"', 'w:line="600"')
+    .replace("<w:t></w:t>", icon(5) + "<w:br/>" + icon(24) + "<w:br/><w:br/>");
+  for (const { hwpxBuffer } of await paths("body", icon(5), true, row + paragraph("Next"))) {
+    const { section, resolve } = await characterStyles(hwpxBuffer!);
+    const runs = [...section.matchAll(/<hp:run charPrIDRef="(\d+)">(<hp:pic\b|<hp:t\/>|<hp:t>Next)/g)];
+    expect(runs.map(m => m[2])).toEqual(["<hp:pic", "<hp:pic", "<hp:t/>", "<hp:t/>", "<hp:t>Next"]);
+    expect(resolve("0")).toContain('height="1000"');
+    expect(resolve(runs[4][1])).toContain('<hh:offset hangul="0"');
+  }
+});
+
+it.each(["body", "header", "footer"])("keeps %s text styles after removing the unused style of a manual break", async story => {
+  const part = (sz: number, color: string, content: string) =>
+    '<w:r><w:rPr><w:sz w:val="' + sz + '"/><w:color w:val="' + color + '"/></w:rPr>' + content + '</w:r>';
+  const row = "<w:p>" + part(20, "112233", "<w:t>First</w:t>") + part(36, "445566", "<w:br/>") +
+    part(24, "778899", "<w:t>Last</w:t>") + "</w:p>";
+  for (const { hwpxBuffer } of await paths(story, "", true, row)) {
+    const { section, resolve } = await characterStyles(hwpxBuffer!);
+    for (const [word, color] of [["First", "112233"], ["Last", "778899"]]) {
+      const run = section.match(new RegExp('<hp:run charPrIDRef="(\\d+)"><hp:t>' + word + '</hp:t>'));
+      expect(resolve(run![1])).toContain('textColor="#' + color + '"');
+    }
+  }
+});
+
+it("remaps double-digit IDs without treating escaped text as HWPX markup", async () => {
+  const literal = '&lt;hp:run charPrIDRef=&quot;1&quot;&gt;';
+  const label = (i: number) => i === 0 ? literal : "Item " + i;
+  const color = (i: number) => (100000 + i).toString();
+  const run = (i: number, content: string) =>
+    '<w:r><w:rPr><w:color w:val="' + color(i) + '"/></w:rPr>' + content + '</w:r>';
+  const row = "<w:p>" + Array.from({ length: 12 }, (_, i) =>
+    (i ? run(100 + i, "<w:br/>") : "") + run(i, "<w:t>" + label(i) + "</w:t>")).join("") + "</w:p>";
+  for (const { hwpxBuffer } of await paths("body", "", true, row)) {
+    const { section, resolve } = await characterStyles(hwpxBuffer!);
+    const runs = [...section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t>([^<]+)<\/hp:t>/g)];
+    expect(runs.map(m => m[2])).toEqual(Array.from({ length: 12 }, (_, i) => label(i)));
+    for (const [i, match] of runs.entries()) expect(resolve(match[1])).toContain('textColor="#' + color(i) + '"');
+  }
+});

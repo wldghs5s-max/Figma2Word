@@ -276,6 +276,30 @@ interface CharPrKey {
 }
 
 
+interface CharPrEntry {
+  id: number;
+  key: CharPrKey;
+}
+
+/** A break or paragraph mark may supply the style of an empty line.
+ * Only the final runs tell us which styles were actually needed. Preserve
+ * Normal (0) and registration order when closing gaps in the ID table. */
+function compactCharacterStyles(section: string, entries: CharPrEntry[]) {
+  if (entries.length < 2) return { section, entries };
+  const ref = /(<hp:run\b[^>]*?\scharPrIDRef=")(\d+)"/g;
+  const used = new Set([0]);
+  for (const match of section.matchAll(ref)) used.add(Number(match[2]));
+  if (used.size === entries.length) return { section, entries };
+
+  const ids: number[] = [];
+  const retained = entries.filter(entry => used.has(entry.id)).map((entry, id) => {
+    ids[entry.id] = id;
+    return { id, key: entry.key };
+  });
+  const xml = section.replace(ref, (_, prefix, value) => prefix + ids[Number(value)] + '"');
+  return { section: xml, entries: retained };
+}
+
 export interface BorderFillEntry {
   id: number;
   faceColor: string;
@@ -631,7 +655,7 @@ export class HwpxCanvasRenderer {
 
     // Dynamic style registries
     const charPrRegistry = new Map<string, number>(); // serializedKey -> id
-    const charPrList: { id: number; key: CharPrKey }[] = [];
+    const charPrList: CharPrEntry[] = [];
 
     const registerFont = (name: string) => {
       const face = hangulFont(name)?.face ?? name;
@@ -807,10 +831,11 @@ export class HwpxCanvasRenderer {
     // 7. Contents/section0.xml (builds shapes & populates charPrRegistry / paraPrRegistry / borderFillRegistry)
     const characters = { id: getCharPrId, calibri: new CalibriFallback() };
     const section0Xml = this.buildSection0Xml(doc, imageBinMap, gradientBrush, characters, getParaPrId, getBorderFillId);
-    writeXmlPart(zip, "Contents/section0.xml", section0Xml);
+    const compact = compactCharacterStyles(section0Xml, charPrList);
+    writeXmlPart(zip, "Contents/section0.xml", compact.section);
 
     // 8. Contents/header.xml (outputs registered fontfaces, charPr, paraPr & borderFill styles)
-    writeXmlPart(zip, "Contents/header.xml", this.buildHeaderXml(charPrList, fontRegistry, paraPrList, borderFillList, characters.calibri.enabled));
+    writeXmlPart(zip, "Contents/header.xml", this.buildHeaderXml(compact.entries, fontRegistry, paraPrList, borderFillList, characters.calibri.enabled));
     const binaries = [...imageBinMap.values(), ...textures.values()];
     writeXmlPart(zip, "META-INF/manifest.xml", this.buildManifestXml(binaries));
     writeXmlPart(zip, "Contents/content.hpf", this.buildContentHpf(doc, binaries));
@@ -906,7 +931,7 @@ ${items}
   }
 
   private buildHeaderXml(
-    charPrList: { id: number; key: CharPrKey }[],
+    charPrList: CharPrEntry[],
     fontRegistry: Map<string, number>,
     paraPrList: ParaPrEntry[],
     borderFillList: BorderFillEntry[],
