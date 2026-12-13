@@ -758,3 +758,26 @@ it("recovers exact twips after subtracting fractional A4 margins for a percentag
   const doc = await new CanvasPipeline().convertDocxToHwpx(bytes);
   expect(doc.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([106.3, 212.6, 106.3]);
 });
+
+it.each(["before", "after", "both"])("counts explicit %s omissions in a full percentage partition", async side => {
+  const total = '<w:tblW w:type="pct" w:w="75%"/>';
+  const before = '<w:gridBefore w:val="1"/><w:wBefore w:type="pct" w:w="20%"/>';
+  const after = '<w:gridAfter w:val="1"/><w:wAfter w:type="pct" w:w="2750"/>';
+  const row = "<w:tr><w:trPr>" + (side === "after" ? "" : before) + (side === "before" ? "" : after) +
+    "</w:trPr>" + (side === "after" ? percentCell(1000) : "") + percentCell(1250, "안쪽") +
+    (side === "before" ? percentCell(2750) : "") + "</w:tr>";
+  const result = await measuredGrid([], row, total);
+  const table = result.canvasDocument.pages[0].elements[0].tableData!;
+  expect(table.colWidthsPt).toEqual([54, 67.5, 148.5]);
+  expect(table.cells[0].find(c => c.textRuns[0].text === "안쪽")?.col).toBe(1);
+});
+
+it("keeps estimates for an omitted edge with a missing, contradictory or non-percentage width", async () => {
+  const total = '<w:tblW w:type="pct" w:w="75%"/>';
+  for (const hint of ["", '<w:wAfter w:type="pct" w:w="50%"/>', '<w:wAfter w:type="dxa" w:w="2970"/>']) {
+    const row = '<w:tr><w:trPr><w:gridAfter w:val="1"/>' + hint + "</w:trPr>" +
+      percentCell(1000) + percentCell(1250) + "</w:tr>";
+    const result = await measuredGrid([], row, total);
+    expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([120, 120, 120]);
+  }
+});

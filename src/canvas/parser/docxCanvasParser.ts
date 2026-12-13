@@ -1699,9 +1699,9 @@ function solveFixedGrid(grid: WordGrid, total: number, mode: "absolute" | "mixed
       col += cell.span;
     }
     if (row.after && !add(col, row.after, width(trPr, "wAfter"))) return;
-    // A percentage table total is only a basis for complete partitions.
-    // The final boundary also enforces a sum of exactly 100% on each row.
-    if (mode === "partition" && (row.before || row.after || col !== colCount)) return;
+    // Omitted edges count only with explicit percentages, checked by
+    // width() above. Require full coverage as well as a sum of 100%.
+    if (mode === "partition" && col + row.after !== colCount) return;
   }
   if (!edges.has(0) || !edges.has(colCount)) return;
 
