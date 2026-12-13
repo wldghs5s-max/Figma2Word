@@ -618,6 +618,34 @@ it("merges inherited and direct stops by position, including an explicit clear",
   expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([9800, 2600]);
 });
 
+it.each(["body", "cell"])("preserves tab stops relative to the indented %s and resets after a break", async where => {
+  const props = leftStops + '<w:ind w:left="365" w:firstLine="195"/>';
+  const p = paragraph("가" + tabToken + "나</w:t><w:br/><w:t>가" + tabToken + "다" + tabToken + "끝", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const { canvasDocument, xml } = await convert(body);
+  const tabs = (s: string) => Array.from(s.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+  expect(tabs(xml)).toEqual([3200, 4175, 6000]);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+  const positions = Array.from(word.matchAll(/<w:tab w:val="left" w:pos="(\d+)"/g), m => Number(m[1]));
+  expect(positions).toEqual(where === "body" ? [1075, 2515] : [1440, 2880]);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(tabs(section)).toEqual(tabs(xml));
+});
+
+it("wraps before a tab when only the first line has insufficient width", async () => {
+  const props = '<w:tabs><w:tab w:val="left" w:pos="1640"/></w:tabs>' +
+    '<w:ind w:left="360" w:firstLine="250" w:right="4580"/>';
+  const p = paragraph("ABCDEFGHIJ ABCD" + tabToken + "END", 0, 0, props, 20)
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier New"/><w:sz w:val="24"/></w:rPr>');
+  const { xml, pages } = await convert(p + paragraph("Next"));
+  expect(xml).toContain('<hp:tab width="3520"');
+  expect(pages[0].elements[1].bounds.y).toBe(70);
+});
+
 it("leaves unrelated tab stops and tab leaders outside list alignment", async () => {
   const props = '<w:tabs><w:tab w:pos="720" w:val="left"/></w:tabs><w:ind w:left="720" w:hanging="720"/>';
   const p = paragraph("X</w:t><w:tab/><w:t>Y", 0, 0, props);

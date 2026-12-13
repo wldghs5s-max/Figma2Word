@@ -218,7 +218,7 @@ export interface CanvasTextRun {
   paragraphMark?: boolean;
   /** A trailing space represents a measured Word tab, including list labels. */
   listTabWidthPt?: number;
-  /** Explicit left tab position from the paragraph origin, in points. */
+  /** Explicit left tab position relative to the start of following lines, in points. */
   tabStopPt?: number;
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };

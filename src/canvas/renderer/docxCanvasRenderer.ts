@@ -58,7 +58,8 @@ function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, 
 
 /** Canvas measures the left margin from the outermost line. Word uses the following lines. */
 function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], runs: CanvasTextRun[]) {
-  const positions = new Set(runs.flatMap(r => r.tabStopPt && r.listTabWidthPt ? [ptToTwip(r.tabStopPt)] : []));
+  const positions = new Set(runs.flatMap(r => r.tabStopPt && r.listTabWidthPt
+    ? [ptToTwip(r.tabStopPt + (indent?.leftPt ?? 0))] : []));
   const stops = positions.size ? "<w:tabs>" + [...positions].sort((a, b) => a - b)
     .map(pos => '<w:tab w:val="left" w:pos="' + pos + '"/>').join("") + "</w:tabs>" : "";
   if (!indent) return stops;

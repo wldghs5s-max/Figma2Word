@@ -25,33 +25,43 @@ export function mergeTabStops(...levels: (WordTabStop[] | undefined)[]) {
   return stops.size ? [...stops.values()].sort((a, b) => a.twips - b.twips) : undefined;
 }
 
+interface LeftTabStops {
+  positions: number[];
+  firstLinePt: number;
+}
+
 export function leftTabStops(style: WordIndent & { tabStops?: WordTabStop[]; align?: string; numId?: string }) {
-  if (style.leftTwips || style.firstLineTwips || style.numId || (style.align && style.align !== "left")) return;
+  const left = style.leftTwips ?? 0, first = style.firstLineTwips ?? 0;
+  if (left < 0 || first < 0 || style.numId || (style.align && style.align !== "left")) return;
   const stops = style.tabStops?.filter(s => s.kind !== "clear");
   if (stops?.length && stops.every(s => s.kind === "left" && Number.isSafeInteger(s.twips) && s.twips > 0)) {
-    return stops.map(s => s.twips / 20);
+    // A body box already includes the left indent in its page coordinate.
+    // A cell keeps it on the paragraph. Measure relative to the same origin.
+    const positions = stops.filter(s => s.twips > left).map(s => (s.twips - left) / 20);
+    if (positions.length) return { positions, firstLinePt: first / 20 };
   }
 }
 
 /** Only actual w:tab tokens advance to a stop. Literal spaces stay measurable text. */
 export function measureLeftTabs(
-  runs: CanvasTextRun[], tabs: Set<number>, stops: number[], width?: number, splitHangul = false
+  runs: CanvasTextRun[], tabs: Set<number>, stops: LeftTabStops, width?: number, splitHangul = false
 ) {
   // Match the object offsets used by wordTextLines without putting a
   // replacement character into the editable text of a picture run.
   if (runs.some(r => r.inlinePicture)) {
     runs = runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" + r.text } : r);
   }
-  let cursor = 0;
+  let cursor = stops.firstLinePt;
   for (const [index, run] of runs.entries()) {
     if (tabs.has(index)) {
       // A soft wrap starts a new tab ruler just like a manual break.
       if (width && width > 0 && cursor > width) {
         const prefix = runs.slice(0, index);
-        const last = wordTextLines(prefix, width, width, splitHangul).at(-1)!;
-        cursor = wordTextWidth(wordRunSlicer(prefix)(last.start, last.end));
+        const firstWidth = Math.max(1, width - stops.firstLinePt);
+        const last = wordTextLines(prefix, width, firstWidth, splitHangul).at(-1)!;
+        cursor = (last.start ? 0 : stops.firstLinePt) + wordTextWidth(wordRunSlicer(prefix)(last.start, last.end));
       }
-      const next = stops.find(pt => pt > cursor + 1e-6);
+      const next = stops.positions.find(pt => pt > cursor + 1e-6);
       if (next !== undefined) {
         run.text = " ";
         run.tabStopPt = next;

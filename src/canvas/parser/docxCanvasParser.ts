@@ -761,7 +761,8 @@ function* measureInlineRows(
         } });
       } else if (part.textRuns) runs.push(...part.textRuns);
     }
-    measureParagraphTabs(runs, tabTokens, style, box.followingWidth);
+    const firstLineTwips = (layout.indent?.firstLinePt ?? 0) * 20;
+    measureParagraphTabs(runs, tabTokens, { ...style, firstLineTwips }, box.followingWidth);
     for (const part of parts) {
       if (!part.textRuns?.some(r => tabTokens.has(r))) continue;
       const w = Math.min(width, Math.max(1, wordTextWidth(part.textRuns)));
@@ -2671,7 +2672,8 @@ export class DocxCanvasParser {
   } {
     const indent = wordIndent(style, listLabel, contentWidthPt, continuation);
     const box = wordTextBox(marginLeftPt, contentWidthPt, indent);
-    const runs = this.extractRunsFromParagraphXml(pXml, style, styleSheet, box.followingWidth);
+    const lineStyle = continuation && style.firstLineTwips ? { ...style, firstLineTwips: 0 } : style;
+    const runs = this.extractRunsFromParagraphXml(pXml, lineStyle, styleSheet, box.followingWidth);
     if (!continuation) prependListLabel(runs, listLabel, indent.firstLinePt);
 
     const mark = endMarkRun(pXml, runs, style, styleSheet);
