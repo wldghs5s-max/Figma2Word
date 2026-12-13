@@ -281,3 +281,34 @@ it.each(["visibili&#116;y:hidden", "displa&#x79;:none"])("decodes VML style name
     }
   }
 });
+
+function croppedDrawing(crop: string) {
+  return drawing.replace("<a:stretch/>", "<a:srcRect " + crop + "/><a:stretch/>");
+}
+
+it.each(["anchor", "inline", "vml", "cell"])("reads percentage and fixed-point crops on %s pictures", async kind => {
+  const dml = croppedDrawing('l="12.5%" t="25000" r="6.25%" b="18.75%"');
+  const attrs = 'cropleft="12.5%" croptop="16384f" cropright=".0625" cropbottom="18.75%"';
+  const image = kind === "anchor" ? dml : kind === "inline" ? asInline(dml) :
+    (kind === "vml" ? vml : inlineVmlImage).replace("r:id=", attrs + " r:id=");
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", image)) {
+    const page = canvasDocument.pages[0].elements;
+    const cell = page.find(e => e.tableData)!.tableData!.cells[0][0];
+    const crop = page.find(e => e.imageRef)?.imageCrop ?? cell.textRuns.find(r => r.inlinePicture)?.inlinePicture?.crop;
+    expect(crop).toEqual({ left: .125, top: .25, right: .0625, bottom: .1875 });
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    const xml = await output.file("Contents/section0.xml")!.async("string");
+    expect(xml).toContain('<hp:imgClip left="9" right="70" top="19" bottom="61"/>');
+  }
+});
+
+it.each([".5%", "bad", "42oops"])("keeps other crop edges finite with left=%s", async left => {
+  const xml = asInline(croppedDrawing('l="' + left + '" r="12500"'));
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", xml)) {
+    const table = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+    const pic = table.cells[0][0].textRuns.find(r => r.inlinePicture)?.inlinePicture;
+    expect(pic?.crop).toEqual({ top: 0, bottom: 0, right: .125, left: left === ".5%" ? .005 : 0 });
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    expect(await output.file("Contents/section0.xml")!.async("string")).not.toMatch(/NaN|Infinity/);
+  }
+});

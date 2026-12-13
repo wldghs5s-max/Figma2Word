@@ -77,6 +77,25 @@ function vmlPicture(shape: string) {
   return /^<v:(?:shape|rect)\b/.test(shape) && shape.includes("<v:imagedata") && !shape.includes("<v:textbox");
 }
 
+/** DrawingML normally counts thousandths of a percent, VML uses a
+ * fraction or 16.16 fixed point. An explicit percent sign overrides either
+ * convention. Ignore a malformed edge without poisoning the other three. */
+function wordImageCrop(attrs: Record<string, string>, format: "drawing" | "vml") {
+  const fraction = (edge: "top" | "bottom" | "left" | "right") => {
+    const value = attrs[format === "vml" ? "crop" + edge : edge[0]]?.trim();
+    if (!value) return 0;
+    const parsed = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))([%f]?)$/i.exec(value);
+    if (!parsed) return 0;
+    const unit = parsed[2].toLowerCase();
+    if (unit === "f" && format !== "vml") return 0;
+    const divisor = unit === "%" ? 100 : unit === "f" ? 65536 : format === "drawing" ? 100000 : 1;
+    const n = Number(parsed[1]) / divisor;
+    return Number.isFinite(n) ? Math.max(0, Math.min(0.95, n)) : 0;
+  };
+  const top = fraction("top"), bottom = fraction("bottom"), left = fraction("left"), right = fraction("right");
+  return top || bottom || left || right ? { top, bottom, left, right } : undefined;
+}
+
 // Use the same proportional fit as an inline DrawingML picture.
 function fitVmlPicture(picture: CanvasElement, width: number) {
   const bounds = picture.bounds;
@@ -2617,21 +2636,7 @@ export class DocxCanvasParser {
       if (rId) {
         const resId = relsMap.get(rId);
 
-        const parseVmlCrop = (val?: string): number => {
-          if (!val) return 0;
-          if (val.endsWith("f")) {
-            const num = parseFloat(val.slice(0, -1));
-            return isNaN(num) ? 0 : Math.max(0, Math.min(0.95, num / 65536));
-          }
-          const num = parseFloat(val);
-          return isNaN(num) ? 0 : Math.max(0, Math.min(0.95, num));
-        };
-
-        const cTop = parseVmlCrop(imgAttrs["croptop"]);
-        const cBottom = parseVmlCrop(imgAttrs["cropbottom"]);
-        const cLeft = parseVmlCrop(imgAttrs["cropleft"]);
-        const cRight = parseVmlCrop(imgAttrs["cropright"]);
-        const hasCrop = cTop > 0 || cBottom > 0 || cLeft > 0 || cRight > 0;
+        const imageCrop = wordImageCrop(imgAttrs, "vml");
 
         return {
           id: elementId,
@@ -2643,8 +2648,8 @@ export class DocxCanvasParser {
           rotation,
           style,
           imageRef: resId,
-          imageScaleMode: hasCrop ? "CROP" : "STRETCH",
-          imageCrop: hasCrop ? { top: cTop, bottom: cBottom, left: cLeft, right: cRight } : undefined,
+          imageScaleMode: imageCrop ? "CROP" : "STRETCH",
+          imageCrop,
         };
       }
     }
@@ -3346,19 +3351,8 @@ export class DocxCanvasParser {
         heightPt = Math.round(heightPt * ratio * 100) / 100;
       }
 
-      let imageCrop: CanvasElement["imageCrop"];
-      const srcRectMatch = dXml.match(/<a:srcRect\b[\s\S]*?>/);
-      if (srcRectMatch) {
-        const sr = parseXmlAttributes(srcRectMatch[0]);
-        const frac = (v?: string) => (v ? Math.max(0, Math.min(0.95, parseInt(v, 10) / 100000)) : 0);
-        const top = frac(sr["t"]);
-        const bottom = frac(sr["b"]);
-        const left = frac(sr["l"]);
-        const right = frac(sr["r"]);
-        if (top > 0 || bottom > 0 || left > 0 || right > 0) {
-          imageCrop = { top, bottom, left, right };
-        }
-      }
+      const source = dXml.match(/<a:srcRect\b[^>]*>/)?.[0];
+      const imageCrop = source ? wordImageCrop(parseXmlAttributes(source), "drawing") : undefined;
 
       let xPt = page.margin.left;
       let yPt = cursorY;
