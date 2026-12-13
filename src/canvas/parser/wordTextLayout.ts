@@ -161,7 +161,8 @@ function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof run
   const em = wide ? (/[가-힣]/u.test(ch) ? widths.hangul : widths.wide)
     : ch === " " && widths.space ? widths.space
     : typeof widths.latin === "number" ? widths.latin : widths.latin?.get(ch) ?? 0.56;
-  return Math.max(0, (run.fontSizePt || 10) * em + (run.letterSpacingPt ?? 0));
+  const scale = (run.textScalePct ?? 100) / 100;
+  return Math.max(0, (run.fontSizePt || 10) * em * scale + (run.letterSpacingPt ?? 0));
 }
 
 /** Trailing spaces stay in the text but do not consume the right edge of a wrapped line. */
@@ -292,7 +293,7 @@ function hangulRatio(text: string, includeSpaces: boolean) {
 // Viewer advances these syllables by about 0.97em. An extra glyph
 // can change which line holds an image or the largest text.
 export function matchHangulAdvance(runs: CanvasTextRun[], includeSpaces = false) {
-  const eligible = (run: CanvasTextRun) => !run.inlinePicture &&
+  const eligible = (run: CanvasTextRun) => !run.inlinePicture && run.textScalePct === undefined &&
     hangulFont(run.eastAsiaFontFamily ?? run.fontFamily)?.face === "맑은 고딕";
   for (let i = 0; i < runs.length;) {
     if (!eligible(runs[i])) {
@@ -361,7 +362,7 @@ function applyLineRatios(runs: CanvasTextRun[], text: string, lines: TextLine[],
 export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[], preserveInlineAdvance = false) {
   if (lines.length < 2 || !lines.some((l, i) => i + 1 < lines.length && l.hangulFit?.next)) return;
   const size = runs[0]?.fontSizePt ?? 10;
-  if (runs.some(r => r.inlinePicture || r.listTabWidthPt || r.letterSpacingPt || (r.fontSizePt ?? 10) !== size ||
+  if (runs.some(r => r.inlinePicture || r.listTabWidthPt || r.letterSpacingPt || r.textScalePct !== undefined || (r.fontSizePt ?? 10) !== size ||
       hangulFont(r.fontFamily)?.face !== "맑은 고딕" ||
       hangulFont(r.eastAsiaFontFamily ?? r.fontFamily)?.face !== "맑은 고딕")) return;
   const caps: number[] = [];
@@ -838,7 +839,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     const tab = ch === " " && index + ch.length === runEnd ? run.listTabWidthPt : undefined;
     const advance = tab ?? picture?.widthPt ?? advancePt(ch, run, widths, wide);
     const loss = widths.latin === courierNew && !wide && !picture && !tab && advance > 0
-      ? size * (courierNew - 0.6) : 0;
+      ? size * (courierNew - 0.6) * ((run.textScalePct ?? 100) / 100) : 0;
     if (!word || !inWord || hangul !== inHangul) {
       wordStart = index;
       wordWidth = wordHeight = wordRounding = 0;

@@ -6,7 +6,7 @@ import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { lineHeightSuffix } from "../geometry/vmlLineHeight.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
-import { fontSizeHint } from "../utils/wordFontSize.js";
+import { autoFitHint, fontSizeHint } from "../utils/wordFontSize.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import { inlineParagraphs, renderPageRuns, textFontSize } from "./inlineParagraphs.js";
 import {
@@ -101,10 +101,10 @@ function wordRunXml(
   const kernXml = run.kerningMinPt !== undefined && (run.kerningMinPt > 0 || !isTableCell)
     ? `<w:kern w:val="${Math.round(run.kerningMinPt * 2)}"/>`
     : "";
-  const textScaleXml =
-    textScalePct < 100 && doesRunNeedEastAsiaScale(run)
-      ? `<w:w w:val="${textScalePct}"/>`
-      : "";
+  const fit = textScalePct < 100 && doesRunNeedEastAsiaScale(run);
+  const scale = run.textScalePct ?? (fit ? textScalePct : undefined);
+  const textScaleXml = scale === undefined ? "" :
+    '<w:w w:val="' + scale + '"' + (run.textScalePct === undefined ? autoFitHint(scale) : "") + '/>';
 
   const tab = !!run.listTabWidthPt && run.text.endsWith(" ");
   const lines = (tab ? run.text.slice(0, -1) : run.text).split(/\r\n|\r|\n/);
@@ -119,7 +119,7 @@ function wordRunXml(
   // fallback fonts here would turn them into overrides on the next import.
   if (drawing && !run.text && !run.fontFamily && !run.highAnsiFontFamily && !run.eastAsiaFontFamily &&
       fontSizeHalfPt === defaultHalfPoints && !run.color && !boldXml && !italicXml && !uXml &&
-      !strikeXml && !letterSpacingXml && !kernXml) {
+      !strikeXml && !letterSpacingXml && !textScaleXml && !kernXml) {
     return `<w:r>
   ${drawing}
 </w:r>`;
@@ -299,6 +299,7 @@ export function computeEastAsiaTextScalePct(
 ): number {
   const runs = elem.textRuns;
   if (!runs || runs.length === 0 || elem.bounds.width <= 0) return 100;
+  if (runs.some(r => r.textScalePct !== undefined)) return 100;
 
   // Exclude explicit newlines unconditionally, including WIDTH_AND_HEIGHT text boxes.
   if (hasHardNewline) return 100;

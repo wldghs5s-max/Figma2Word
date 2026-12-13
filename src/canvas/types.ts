@@ -234,6 +234,8 @@ export interface CanvasTextRun {
   lineHeightRule?: "exact" | "atLeast" | "auto";
   lineHeightPct?: number;
   letterSpacingPt?: number;
+  /** Explicit Word character width, independent of absolute tracking and font substitution. */
+  textScalePct?: number;
   /** Horizontal Hangul scale for measured Word soft wraps in HWPX. */
   hwpxHangulRatioPct?: number;
   /** Changes within this run, in UTF-16 offsets. Word retains the original run. */

@@ -902,3 +902,34 @@ it("round trips the two native Word hyphen elements while keeping their run styl
   expect(xml.match(/<w:(?:noBreakHyphen|softHyphen)\/>/g)).toEqual(["<w:noBreakHyphen/>", "<w:softHyphen/>"]);
   expect((await convert(exported)).section).toContain(expected);
 });
+
+it.each(["Arial", "Courier New", "맑은 고딕"])("scales glyph advances but keeps absolute tracking in %s", fontFamily => {
+  const run = { text: "가AB", fontFamily, fontSizePt: 10 };
+  const natural = wordTextWidth([run]);
+  const wide = { ...run, textScalePct: 150, letterSpacingPt: 1 };
+  expect(wordTextWidth([wide])).toBeCloseTo(natural * 1.5 + 3, 5);
+  expect(wordTextLines([wide], natural + 3, natural + 3).length).toBeGreaterThan(1);
+});
+
+it("keeps signed spacing, horizontal scale and an explicit 100% reset separate in both formats", async () => {
+  const r = (props: string, text: string) => '<w:r><w:rPr>' + props + '</w:rPr><w:t>' + text + '</w:t></w:r>';
+  const p = '<w:p><w:pPr><w:pStyle w:val="Wide"/></w:pPr>' + r("", "한") +
+    r('<w:rStyle w:val="Narrow"/>', "A") + r('<w:w w:val="100"/>', "B") +
+    r('<w:w w:val="80"/><w:spacing w:val="-10"/>', "끝") + '</w:p>';
+  const styles = '<w:styles><w:style w:type="paragraph" w:styleId="Wide"><w:rPr><w:w w:val="125"/></w:rPr></w:style>' +
+    '<w:style w:type="character" w:styleId="Narrow"><w:rPr><w:w w:val="60"/></w:rPr></w:style></w:styles>';
+  const input = new JSZip().file("word/styles.xml", styles).file("word/document.xml", "<w:document><w:body>" + p + "</w:body></w:document>");
+  const { doc, header, section } = await convert(await input.generateAsync({ type: "nodebuffer" }));
+  const runs = doc.pages[0].elements[0].textRuns!;
+  expect(runs.map(r => r.textScalePct)).toEqual([125, 60, 100, 80]);
+  expect(runs[3].letterSpacingPt).toBe(-.5);
+  for (const [i, run] of runs.entries()) {
+    const id = section.match(new RegExp('<hp:run charPrIDRef="(\\d+)"><hp:t>' + run.text + '</hp:t>'))![1];
+    const style = header.match(new RegExp('<hh:charPr id="' + id + '"[\\s\\S]*?</hh:charPr>'))![0];
+    const scale = [125, 60, 100, 80][i];
+    expect(style).toContain('<hh:ratio hangul="' + scale + '" latin="' + scale + '"');
+  }
+  const output = await new DocxCanvasRenderer().renderToBuffer(doc);
+  const xml = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+  expect([...xml.matchAll(/<w:w w:val="(\d+)"/g)].map(m => Number(m[1]))).toEqual([125, 60, 100, 80]);
+});

@@ -5,7 +5,7 @@ import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
 import { readLineHeightHint } from "../geometry/vmlLineHeight.js";
 import { tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
-import { readWordFontSize } from "../utils/wordFontSize.js";
+import { readWordFontSize, readWordScale } from "../utils/wordFontSize.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -130,6 +130,7 @@ interface PartialParagraphStyle extends WordIndent, WordFonts {
   vanish?: boolean;
   kerningMinPt?: number;
   letterSpacingPt?: number;
+  textScalePct?: number;
   numId?: string;
   listLevel?: number;
   fontSizePt?: number;
@@ -153,6 +154,11 @@ interface PartialParagraphStyle extends WordIndent, WordFonts {
   lineHeightPct?: number;
 }
 
+
+function runTextScale(xml: string) {
+  const tag = xml.match(/<w:w\b[^>]*>/)?.[0];
+  return tag ? readWordScale(parseXmlAttributes(tag)) : undefined;
+}
 
 function runLetterSpacingPt(xml: string): number | undefined {
   const tag = xml.match(/<w:spacing\b[^>]*>/)?.[0];
@@ -390,6 +396,7 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
     lineHeightPt: inherited.lineHeightPt,
     lineHeightRule: inherited?.lineHeightRule,
     lineHeightPct: inherited?.lineHeightPct,
+    textScalePct: runTextScale(rXml) ?? inherited.textScalePct,
     letterSpacingPt: runLetterSpacingPt(rXml) ?? inherited.letterSpacingPt,
   };
 }
@@ -928,6 +935,8 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     const rPr = block.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
     const pPr = block.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
     Object.assign(out, fonts.read(rPr));
+    const scale = runTextScale(rPr);
+    if (scale !== undefined) out.textScalePct = scale;
     const spacing = runLetterSpacingPt(rPr);
     if (spacing !== undefined) out.letterSpacingPt = spacing;
     const kern = kerningThreshold(rPr);

@@ -163,3 +163,19 @@ it("leaves sizes exactly representable by Word free of extra markup", async () =
   expect(xml).not.toContain("f2w:");
   expect(via).toEqual(direct);
 });
+
+it("distinguishes automatic Word fallback fitting from a user-edited text scale", async () => {
+  const pipe = new CanvasPipeline();
+  const input = sample({ fontSize: 10 }, false);
+  input.characters = "안녕하세요";
+  input.absoluteBoundingBox = { x: 0, y: 0, width: 45, height: 14 };
+  const source = await pipe.convertFigma(input, { format: "docx", scalePolicy: "1:1" });
+  const pkg = await JSZip.loadAsync(source.docxBuffer!);
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  expect(xml).toMatch(/<w:w w:val="\d+"/);
+  const read = async (bytes: Buffer) => (await pipe.convertDocxToHwpx(bytes)).canvasDocument
+    .pages[0].elements[0].textRuns![0].textScalePct;
+  expect(await read(source.docxBuffer!)).toBeUndefined();
+  pkg.file("word/document.xml", xml.replace(/<w:w w:val="\d+"/, '<w:w w:val="75"'));
+  expect(await read(await pkg.generateAsync({ type: "nodebuffer" }))).toBe(75);
+});

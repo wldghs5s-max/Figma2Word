@@ -258,6 +258,7 @@ interface CharPrKey {
   underline: boolean;
   strike: boolean;
   letterSpacingPct: number;
+  textRatio: number;
   hangulRatio: number;
 }
 
@@ -630,8 +631,8 @@ export class HwpxCanvasRenderer {
       // picture-specific and line-specific formatting on separate styles.
       if (!charPrList.length && run.inlinePicture) {
         getCharPrId({ text: "" });
-      } else if (!charPrList.length && (run.hwpxHangulRatioPct ?? 100) !== 100) {
-        getCharPrId({ ...run, hwpxHangulRatioPct: undefined }, offsetPct);
+      } else if (!charPrList.length && (run.textScalePct ?? run.hwpxHangulRatioPct ?? 100) !== 100) {
+        getCharPrId({ ...run, textScalePct: undefined, hwpxHangulRatioPct: undefined }, offsetPct);
       }
       const font = run.fontFamily?.trim() || "맑은 고딕";
       const fontId = registerFont(font);
@@ -642,6 +643,7 @@ export class HwpxCanvasRenderer {
         run.letterSpacingPt !== undefined && fontSizePt > 0
           ? Math.max(-50, Math.min(50, Math.round((run.letterSpacingPt / fontSizePt) * 100)))
           : 0;
+      const textRatio = Math.min(200, Math.max(50, run.textScalePct ?? 100));
       const key: CharPrKey = {
         offsetPct,
         useKerning: run.kerningMinPt === undefined || (run.kerningMinPt > 0 && fontSizePt >= run.kerningMinPt),
@@ -653,9 +655,10 @@ export class HwpxCanvasRenderer {
         underline: !!run.underline,
         strike: !!run.strike,
         letterSpacingPct,
-        hangulRatio: run.hwpxHangulRatioPct ?? 100,
+        textRatio,
+        hangulRatio: run.textScalePct === undefined ? run.hwpxHangulRatioPct ?? 100 : textRatio,
       };
-      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}_${key.offsetPct}_${key.useKerning}_${key.hangulRatio}`;
+      const serialized = `${fontId}_${eastAsiaId}_${highAnsiId}_${key.fontSizePt}_${key.colorHex}_${key.bold}_${key.italic}_${key.underline}_${key.strike}_${key.letterSpacingPct}_${key.offsetPct}_${key.useKerning}_${key.textRatio}_${key.hangulRatio}`;
       if (charPrRegistry.has(serialized)) {
         return charPrRegistry.get(serialized)!;
       }
@@ -925,7 +928,7 @@ ${items}
         : "";
       charPrEntries += `\n    <hh:charPr id="${id}" height="${heightHwpu}" textColor="#${key.colorHex}" shadeColor="none" useFontSpace="1" useKerning="${key.useKerning ? 1 : 0}" symMark="NONE" borderFillIDRef="1">
       <hh:fontRef hangul="${key.eastAsiaId}" latin="${key.fontId}" hanja="${key.eastAsiaId}" japanese="${key.eastAsiaId}" other="${key.highAnsiId}" symbol="${key.highAnsiId}" user="${key.fontId}"/>
-      <hh:ratio hangul="${key.hangulRatio}" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
+      <hh:ratio hangul="${key.hangulRatio}" latin="${key.textRatio}" hanja="${key.textRatio}" japanese="${key.textRatio}" other="${key.textRatio}" symbol="${key.textRatio}" user="${key.textRatio}"/>
       <hh:spacing hangul="${ls}" latin="${ls}" hanja="${ls}" japanese="${ls}" other="${ls}" symbol="${ls}" user="${ls}"/>
       <hh:relSz hangul="100" latin="100" hanja="100" japanese="100" other="100" symbol="100" user="100"/>
       <hh:offset hangul="${offset}" latin="${offset}" hanja="${offset}" japanese="${offset}" other="${offset}" symbol="${offset}" user="${offset}"/>${emphasisXml}${underlineXml}${strikeXml}
