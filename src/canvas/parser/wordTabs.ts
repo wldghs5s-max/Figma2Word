@@ -34,12 +34,14 @@ export function mergeTabStops(...levels: (WordTabStop[] | undefined)[]) {
   return stops.size ? [...stops.values()].sort((a, b) => a.twips - b.twips) : undefined;
 }
 
+// Left-aligned paragraph. Individual stops may have their own alignment.
 interface LeftTabStops {
   positions: number[];
   formats?: CanvasTabFormat[];
   firstLinePt: number;
   leftPt: number;
   intervalPt?: number;
+  decimalSymbol?: string;
 }
 
 export function defaultTabStopPt(settings: string) {
@@ -51,8 +53,14 @@ export function defaultTabStopPt(settings: string) {
   if (Number.isSafeInteger(twips) && twips > 0) return twips / 20;
 }
 
+export function decimalTabSymbol(settings: string) {
+  const tag = settings.match(/<w:decimalSymbol\b[^>]*>/)?.[0];
+  const symbol = tag && parseXmlAttributes(tag)["w:val"];
+  if (symbol && symbol !== "." && /^\S$/u.test(symbol)) return symbol;
+}
+
 export function leftTabStops(style: WordIndent & {
-  tabStops?: WordTabStop[]; defaultTabPt?: number; align?: string; numId?: string;
+  tabStops?: WordTabStop[]; defaultTabPt?: number; decimalSymbol?: string; align?: string; numId?: string;
 }): LeftTabStops | undefined {
   const left = style.leftTwips ?? 0, first = style.firstLineTwips ?? 0;
   if (left < 0 || first < 0 || style.numId || (style.align && style.align !== "left")) return;
@@ -68,20 +76,25 @@ export function leftTabStops(style: WordIndent & {
   }
   if (positions.length || style.defaultTabPt) {
     const custom = formats.some(f => f.alignment !== "left" || f.leader);
-    return { positions, formats: custom ? formats : undefined,
+    return { positions, formats: custom ? formats : undefined, decimalSymbol: style.decimalSymbol,
       firstLinePt: first / 20, leftPt: left / 20, intervalPt: style.defaultTabPt };
   }
 }
 
 /** Measure just the field following this token, across Word run boundaries.
- * A decimal field without a point aligns at its right edge. */
-function fieldOffset(runs: CanvasTextRun[], tabs: Set<number>, start: number, format?: CanvasTabFormat) {
+ * A field without the configured decimal separator aligns at its right edge. */
+function fieldOffset(
+  runs: CanvasTextRun[], tabs: Set<number>, start: number, format?: CanvasTabFormat, decimalSymbol = "."
+) {
   if (!format || format.alignment === "left") return 0;
-  const boundary = format.alignment === "decimal" ? /[\r\n.]/ : /[\r\n]/;
   let width = 0;
   for (let i = start; i < runs.length && !tabs.has(i); i++) {
     const run = runs[i];
-    const end = run.text.search(boundary);
+    let end = run.text.search(/[\r\n]/);
+    if (format.alignment === "decimal") {
+      const separator = run.text.indexOf(decimalSymbol);
+      if (separator >= 0 && (end < 0 || separator < end)) end = separator;
+    }
     if (end >= 0) {
       width += wordTextWidth([{ ...run, text: run.text.slice(0, end) }]);
       break;
@@ -140,7 +153,7 @@ export function measureLeftTabs(
           run.wordTabFormats = stops.formats;
           // Preserve an editable tab even if its label outgrows the gap.
           // One HWP unit is the smallest positive advance in the output.
-          const offset = fieldOffset(runs, tabs, index + 1, stops.formats[stopIndex]);
+          const offset = fieldOffset(runs, tabs, index + 1, stops.formats[stopIndex], stops.decimalSymbol);
           if (offset) next = Math.max(cursor + 0.01, next - offset);
         }
         run.listTabWidthPt = next - cursor;

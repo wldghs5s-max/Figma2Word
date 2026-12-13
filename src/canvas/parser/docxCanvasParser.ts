@@ -38,7 +38,7 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
-import { defaultTabStopPt, leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
+import { decimalTabSymbol, defaultTabStopPt, leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
@@ -132,6 +132,7 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
 interface PartialParagraphStyle extends WordIndent, WordFonts {
   tabStops?: WordTabStop[];
   defaultTabPt?: number;
+  decimalSymbol?: string;
   vanish?: boolean;
   kerningMinPt?: number;
   letterSpacingPt?: number;
@@ -1449,6 +1450,8 @@ export class DocxCanvasParser {
       new WordThemeFonts(themeXml, settings, defaultLanguages.eastAsia));
     const wordDefaultTabPt = defaultTabStopPt(settings);
     if (wordDefaultTabPt) styleSheet.defaults.defaultTabPt = wordDefaultTabPt;
+    const wordDecimalSymbol = decimalTabSymbol(settings);
+    if (wordDecimalSymbol) styleSheet.defaults.decimalSymbol = wordDecimalSymbol;
     const numberingXml = await readXml(zip.file(numberingPart));
     const numbering = new WordNumbering(numberingXml);
     // Diagnostic Scope Checks (F-14):
@@ -1973,6 +1976,7 @@ export class DocxCanvasParser {
       title: (await wordDocumentTitle(zip)) ?? "Extracted Canvas Document",
       defaultLanguages,
       wordDefaultTabPt,
+      wordDecimalSymbol,
       pageSize: {
         name:
           (Math.abs(docWidthPt - 595.28) < 2 && Math.abs(docHeightPt - 841.89) < 2) ||

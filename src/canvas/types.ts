@@ -523,6 +523,8 @@ export interface CanvasDocument {
   title: string;
   /** Effective Word document tab interval, measured from the page margin. */
   wordDefaultTabPt?: number;
+  /** Non-default Word decimal separator used for aligned tab fields. */
+  wordDecimalSymbol?: string;
   /** A Word source can leave the Latin language unspecified independently of East Asian text. */
   defaultLanguages?: { latin?: string; eastAsia?: string; bidi?: string };
   pageSize: {

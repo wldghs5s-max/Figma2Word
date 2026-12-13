@@ -1333,3 +1333,33 @@ it("stops the leader at the end of its own field and leaves a default stop plain
     ([, width, fill, kind]) => [Number(width), Number(fill), Number(kind)]);
   expect(tabs).toEqual([[3000, 3, 1], [2400, 2, 2], [3600, 0, 1]]);
 });
+
+it.each(["body", "cell"])("reads the Word decimal symbol before measuring grouped amounts in a %s", async where => {
+  const props = '<w:tabs><w:tab w:val="decimal" w:pos="2520"/></w:tabs>';
+  const font = '<w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>';
+  const p = paragraph("AA" + tabToken + "1.234</w:t></w:r><w:r>" + font +
+    "<w:t>,50</w:t><w:br/><w:t>AA" + tabToken + "1.234", 0, 0, props)
+    .replace("<w:r>", "<w:r>" + font);
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const result = await convert(body, "", "", '<w:decimalSymbol w:val="&#44;"/>');
+  const widths = (xml: string) => Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+  // With a comma decimal separator, the period belongs to the integer in both rows.
+  expect(widths(result.xml)).toEqual([8400, 8400]);
+  const zip = await new DocxCanvasRenderer().buildZip(result.canvasDocument);
+  expect(await zip.file("word/settings.xml")!.async("string")).toContain('<w:decimalSymbol w:val=","/>');
+  const via = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const xml = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(widths(xml)).toEqual(widths(result.xml));
+});
+
+it("reads a numeric Arabic decimal separator and ignores invalid or commented settings", async () => {
+  const p = paragraph("A" + tabToken + "10٫25", 0, 0, '<w:tabs><w:tab w:val="decimal" w:pos="1440"/></w:tabs>')
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>');
+  for (const symbol of ["&#x66B;", " ", "xx"]) {
+    const result = await convert(p, "", "", '<!--<w:decimalSymbol w:val=","/>--><w:decimalSymbol w:val="' + symbol + '"/>');
+    const valid = symbol === "&#x66B;";
+    expect(result.canvasDocument.wordDecimalSymbol).toBe(valid ? "٫" : undefined);
+    expect(result.xml).toContain('<hp:tab width="' + (valid ? 5400 : 3600) + '"');
+  }
+});
