@@ -414,6 +414,9 @@ export interface CanvasElement {
   imageScaleMode?: "FILL" | "FIT" | "CROP" | "TILE" | "STRETCH";
   imageCrop?: CanvasImageCrop;
 
+  /** Formatting on the Word run enclosing an inline image, independent of its dimensions. */
+  inlinePictureStyle?: Omit<CanvasTextRun, "text" | "inlinePicture" | "listTabWidthPt">;
+
   // Vector Path details
   vectorPath?: string; // Normalized VML path string (coordsize="1000,1000")
   rawSvgPath?: string; // Original SVG path string

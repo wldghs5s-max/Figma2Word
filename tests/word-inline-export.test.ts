@@ -439,6 +439,109 @@ async function pictureRows(face: string, size: number, picture: number, spacing:
   return zip.generateAsync({ type: "nodebuffer" });
 }
 
+async function pictureStyles(bytes: Buffer) {
+  const pkg = await JSZip.loadAsync(bytes);
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  const section = await pkg.file("Contents/section0.xml")!.async("string");
+  const styles = new Map(Array.from(header.matchAll(/<hh:charPr id="(\d+)"[^>]*>/g), m => [m[1], m[0]]));
+  return Array.from(section.matchAll(/<hp:run charPrIDRef="(\d+)">\s*<hp:pic\b/g), m => styles.get(m[1]));
+}
+
+it.each(["body", "cell", "story"])("preserves the picture's own character style in a Word %s", async kind => {
+  const input = kind === "story" ? await makeInlineStoryReport() : await pictureRows("Arial", 12, 12, 240, kind === "cell");
+  const zip = await JSZip.loadAsync(input);
+  const sheet = await zip.file("word/styles.xml")!.async("string");
+  zip.file("word/styles.xml", sheet.replace("</w:styles>",
+    '<w:style w:type="character" w:styleId="SymbolFace"><w:rPr><w:rFonts w:ascii="Courier New" w:eastAsia="궁서"/>' +
+    '<w:b/><w:color w:val="992211"/><w:sz w:val="22"/></w:rPr></w:style></w:styles>'));
+  for (const file of zip.file(/^word\/(?:document|header\d+|footer\d+)\.xml$/)) {
+    const xml = await file.async("string");
+    zip.file(file.name, xml.replaceAll("<w:r><w:drawing>", '<w:r><w:rPr><w:rStyle w:val="SymbolFace"/>' +
+      '<w:i/><w:color w:val="428751"/><w:sz w:val="31"/></w:rPr><w:drawing>'));
+  }
+  const { word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  const pictures = (word.match(/<w:r\b[^>]*>[\s\S]*?<\/w:r>/g) ?? []).filter(r => r.includes("<wp:inline"));
+  expect(pictures.length).toBeGreaterThan(0);
+  for (const r of pictures) {
+    expect(r).toContain('w:ascii="Courier New"');
+    expect(r).toContain('w:eastAsia="궁서"');
+    expect(r).toContain("<w:b/>");
+    expect(r).toContain("<w:i/>");
+    expect(r).toContain('<w:sz w:val="31"/>');
+    expect(r).toContain('<w:color w:val="428751"/>');
+  }
+  expect(word.match(/w:color w:val="428751"/g)).toHaveLength(pictures.length);
+  for (const bytes of hwpx) {
+    const properties = await pictureStyles(bytes);
+    expect(properties).toHaveLength(pictures.length);
+    for (const style of properties) {
+      expect(style).toContain('height="1550"');
+      expect(style).toContain('textColor="#428751"');
+    }
+  }
+});
+
+it.each([true, false])("sizes minimum spacing from the text beside a large picture style, table = %s", async table => {
+  const zip = await JSZip.loadAsync(await pictureRows("Arial", 12, 12, 240, table));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const body = xml.replaceAll('w:line="240" w:lineRule="auto"', 'w:line="520" w:lineRule="atLeast"');
+  const before = await roundtrip(await zip.file("word/document.xml", body).generateAsync({ type: "nodebuffer" }));
+  zip.file("word/document.xml", body.replaceAll("<w:r><w:drawing>", '<w:r><w:rPr><w:sz w:val="72"/></w:rPr><w:drawing>'));
+  const after = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const bytes of after.hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const paragraphs = new Map(Array.from(header.matchAll(/<hh:paraPr id="(\d+)"[\s\S]*?<\/hh:paraPr>/g), m => [m[1], m[0]]));
+    const pics = [...section.matchAll(/<hp:pic\b/g)];
+    expect(pics).toHaveLength(3);
+    for (const pic of pics) {
+      const p = section.slice(section.lastIndexOf("<hp:p ", pic.index), pic.index);
+      const id = p.match(/paraPrIDRef="(\d+)"/)![1];
+      expect(paragraphs.get(id)).toContain('lineSpacing type="PERCENT" value="217"');
+    }
+    for (const style of await pictureStyles(bytes)) expect(style).toContain('height="3600"');
+  }
+  for (const route of ["direct", "via"] as const) {
+    expect(after[route].pages.map(p => p.elements.map(e => e.bounds)))
+      .toEqual(before[route].pages.map(p => p.elements.map(e => e.bounds)));
+  }
+});
+
+it("keeps the HWPX default neutral when a styled picture precedes all text", async () => {
+  const zip = await JSZip.loadAsync(await pictureRows("Arial", 12, 12, 240, true));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace(/<w:r>[\s\S]*?<\/w:r><w:r><w:drawing>/,
+    '<w:r><w:rPr><w:sz w:val="27"/><w:color w:val="739012"/></w:rPr><w:drawing>'));
+  const { hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const bytes of hwpx) {
+    const header = await (await JSZip.loadAsync(bytes)).file("Contents/header.xml")!.async("string");
+    expect(header).toContain('<hh:charPr id="0" height="1000" textColor="#000000"');
+    expect((await pictureStyles(bytes))[0]).toContain('height="1350" textColor="#739012"');
+  }
+});
+
+it("keeps the default picture style in table cells without creating font overrides", async () => {
+  const { hwpx } = await roundtrip(await pictureRows("Arial", 12, 12, 240, true));
+  const properties = await Promise.all(hwpx.map(pictureStyles));
+  expect(properties[0]).toHaveLength(3);
+  expect(properties[1]).toEqual(properties[0]);
+});
+
+it("reads the style around successive inline pictures without consuming the text in that run", async () => {
+  const zip = await JSZip.loadAsync(await pictureRows("Arial", 12, 12, 240, true));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace(/<w:r>(<w:drawing>[\s\S]*?<\/w:drawing>)<\/w:r>/,
+    '<w:r><w:rPr><w:sz w:val="19"/><w:color w:val="732197"/></w:rPr><w:t>A</w:t>$1$1<w:t>B</w:t></w:r>'));
+  const { hwpx, word } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const bytes of hwpx) {
+    const styles = await pictureStyles(bytes);
+    expect(styles).toHaveLength(4);
+    expect(styles.filter(s => s?.includes('height="950"') && s.includes('textColor="#732197"'))).toHaveLength(2);
+  }
+  expect(word).toMatch(/>A<\/w:t>[\s\S]*?<wp:inline\b[\s\S]*?<wp:inline\b[\s\S]*?>B<\/w:t>/);
+});
+
 it.each([
   ["맑은 고딕", 14, 12, 240, 18.03, 24.21],
   ["나눔고딕", 12, 12, 320, 13.11, 23.92],

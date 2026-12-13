@@ -23,7 +23,7 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { multiStopTexture } from "./gradientTexture.js";
 import { CalibriFallback } from "./calibriFallback.js";
-import { inlineParagraphs } from "./inlineParagraphs.js";
+import { inlineParagraphs, textFontSize } from "./inlineParagraphs.js";
 
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
@@ -619,9 +619,11 @@ export class HwpxCanvasRenderer {
       return id;
     };
     const getCharPrId = (run: CanvasTextRun, offsetPct = 0): number => {
-      // Normal and empty anchors refer to character style zero. Keep the
-      // first run's formatting there without its line-specific width.
-      if (!charPrList.length && (run.hwpxHangulRatioPct ?? 100) !== 100) {
+      // Normal and empty anchors refer to character style zero. Keep
+      // picture-specific and line-specific formatting on separate styles.
+      if (!charPrList.length && run.inlinePicture) {
+        getCharPrId({ text: "" });
+      } else if (!charPrList.length && (run.hwpxHangulRatioPct ?? 100) !== 100) {
         getCharPrId({ ...run, hwpxHangulRatioPct: undefined }, offsetPct);
       }
       const font = run.fontFamily?.trim() || "맑은 고딕";
@@ -1385,7 +1387,7 @@ ${paraPrEntries}
       const spacingRun = elem.textRuns.find(
         (r) => (r.lineHeightPt && r.lineHeightPt > 0) || r.lineHeightRule || (r.lineHeightPct && r.lineHeightPct > 0)
       );
-      const maxFs = elem.textRuns.reduce((m, r) => Math.max(m, r.fontSizePt || 10), 10);
+      const maxFs = elem.textRuns.reduce((m, r) => Math.max(m, textFontSize(r)), 10);
       const paraPrId = (line: number) => getParaPrId(
         elem.paragraphAlign,
         spacingRun?.lineHeightPt,
@@ -2116,7 +2118,7 @@ ${paraPrEntries}
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
           const adjusted = cellSpacing(cell, offsets, index);
           const percentages = offsets[index] === undefined ? undefined : layout?.autoLines?.metrics?.spacingPct;
-          const maxFs = para.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 10);
+          const maxFs = para.reduce((max, run) => Math.max(max, textFontSize(run)), 10);
           const paraId = (line: number, count: number) => p.getParaPrId(
             layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule,
             percentages?.[line] ?? spacing?.lineHeightPct,

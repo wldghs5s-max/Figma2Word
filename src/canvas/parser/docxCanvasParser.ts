@@ -328,8 +328,68 @@ function splitParagraphAtPageBreaks(pXml: string): string[] {
   return pages;
 }
 
+/** Resolve run properties without scanning the drawing or requiring a text token. */
+function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, styleSheet: WordStyleSheet) {
+  const styleRef = rXml.match(/<w:rStyle\b[^>]*>/)?.[0];
+  const runStyle = styleRef && styleSheet.styles.get(parseXmlAttributes(styleRef)["w:val"]);
+  const inherited = runStyle ? { ...paragraphStyle, ...runStyle } : paragraphStyle;
+
+  const direct = styleSheet.fonts.read(rXml);
+  const eastAsiaFontFamily = direct.eastAsiaFontFamily ?? inherited.eastAsiaFontFamily;
+  const highAnsiFontFamily = direct.highAnsiFontFamily ?? inherited.highAnsiFontFamily;
+  const fontFamily = direct.fontFamily ?? inherited.fontFamily ?? highAnsiFontFamily ?? eastAsiaFontFamily ?? "Pretendard";
+
+  const szMatch = rXml.match(/<w:sz\b[\s\S]*?>/) || rXml.match(/<w:szCs\b[\s\S]*?>/);
+  let fontSizePt = inherited?.fontSizePt ?? 10;
+  if (szMatch) {
+    const szAttrs = parseXmlAttributes(szMatch[0]);
+    if (szAttrs["w:val"]) {
+      const parsedSz = parseInt(szAttrs["w:val"], 10) / 2;
+      if (!isNaN(parsedSz) && parsedSz > 0) fontSizePt = parsedSz;
+    }
+  }
+
+  const colorMatch = rXml.match(/<w:color\b[\s\S]*?>/);
+  let color = inherited?.color || "#000000";
+  if (colorMatch) {
+    const cAttrs = parseXmlAttributes(colorMatch[0]);
+    color = styleSheet.theme.resolve(cAttrs, "val") ?? color;
+  }
+
+  let letterSpacingPt: number | undefined;
+  const rSpMatch = rXml.match(/<w:spacing\b[^>]*w:val=[^>]*>/);
+  if (rSpMatch) {
+    const twips = parseInt(parseXmlAttributes(rSpMatch[0])["w:val"] || "", 10);
+    if (!isNaN(twips)) letterSpacingPt = Math.round((twips / 20) * 100) / 100;
+  }
+
+  const boldFlag = isWordToggleEnabled(rXml, "w:b");
+  const bold = boldFlag !== undefined ? boldFlag : Boolean(inherited?.bold);
+  const italicFlag = isWordToggleEnabled(rXml, "w:i");
+  const italic = italicFlag !== undefined ? italicFlag : Boolean(inherited?.italic);
+  const underline = isWordToggleEnabled(rXml, "w:u") ?? inherited.underline;
+  const strike = isWordToggleEnabled(rXml, "w:strike") ?? inherited.strike;
+
+  return {
+    fontFamily,
+    eastAsiaFontFamily,
+    highAnsiFontFamily,
+    fontSizePt,
+    fontWeight: bold ? 700 : 400,
+    kerningMinPt: kerningThreshold(rXml) ?? inherited.kerningMinPt,
+    italic: italic || undefined,
+    underline: underline || undefined,
+    strike: strike || undefined,
+    color,
+    lineHeightPt: inherited.lineHeightPt,
+    lineHeightRule: inherited?.lineHeightRule,
+    lineHeightPct: inherited?.lineHeightPct,
+    letterSpacingPt,
+  };
+}
+
 /** Split around pictures while keeping both halves of an enclosing text run valid. */
-function* paragraphParts(xml: string) {
+function* paragraphParts(xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet) {
   let cursor = 0;
   let runPrefix = "";
   for (const object of xml.matchAll(/<w:(pict|drawing)\b[^>]*>[\s\S]*?<\/w:\1>/g)) {
@@ -337,12 +397,16 @@ function* paragraphParts(xml: string) {
     const lastRun = [...chunk.matchAll(/<\/?w:r(?:\s[^>]*)?\/?>/g)].at(-1);
     const open = lastRun && !lastRun[0].startsWith("</") && !lastRun[0].endsWith("/>");
     runPrefix = "";
+    let properties: string | undefined;
     if (open) {
       const runBody = chunk.slice(lastRun.index + lastRun[0].length);
-      runPrefix = lastRun[0] + (runBody.match(/^\s*<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/)?.[0] ?? "");
+      properties = runBody.match(/^\s*<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/)?.[0];
+      runPrefix = lastRun[0] + (properties ?? "");
     }
     yield { kind: "text" as const, xml: open ? chunk + "</w:r>" : chunk };
-    yield { kind: object[1] as "pict" | "drawing", xml: object[0] };
+    const inlinePictureStyle = properties && object[1] === "drawing" && object[0].includes("<wp:inline")
+      ? wordRunStyle(properties, style, sheet) : undefined;
+    yield { kind: object[1] as "pict" | "drawing", xml: object[0], inlinePictureStyle };
     cursor = object.index + object[0].length;
   }
   yield { kind: "text" as const, xml: runPrefix + xml.slice(cursor) };
@@ -381,8 +445,10 @@ function measurePictureParagraph(
   target: "cell" | "flow" = "cell"
 ) {
   const box = wordTextBox(0, width, indent);
+  // The enclosing run can carry an arbitrary editing font. Measure the
+  // object using its extent and the paragraph metrics, as for a bare image.
   const measured = runs.length ? runs.map(run => run.inlinePicture
-    ? { ...style, ...run, text: "\uFFFC" + run.text } : run)
+    ? { ...style, inlinePicture: run.inlinePicture, text: "\uFFFC" + run.text } : run)
     : [{ ...style, text: " " }];
   const split = breakHangulWords(style, runs);
   const lines = wordTextLines(measured, box.followingWidth, box.firstWidth, split);
@@ -1432,7 +1498,7 @@ export class DocxCanvasParser {
               addInline(part.element);
             } else if (part.kind === "drawing") {
               const elements = this.parseDrawingElements(
-                part.xml, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet
+                part.xml, spec, flowCursorY, relsMap, nextFlowZ, bIdx, styleSheet, part.inlinePictureStyle
               );
               for (const element of elements) {
                 element.id = nextPartId();
@@ -2126,7 +2192,7 @@ export class DocxCanvasParser {
       return { kind: "text" as const, element };
     };
     let trailingBreak = 0;
-    for (const part of paragraphParts(xml)) {
+    for (const part of paragraphParts(xml, style, sheet)) {
       if (part.kind !== "text") {
         if (part.xml.includes("<wp:inline")) trailingBreak = 0;
         yield part;
@@ -2178,7 +2244,7 @@ export class DocxCanvasParser {
     if (!xml.includes("<w:drawing")) return this.extractRunsFromParagraphXml(xml, style, sheet);
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
-    for (const part of paragraphParts(xml)) {
+    for (const part of paragraphParts(xml, style, sheet)) {
       if (part.kind !== "drawing") {
         runs.push(...this.extractRunsFromParagraphXml(part.xml, style, sheet));
       } else if (part.xml.includes("<wp:inline")) {
@@ -2187,6 +2253,7 @@ export class DocxCanvasParser {
           runs.push({
             text: "", fontSizePt: style.fontSizePt, lineHeightRule: style.lineHeightRule,
             lineHeightPct: style.lineHeightPct, lineHeightPt: style.lineHeightPt,
+            ...part.inlinePictureStyle,
             inlinePicture: {
               imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
             },
@@ -2227,63 +2294,7 @@ export class DocxCanvasParser {
 
       if (!hasContent || text.length === 0) continue;
 
-      const styleRef = rXml.match(/<w:rStyle\b[^>]*>/)?.[0];
-      const runStyle = styleRef && styleSheet.styles.get(parseXmlAttributes(styleRef)["w:val"]);
-      const inherited = runStyle ? { ...paragraphStyle, ...runStyle } : paragraphStyle;
-
-      const direct = styleSheet.fonts.read(rXml);
-      const eastAsiaFontFamily = direct.eastAsiaFontFamily ?? inherited.eastAsiaFontFamily;
-      const highAnsiFontFamily = direct.highAnsiFontFamily ?? inherited.highAnsiFontFamily;
-      const fontFamily = direct.fontFamily ?? inherited.fontFamily ?? highAnsiFontFamily ?? eastAsiaFontFamily ?? "Pretendard";
-
-      const szMatch = rXml.match(/<w:sz\b[\s\S]*?>/) || rXml.match(/<w:szCs\b[\s\S]*?>/);
-      let fontSizePt = inherited?.fontSizePt ?? 10;
-      if (szMatch) {
-        const szAttrs = parseXmlAttributes(szMatch[0]);
-        if (szAttrs["w:val"]) {
-          const parsedSz = parseInt(szAttrs["w:val"], 10) / 2;
-          if (!isNaN(parsedSz) && parsedSz > 0) fontSizePt = parsedSz;
-        }
-      }
-
-      const colorMatch = rXml.match(/<w:color\b[\s\S]*?>/);
-      let color = inherited?.color || "#000000";
-      if (colorMatch) {
-        const cAttrs = parseXmlAttributes(colorMatch[0]);
-        color = styleSheet.theme.resolve(cAttrs, "val") ?? color;
-      }
-
-      let letterSpacingPt: number | undefined;
-      const rSpMatch = rXml.match(/<w:spacing\b[^>]*w:val=[^>]*>/);
-      if (rSpMatch) {
-        const twips = parseInt(parseXmlAttributes(rSpMatch[0])["w:val"] || "", 10);
-        if (!isNaN(twips)) letterSpacingPt = Math.round((twips / 20) * 100) / 100;
-      }
-
-      const boldFlag = isWordToggleEnabled(rXml, "w:b");
-      const bold = boldFlag !== undefined ? boldFlag : Boolean(inherited?.bold);
-      const italicFlag = isWordToggleEnabled(rXml, "w:i");
-      const italic = italicFlag !== undefined ? italicFlag : Boolean(inherited?.italic);
-      const underline = isWordToggleEnabled(rXml, "w:u") ?? inherited.underline;
-      const strike = isWordToggleEnabled(rXml, "w:strike") ?? inherited.strike;
-
-      out.push({
-        text,
-        fontFamily,
-        eastAsiaFontFamily,
-        highAnsiFontFamily,
-        fontSizePt,
-        fontWeight: bold ? 700 : 400,
-        kerningMinPt: kerningThreshold(rXml) ?? inherited.kerningMinPt,
-        italic: italic || undefined,
-        underline: underline || undefined,
-        strike: strike || undefined,
-        color,
-        lineHeightPt: inherited.lineHeightPt,
-        lineHeightRule: inherited?.lineHeightRule,
-        lineHeightPct: inherited?.lineHeightPct,
-        letterSpacingPt,
-      });
+      out.push({ text, ...wordRunStyle(rXml, paragraphStyle, styleSheet) });
     }
 
     // Word can split the tab into a separate run or join it with the body.
@@ -2398,7 +2409,7 @@ export class DocxCanvasParser {
       };
       for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines, fits, indent?.firstLinePt)) {
         if (part.kind === "drawing") {
-          const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles);
+          const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles, part.inlinePictureStyle);
           if (part.xml.includes("<wp:inline")) row.push(...pictures);
           else for (const picture of pictures) {
             elements.push(picture);
@@ -2488,7 +2499,8 @@ export class DocxCanvasParser {
     relsMap: Map<string, string>,
     zIndexBase: number,
     blockIdx: number,
-    sheet: WordStyleSheet
+    sheet: WordStyleSheet,
+    inlinePictureStyle?: CanvasElement["inlinePictureStyle"]
   ): CanvasElement[] {
     const drawings = Array.from(pXml.matchAll(/<w:drawing\b[\s\S]*?<\/w:drawing>/g)).map((m) => m[0]);
     const elements: CanvasElement[] = [];
@@ -2572,6 +2584,7 @@ export class DocxCanvasParser {
         bounds, zIndex,
         style: {},
         imageRef: resId,
+        inlinePictureStyle,
         imageScaleMode: imageCrop ? "CROP" : /<a:stretch\b/.test(dXml) ? "STRETCH" : "FIT",
         imageCrop,
       });

@@ -3,7 +3,7 @@ import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
-import { inlineParagraphs } from "./inlineParagraphs.js";
+import { inlineParagraphs, textFontSize } from "./inlineParagraphs.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -55,6 +55,8 @@ function cellSpacingXml(layout: CanvasCellParagraph) {
   return `<w:spacing w:before="${ptToTwip(layout.spaceBeforePt)}" w:after="${ptToTwip(layout.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>`;
 }
 
+const defaultHalfPoints = 20;
+
 function wordRunXml(
   run: CanvasTextRun, imageRelMap: Map<string, string>, nextDrawingId: () => number,
   isTableCell = false, textScalePct = 100
@@ -91,6 +93,15 @@ function wordRunXml(
   const picture = run.inlinePicture;
   const relationship = picture && imageRelMap.get(picture.imageRef);
   const drawing = picture && relationship ? inlinePictureXml(picture, relationship, nextDrawingId()) : "";
+  // A bare drawing inherits the document defaults. Serializing the text
+  // fallback fonts here would turn them into overrides on the next import.
+  if (drawing && !run.text && !run.fontFamily && !run.highAnsiFontFamily && !run.eastAsiaFontFamily &&
+      fontSizeHalfPt === defaultHalfPoints && !run.color && !boldXml && !italicXml && !uXml &&
+      !strikeXml && !letterSpacingXml && !kernXml) {
+    return `<w:r>
+  ${drawing}
+</w:r>`;
+  }
   const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "") + (tab ? "<w:tab/>" : "");
 
   return `<w:r>
@@ -657,8 +668,8 @@ export class DocxCanvasRenderer {
     <w:rPrDefault>
       <w:rPr>
         <w:rFonts w:ascii="Inter" w:hAnsi="Inter" w:eastAsia="맑은 고딕" w:cs="Inter"/>
-        <w:sz w:val="20"/>
-        <w:szCs w:val="20"/>
+        <w:sz w:val="${defaultHalfPoints}"/>
+        <w:szCs w:val="${defaultHalfPoints}"/>
         <w:lang${latin} w:eastAsia="${eastAsia}" w:bidi="${bidi}"/>
       </w:rPr>
     </w:rPrDefault>
@@ -1048,7 +1059,7 @@ export class DocxCanvasRenderer {
 
           const hasMultiParagraphCell = Boolean(cell.paragraphs && cell.paragraphs.length > 1);
           const maxCellFontPt = (cellTextRuns || []).reduce(
-            (max, tr) => Math.max(max, tr.fontSizePt || 10),
+            (max, tr) => Math.max(max, textFontSize(tr)),
             0
           );
           const hasTightSingleCellHeight = Boolean(
@@ -1551,7 +1562,7 @@ export class DocxCanvasRenderer {
       const insetAttr = `inset="${padLeft.toFixed(2)}pt,${padTop.toFixed(2)}pt,${padRight.toFixed(2)}pt,${padBottom.toFixed(2)}pt"`;
 
       const firstLineHeight = elem.textRuns.find((r) => r.lineHeightPt)?.lineHeightPt;
-      const maxFontSize = elem.textRuns.length ? Math.max(...elem.textRuns.map((r) => r.fontSizePt || 12)) : 10;
+      const maxFontSize = elem.textRuns.reduce((max, r) => Math.max(max, textFontSize(r, 12)), 0) || 10;
       const isPureText = elem.type === "text" && !hasFill && !hasStroke;
 
       const hasHardNewline = elem.textRuns.some((r) => r.text && /[\r\n]/.test(r.text));

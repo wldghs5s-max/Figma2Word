@@ -1,5 +1,10 @@
 import type { CanvasElement, CanvasTextRun } from "../types.js";
 
+/** A drawing's editing font does not set the em of the surrounding line. */
+export function textFontSize(run: CanvasTextRun, fallback = 10) {
+  return run.inlinePicture && !run.text ? 0 : run.fontSizePt || fallback;
+}
+
 /** Keep soft wraps in one editable paragraph, even on pages with only text before or after an image. */
 export function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasElement> {
   for (let i = 0; i < elements.length;) {
@@ -30,9 +35,16 @@ export function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasEl
       if (part.type === "text") {
         for (const run of part.textRuns ?? []) runs.push(run);
       } else {
-        runs.push({ ...text.textRuns?.[0], text: "", listTabWidthPt: undefined, inlinePicture: {
-          imageRef: part.imageRef!, widthPt: part.bounds.width, heightPt: part.bounds.height, crop: part.imageCrop,
-        } });
+        const style = part.inlinePictureStyle ?? text.textRuns?.[0];
+        // A neighboring text run may carry adjustments for one measured
+        // sequence of Hangul glyphs. They do not apply to the image.
+        runs.push({
+          ...style, text: "", listTabWidthPt: undefined,
+          hwpxHangulRatioPct: undefined, hwpxHangulRatioChanges: undefined,
+          inlinePicture: {
+            imageRef: part.imageRef!, widthPt: part.bounds.width, heightPt: part.bounds.height, crop: part.imageCrop,
+          },
+        });
       }
     }
     yield {
