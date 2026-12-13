@@ -79,6 +79,10 @@ function vmlImageRelation(attrs: Record<string, string>) {
   return attrs["r:id"] || attrs["o:relid"] || attrs.id;
 }
 
+function drawingImageRelation(attrs: Record<string, string>) {
+  return attrs["r:embed"] || attrs["r:link"];
+}
+
 function inlineVmlObject(shape: string, images: Map<string, string>) {
   if (!isInlineVmlShape(shape)) return false;
   if (shape.includes("<v:textbox")) return true;
@@ -1440,8 +1444,9 @@ function imageReferences(xml: string, scope: "all" | "visible") {
   const ids = new Set<string>();
   for (const [tag] of xml.matchAll(/<(?:a:blip|asvg:svgBlip|v:imagedata|v:fill)\b[^>]*>/g)) {
     const attrs = parseXmlAttributes(tag);
-    if (tag.startsWith("<v:imagedata") && scope === "visible") {
-      const ref = vmlImageRelation(attrs);
+    const vml = tag.startsWith("<v:imagedata");
+    if (scope === "visible" && (vml || tag.startsWith("<a:blip"))) {
+      const ref = vml ? vmlImageRelation(attrs) : drawingImageRelation(attrs);
       if (ref) ids.add(ref);
       continue;
     }
@@ -1450,7 +1455,7 @@ function imageReferences(xml: string, scope: "all" | "visible") {
     }
     // Include the legacy candidate here so an overridden id cannot retain
     // image bytes unless another, visible use needs them.
-    if (tag.startsWith("<v:imagedata") && !attrs["r:id"] && attrs.id) ids.add(attrs.id);
+    if (vml && !attrs["r:id"] && attrs.id) ids.add(attrs.id);
   }
   return ids;
 }
@@ -1465,8 +1470,9 @@ function readWordStory(bodyContent: string, styles: WordStyleSheet) {
   // Read the original markup too. Selecting a shape can discard its entire
   // alternate representation, including references in a hidden fallback.
   const references = imageReferences(bodyContent, "all");
-  // Even unchanged VML can declare several candidates for one picture.
-  const reselect = visible !== bodyContent || visible.includes("<v:imagedata");
+  // Even unchanged markup can declare multiple targets for one picture,
+  // including a linked image superseded by an embedded copy.
+  const reselect = visible !== bodyContent || visible.includes("<v:imagedata") || visible.includes("r:link");
   const visibleImages = references.size && reselect ? imageReferences(visible, "visible") : references;
   return { blocks, references, visibleImages };
 }
@@ -3384,7 +3390,7 @@ export class DocxCanvasParser {
       const dXml = drawings[dIdx];
       const blipMatch = dXml.match(/<a:blip\b[\s\S]*?>/);
       const blipAttrs = parseXmlAttributes(blipMatch?.[0] ?? "");
-      const rId = blipAttrs["r:embed"] || blipAttrs["r:link"];
+      const rId = drawingImageRelation(blipAttrs);
       const resId = relsMap.get(rId);
       if (!resId && !dXml.includes("<wps:wsp")) continue;
 

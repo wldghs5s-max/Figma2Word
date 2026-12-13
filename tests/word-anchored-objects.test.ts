@@ -146,20 +146,41 @@ it.each(["fallback", "group"])("does not copy an image from a hidden %s", async 
   }
 });
 
-it.each([
-  'id="logo" r:id="visible"', 'id="logo" o:relid="visible"', 'o:relid="logo" r:id="visible"',
-])("selects just one visible VML image from %s", async attrs => {
-  const xml = drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">') + vml.replace('r:id="logo"', attrs);
+async function twoImageDocument(xml: string) {
   const pkg = new JSZip().file("word/document.xml", "<w:document><w:body><w:p><w:r>" +
     xml + "</w:r></w:p></w:body></w:document>");
   pkg.file("word/media/hidden.png", pixel).file("word/media/visible.png", pixel);
   const rel = (id: string, name: string) => '<Relationship Id="' + id +
     '" Target="media/' + name + '.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>';
   pkg.file("word/_rels/document.xml.rels", "<Relationships>" + rel("logo", "hidden") + rel("visible", "visible") + "</Relationships>");
-  const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  return new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+}
+
+it.each([
+  'id="logo" r:id="visible"', 'id="logo" o:relid="visible"', 'o:relid="logo" r:id="visible"',
+])("selects just one visible VML image from %s", async attrs => {
+  const xml = drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">') + vml.replace('r:id="logo"', attrs);
+  const { canvasDocument } = await twoImageDocument(xml);
   expect(Object.keys(canvasDocument.resources)).toEqual(["visible.png"]);
   expect(canvasDocument.pages[0].elements.filter(e => e.imageRef).map(e => e.imageRef)).toEqual(["visible.png"]);
 });
+
+it.each(["secondary", "hidden", "shared", "link-only"])(
+  "keeps just the selected DrawingML image relationships in %s", async kind => {
+    const attrs = kind === "link-only" ? 'r:link="visible"' : 'r:link="logo" r:embed="visible"';
+    const primary = drawing.replace('r:embed="logo"', attrs);
+    const other = kind === "secondary" ? "" : kind === "shared" ? drawing.replace("r:embed", "r:link")
+      : drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">');
+    const { canvasDocument, hwpxBuffer } = await twoImageDocument(primary + other);
+    const refs = kind === "shared" ? ["hidden.png", "visible.png"] : ["visible.png"];
+    expect(Object.keys(canvasDocument.resources).sort()).toEqual(refs);
+    expect(canvasDocument.pages[0].elements.flatMap(e => e.imageRef ?? []).sort()).toEqual(refs);
+    const docx = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+    for (const bytes of [docx, hwpxBuffer!]) {
+      const pkg = await JSZip.loadAsync(bytes);
+      expect(pkg.file(/^(?:word\/media|BinData)\/.*\.png$/i)).toHaveLength(refs.length);
+    }
+  });
 
 it.each([
   'o:relid="logo" r:id="missing"', 'o:relid="missing" id="logo"', 'r:link="logo"', 'r:embed="logo"',
