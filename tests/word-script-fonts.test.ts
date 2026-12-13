@@ -912,6 +912,18 @@ it.each(["AB\u2011CD", "AB\u00a0CD", "한글\u2011라벨", "문서\u00a0ID"])("m
   expect(lines.map(l => (prefix + token).slice(l.start, l.end))).toEqual([prefix, token]);
 });
 
+it.each(["👩‍💼\u00a0표", "표\u2011🇰🇷", "표\u00a01️⃣", "✈️\u2011표", "가\u202f표", "e\u0301\u202f표"])(
+  "keeps %s together at a page boundary across styles", token => {
+    const prefix = "등록심사상세 ";
+    const runs = Array.from(prefix + token, (text, i) => ({
+      text, fontFamily: "맑은 고딕", fontSizePt: 12, color: i % 2 ? "#113355" : "#335577",
+    }));
+    const lines = wordTextLines(runs, 96);
+    const pages = [...wordTextPages(runs, lines, 16, 16, false)];
+    expect(pages.map(p => p.runs.map(r => r.text).join(""))).toEqual([prefix, token]);
+  },
+);
+
 it("keeps soft hyphens invisible until a line uses the optional break", () => {
   const run = (text: string) => ({ text, fontFamily: "Courier New", fontSizePt: 10 });
   const text = "AB\u00adCDE";

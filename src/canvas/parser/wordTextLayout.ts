@@ -175,7 +175,7 @@ export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
     for (const ch of run.text) {
       remaining -= ch.length;
       width += !remaining && ch === " " && run.listTabWidthPt ? run.listTabWidthPt : advancePt(ch, run, widths, eastAsian.test(ch));
-      if (trimEnd && (ch === "\u00a0" || (ch !== "\u00ad" && !/\s/u.test(ch)))) visible = width;
+      if (trimEnd && (ch === "\u00a0" || ch === "\u202f" || (ch !== "\u00ad" && !/\s/u.test(ch)))) visible = width;
     }
   }
   return trimEnd ? visible : width;
@@ -792,8 +792,8 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
   const closing = /[.,!?:;)\]]/u;
   let hangulEnd = 0;
   // Keep identifiers and labels joined even across style or script changes.
-  const joined = /[\u00a0\u2011]/u.test(text)
-    ? /(?<![\p{L}\p{M}\p{N}])[\p{L}\p{M}\p{N}]+(?:[\u00a0\u2011][\p{L}\p{M}\p{N}]+)+/uy : undefined;
+  const joined = /[\u00a0\u2011\u202f]/u.test(text)
+    ? /(?<![\p{L}\p{M}\p{N}\p{Extended_Pictographic}])[\p{L}\p{M}\p{N}\p{Extended_Pictographic}]+(?:[\u00a0\u2011\u202f][\p{L}\p{M}\p{N}\p{Extended_Pictographic}]+)+/uy : undefined;
   let joinedEnd = 0;
   let lastSyllable: { index: number; advance: number; height: number; before: number } | undefined;
   const take = wordRunSlicer(runs);
@@ -849,7 +849,7 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
       if (joined.test(text)) joinedEnd = joined.lastIndex;
     }
     const wide = eastAsian.test(ch);
-    const space = ch !== "\u00a0" && /^\s$/u.test(ch);
+    const space = ch !== "\u00a0" && ch !== "\u202f" && /^\s$/u.test(ch);
     if (!breakHangulWords && index > start && text[index - 1] === " ") {
       hangulGroup.lastIndex = index;
       if (hangulGroup.test(text)) hangulEnd = hangulGroup.lastIndex;
