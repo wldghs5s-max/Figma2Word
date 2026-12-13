@@ -46,36 +46,65 @@ export function expandPageFields(xml: string, fields: PageFields, pageFormat: st
     }
     return "<w:t>" + formatWordCounter(fields[key], format) + "</w:t>";
   };
-  // Complex fields can share a run with ordinary text or span several styled runs.
-  const stack: { instruction: string; result: boolean; value?: string }[] = [];
-  const expanded = xml.replace(/<w:fldChar\b[^>]*>|<w:instrText\b[^>]*>([^<]*)<\/w:instrText>|<w:t\b[^>]*\/>|<w:t\b[^>]*>[^<]*<\/w:t>/g,
-    (tag, instruction: string | undefined) => {
-      const current = stack.at(-1);
-      if (tag.startsWith("<w:fldChar")) {
-        const kind = parseXmlAttributes(tag)["w:fldCharType"];
-        if (kind === "begin") stack.push({ instruction: "", result: false });
-        if (kind === "separate" && current) {
-          current.result = true;
-          current.value = fieldValue(current.instruction);
-          return current.value ?? "";
-        }
-        if (kind === "end" && current) {
+  if (!/<w:fld(?:Char|Simple)\b/.test(xml)) return xml;
+
+  // Keep the result in its original run. A separator often has the default
+  // font even when the displayed page number has its own size and colour.
+  type Field = {
+    instruction: string;
+    simple: boolean;
+    hidden: boolean;
+    result?: { value?: string; fallback: number; blank?: boolean };
+  };
+  const stack: Field[] = [];
+  const output: string[] = [];
+  const startResult = (field: Field) => {
+    const value = field.hidden ? undefined : fieldValue(field.instruction);
+    field.result = { value, fallback: output.length };
+    // The number still needs a home if there is no cached display text.
+    if (value) output.push(field.simple ? "<w:r>" + value + "</w:r>" : value);
+  };
+
+  const tokens = /<w:fldChar\b[^>]*?(?:\/>|>[\s\S]*?<\/w:fldChar>)|<\/?w:fldSimple\b[^>]*>|<w:instrText\b[^>]*>([^<]*)<\/w:instrText>|<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>/g;
+  let offset = 0;
+  for (const match of xml.matchAll(tokens)) {
+    const [tag, instruction, text] = match;
+    output.push(xml.slice(offset, match.index));
+    offset = match.index + tag.length;
+    const current = stack.at(-1);
+    // Nested fields in an instruction (e.g. IF PAGE ...) are not visible.
+    // Unsupported fields may still contain a page number in their result.
+    const hidden = !!current && (current.hidden || !current.result || !!current.result.value);
+    if (tag.startsWith("<w:fldSimple")) {
+      const field = { instruction: unescapeXmlEntities(parseXmlAttributes(tag)["w:instr"] ?? ""), simple: true, hidden };
+      startResult(field);
+      if (!tag.endsWith("/>")) stack.push(field);
+    } else if (tag.startsWith("</w:fldSimple")) {
+      if (current?.simple) stack.pop();
+    } else if (tag.startsWith("<w:fldChar")) {
+      const kind = parseXmlAttributes(tag)["w:fldCharType"];
+      if (kind === "begin") stack.push({ instruction: "", simple: false, hidden });
+      else if (current && !current.simple) {
+        if (kind === "separate" && !current.result) startResult(current);
+        if (kind === "end") {
           stack.pop();
-          return current.result ? "" : fieldValue(current.instruction) ?? "";
+          if (!current.result) startResult(current);
         }
-        return "";
       }
-      if (instruction !== undefined) {
-        if (current && !current.result) current.instruction += unescapeXmlEntities(instruction);
-        return "";
-      }
-      return stack.some(field => !field.result || field.value !== undefined) ? "" : tag;
-    });
-  return expanded.replace(/<w:fldSimple\b([^>]*?)\/>|<w:fldSimple\b([^>]*)>([\s\S]*?)<\/w:fldSimple>/g,
-    (tag, emptyAttrs, attrs, body: string | undefined) => {
-      const value = fieldValue(unescapeXmlEntities(parseXmlAttributes(attrs ?? emptyAttrs)["w:instr"] ?? ""));
-      if (!value) return tag;
-      const runProps = body?.match(/<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/)?.[0] ?? "";
-      return "<w:r>" + runProps + value + "</w:r>";
-    });
+    } else if (instruction !== undefined) {
+      if (current && !current.result) current.instruction += unescapeXmlEntities(instruction);
+    } else if (!hidden) {
+      output.push(tag);
+    } else if (current?.result?.value && current.result.fallback >= 0) {
+      // Prefer the first visible run, or its first blank placeholder until
+      // then. Subsequent spans can contain stale digits from the old count.
+      if (!text && current.result.blank) continue;
+      output[current.result.fallback] = "";
+      current.result.fallback = text ? -1 : output.length;
+      current.result.blank = !text;
+      output.push(current.result.value);
+    }
+  }
+  output.push(xml.slice(offset));
+  return output.join("");
 }

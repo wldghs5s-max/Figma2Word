@@ -267,3 +267,71 @@ it("recognizes only exported story labels for the current page, including a Word
   expect(pages[0].elements.map(e => e.wordStory?.kind)).toEqual(["footer", undefined, undefined, undefined, "header"]);
   expect(labels(xml)).toEqual(["First", "Caption", "Other", "Untitled", "Last"]);
 });
+
+const fieldStart = '<w:fldChar w:fldCharType="begin"/>';
+const separator = '<w:fldChar w:fldCharType="separate"/>';
+const fieldEnd = '<w:fldChar w:fldCharType="end"/>';
+const pageCode = '<w:instrText> PA</w:instrText><w:instrText>GE \\* ROMAN </w:instrText>';
+
+it.each(["complex", "simple"])("uses the first displayed %s page number run for text and layout", async kind => {
+  const cache = '<w:r><w:rPr><w:sz w:val="14"/></w:rPr><w:t/></w:r>' +
+    '<w:r><w:rPr><w:b/><w:sz w:val="32"/><w:color w:val="123456"/></w:rPr><w:t>9</w:t></w:r>' +
+    '<w:r><w:t>99</w:t></w:r>';
+  const number = kind === "simple" ? '<w:fldSimple w:instr="PAGE \\* ROMAN">' + cache + '</w:fldSimple>' :
+    '<w:r>' + fieldStart + pageCode + '</w:r><w:r><w:rPr><w:sz w:val="12"/></w:rPr>' + separator +
+    '</w:r>' + cache + '<w:r>' + fieldEnd + '</w:r>';
+  const footer = '<w:p><w:r><w:t>Page </w:t></w:r>' + number + '<w:r><w:t>!</w:t></w:r></w:p>';
+  const { doc } = await convert(paragraph("Body") + section(reference("footer") + '<w:pgNumType w:start="14"/>'), { footer });
+  const via = await new CanvasPipeline().convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(doc));
+  for (const page of [doc.pages[0], via.canvasDocument.pages[0]]) {
+    const runs = page.elements.find(e => e.wordStory?.kind === "footer")!.textRuns!;
+    expect(runs.map(r => r.text).join("")).toBe("Page XIV!");
+    expect(runs.find(r => r.text === "XIV")).toMatchObject({ fontSizePt: 16, fontWeight: 700, color: "#123456" });
+  }
+});
+
+it.each(["simple", "complex", "no separator"])("hides a nested %s page number inside an IF instruction", async kind => {
+  const nested = kind === "simple" ? '<w:fldSimple w:instr="PAGE"/>' :
+    '<w:r>' + fieldStart + pageCode + (kind === "complex" ? separator + "<w:t>7</w:t>" : "") + fieldEnd + '</w:r>';
+  const header = '<w:p><w:r><w:t>[</w:t>' + fieldStart + '<w:instrText>IF </w:instrText></w:r>' +
+    nested + '<w:r><w:instrText> = 1 "First" "Other"</w:instrText>' + separator +
+    '<w:t>First</w:t>' + fieldEnd + '<w:t>]</w:t></w:r></w:p>';
+  const { xml } = await convert(paragraph("Body") + section(reference("header")), { header });
+  expect(labels(xml).join("")).toBe("[First]Body");
+});
+
+it("preserves text around uncached page fields and updates fields in the visible result of another field", async () => {
+  const footer = '<w:p><w:r><w:t>A</w:t>' + fieldStart + pageCode + fieldEnd + '<w:t>B</w:t>' +
+    fieldStart + '<w:instrText>OTHER</w:instrText>' + separator + fieldStart + '<w:instrText>NUMPAGES</w:instrText>' +
+    separator + fieldEnd + fieldEnd + '<w:t>C</w:t></w:r></w:p>';
+  const { xml } = await convert(paragraph("Body") + section(reference("footer")), { footer });
+  expect(labels(xml).join("")).toBe("BodyAIB1C");
+});
+
+it.each(["simple", "complex"])("uses the blank result's own style when a %s field has no visible cache", async kind => {
+  const blank = '<w:r><w:rPr><w:sz w:val="30"/></w:rPr><w:t/></w:r>';
+  const field = kind === "simple" ? '<w:fldSimple w:instr="PAGE">' + blank + '</w:fldSimple>' :
+    '<w:r>' + fieldStart + '<w:instrText>PAGE</w:instrText>' + separator +
+    '</w:r>' + blank + '<w:r><w:fldChar w:fldCharType="end"></w:fldChar></w:r>';
+  const { pages } = await convert(paragraph("Body") + section(reference("header")), { header: "<w:p>" + field + "</w:p>" });
+  const header = pages[0].elements.find(e => e.wordStory?.kind === "header");
+  expect(header?.textRuns).toMatchObject([{ text: "1", fontSizePt: 15 }]);
+});
+
+it("paginates using the displayed NUMPAGES font when the separator fits on one line", async () => {
+  const run = (points: number, content: string) => '<w:r><w:rPr><w:sz w:val="' + points * 2 + '"/></w:rPr>' + content + '</w:r>';
+  const source = (number: string) => {
+    const title = run(10, '<w:t xml:space="preserve">Total </w:t>') + number;
+    const header = paragraph("").replace("<w:pPr>", '<w:pPr><w:ind w:right="4760"/>')
+      .replace("<w:r><w:t></w:t></w:r>", title);
+    return convert(paragraph("Body").repeat(70) + section(reference("header")), { header });
+  };
+  const fixed = await source(run(14, "<w:t>12</w:t>"));
+  const field = await source(run(6, fieldStart + "<w:instrText>NUMPAGES</w:instrText>" + separator) +
+    run(14, "<w:t>8</w:t>") + run(6, fieldEnd));
+  const layout = (p: CanvasPage) => [bodyOf(p).length, bodyOf(p)[0].bounds.y, p.elements.at(-1)!.bounds.height];
+  expect(fixed.pages).toHaveLength(12);
+  expect(layout(fixed.pages[0])).toEqual([6, 50, 40]);
+  expect(field.pages.map(layout)).toEqual(fixed.pages.map(layout));
+  expect(labels(field.xml).join("").match(/Total 12/g)).toHaveLength(12);
+});
