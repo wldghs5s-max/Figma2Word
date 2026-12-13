@@ -259,6 +259,7 @@ interface MergePiece {
   source: CanvasTableCell;
   cell: CanvasTableCell;
   room: number;
+  maxRoom: number;
   more: boolean;
   splitLine: boolean;
   splitKeep: boolean;
@@ -313,7 +314,7 @@ function fitMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[
   if (pieces.length < 2) return;
   if (pieces.some(p => p.overfull)) return fitFixedLines(parts, pieces);
   if (pieces.some(p => p.splitLine) || !parts.some(p => p.keepHeightPt)) return;
-  const largest = pieces.reduce((max, p) => Math.max(max, p.room), 0);
+  const largest = pieces.reduce((max, p) => Math.max(max, p.maxRoom), 0);
   const earliest = new Array<number>(pieces.length);
   let first = parts.length;
   for (let i = pieces.length - 1; i >= 0; i--) {
@@ -439,7 +440,11 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     const fragment = cellFragment(paragraphs, cursor, room, capacity, !more,
       keepRooms && { nextRoom: () => keepRooms.get(source) ?? 0 });
     if (tracked?.has(source)) {
-      (pieces ??= []).push({ source, cell: copy, room: available, used: fragment.used, more: more || fragment.more,
+      // A later piece can receive rows from its predecessor. Evaluate
+      // linked groups against the full body below this sheet's repeated
+      // heading, but never reclaim the ordinary rows before the merge.
+      const maxRoom = cursor ? Math.max(available, capacity) : available;
+      (pieces ??= []).push({ source, cell: copy, room: available, maxRoom, used: fragment.used, more: more || fragment.more,
         splitLine: !!cursor?.line || !!fragment.next.line, splitKeep: fragment.splitKeep,
         brokenLink: brokenLink(paragraphs, fragment.next), widow: fragment.widow,
         overfull: fragment.used > available + fitTolerancePt &&
@@ -558,8 +563,8 @@ function alignFixedRows(
   const limit = frames[frames.length - 1].part.end;
   if (plan.singleRow(begin).continued || (limit < table.cells.length && plan.singleRow(limit).continued)) return;
   const largest = new Map<CanvasTableCell, number>();
-  for (const { part } of frames) for (const { source, room } of part.pieces ?? []) {
-    largest.set(source, Math.max(largest.get(source) ?? 0, room));
+  for (const { part } of frames) for (const { source, maxRoom } of part.pieces ?? []) {
+    largest.set(source, Math.max(largest.get(source) ?? 0, maxRoom));
   }
   let maxBody = 0;
   for (let { part, space, repeat, headingRows } of frames) {
@@ -626,7 +631,7 @@ function alignFixedRows(
           }
           continue;
         }
-        // A paragraph taller than every original slot already needs line
+        // A paragraph taller than every possible slot already needs line
         // cuts. Let measure check just the selected cut with its real cursor
         // and widow rules, without laying out every possible row prefix.
         const part = needed ? undefined : parts[i - 1];
