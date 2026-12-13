@@ -324,3 +324,18 @@ it("estimates an AUTO frame's width by syllables and leaves standalone jamo alon
     expect(width(text)).toBe(Math.round(text.length * 14 * .8 + 12));
   }
 });
+
+it.each([
+  ["VERTICAL", "신청등록결과확인", undefined, undefined, 44],
+  ["HORIZONTAL", "검토\n등록\n완료", undefined, undefined, 64],
+  ["VERTICAL", "확인요청서류제출", 42, undefined, 64],
+  ["VERTICAL", "제목", undefined, 35, 35],
+] as const)("reserves the full height of an AUTO frame around %s text %s", (layoutMode, characters, width, height, expected) => {
+  const label: FigmaNode = { ...labels[0], characters, size: { x: width ?? 1, y: height ?? 1 },
+    layoutSizingHorizontal: width ? "FIXED" : "FILL", layoutSizingVertical: height ? "FIXED" : "HUG" };
+  const frame: FigmaNode = { id: "box", name: "Box", type: "FRAME", layoutMode, primaryAxisSizingMode: "AUTO",
+    paddingTop: 3, paddingBottom: 7, paddingLeft: 4, paddingRight: 6, children: [label] };
+  const [text, next] = boxes({ layoutMode: "VERTICAL", itemSpacing: 6, children: [frame, labels[1]] });
+  expect(text.height).toBe(expected);
+  expect(next.y).toBe(text.y + text.height + 7 + 6);
+});

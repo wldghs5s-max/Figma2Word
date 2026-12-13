@@ -28,6 +28,11 @@ import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
 import { autoLayoutSizeResolver, crossAxisStart, inAutoLayout, layoutAxis, layoutColumns, textHeightAtWidth, wrappedRows } from "./figmaAutoLayout.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
+function layoutInnerWidth(node: FigmaNode, width: number) {
+  const minimum = node.layoutSizingHorizontal || node.layoutWrap === "WRAP" ? 1 : 20;
+  return Math.max(minimum, width - (node.paddingLeft ?? 0) - (node.paddingRight ?? 0));
+}
+
 function lineDimensions(width: number, height: number, rotation = 0) {
   const angle = Math.abs(rotation) <= Math.PI * 2 + 0.01 ? -rotation : rotation * Math.PI / 180;
   // Legacy inputs can give a vertical divider an unrotated horizontal box.
@@ -918,7 +923,7 @@ export class FigmaCanvasParser {
     };
 
     const {
-      paddingLeft: pl = 0, paddingRight: pr = 0,
+      paddingLeft: pl = 0,
       paddingTop: pt = 0, paddingBottom: pb = 0,
       itemSpacing: gap = 12, layoutMode = "VERTICAL",
       primaryAxisAlignItems: primaryAlign = "MIN",
@@ -927,7 +932,7 @@ export class FigmaCanvasParser {
 
     const innerX = parentBox.x + pl;
     const innerY = parentBox.y + pt;
-    const innerW = Math.max(parent.layoutSizingHorizontal || parent.layoutWrap === "WRAP" ? 1 : 20, parentBox.width - pl - pr);
+    const innerW = layoutInnerWidth(parent, parentBox.width);
     const innerH = Math.max(parent.layoutSizingVertical ? 1 : 16, parentBox.height - pt - pb);
 
     const flow: { index: number; child: FigmaNode }[] = [];
@@ -983,13 +988,15 @@ export class FigmaCanvasParser {
               const { paddingLeft: cpl = 0, paddingRight: cpr = 0, paddingTop: cpt = 0, paddingBottom: cpb = 0 } = child;
               const tNode = content[0];
               const fs = tNode.style?.fontSize || 12;
-              const lh = tNode.style?.lineHeightPx || Math.round(fs * 1.35);
               const tLen = composeModernHangul(tNode.characters || "").length;
               cw = measuredWidth ?? Math.min(
                 innerW,
                 Math.max(60, Math.round(tLen * fs * 0.8 + cpl + cpr + 12)),
               );
-              ch = lh + cpt + cpb + 4;
+              // Reserve the same width and height that the nested label will
+              // receive during placement, including hard breaks and fixed sizes.
+              const textWidth = sizeOf(tNode, "x") ?? layoutInnerWidth(child, cw);
+              ch = (sizeOf(tNode, "y", textWidth) ?? textHeightAtWidth(tNode, textWidth)) + cpt + cpb;
             } else {
               ch = Math.max(
                 48,
