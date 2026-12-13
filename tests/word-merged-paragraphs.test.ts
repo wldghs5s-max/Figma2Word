@@ -883,15 +883,18 @@ it.each([
   }
 });
 
-function linkedCell(name: string, row: number, start: number, lengths: number[], linePt = 20, border = "") {
+function linkedCell(
+  name: string, row: number, start: number, lengths: number[], linePt = 20, border = "", links = 1
+) {
   const span = lengths.reduce((a, b) => a + b, 0);
   if (row < start || row >= start + span) return "<w:tc>" + paragraph(run(name + row), "", linePt) + "</w:tc>";
   if (row > start) return "<w:tc><w:tcPr><w:vMerge/>" + border + "</w:tcPr><w:p/></w:tc>";
   let i = start;
   const blocks = lengths.map((length, index) => {
     const values = Array.from({ length }, () => name + i++);
+    const linksNext = index >= lengths.length - 1 - links && index < lengths.length - 1;
     return paragraph(run(values.join("</w:t><w:br/><w:t>")),
-      "<w:keepLines/>" + (index === lengths.length - 2 ? "<w:keepNext/>" : ""), linePt);
+      "<w:keepLines/>" + (linksNext ? "<w:keepNext/>" : ""), linePt);
   });
   return '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' + blocks.join("") + "</w:tc>";
 }
@@ -968,6 +971,24 @@ it.each([
   }
 });
 
+function overlappingLabels(
+  row: number, rule: string, header: number, pitch: number, room: number,
+  { leftLinks = 1, midLinks = 1, stroke = 2 } = {}
+) {
+  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="${stroke * 8}"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const rows = Array.from({ length: 14 + header }, (_, n) => {
+    const i = n - header;
+    const mode = i === row ? rule : "exact";
+    const height = mode === "auto" ? "" : `<w:trHeight w:val="440" w:hRule="${mode}"/>`;
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") + height + "</w:trPr>" +
+      linkedCell("Left", i, 1, [3, 1, 4], 20, "", leftLinks) +
+      linkedCell("Mid", i, 8, [1, 1, 1, 3], i < 8 ? 20 : pitch, "", midLinks) +
+      "<w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>";
+  }).join("");
+  return mergedTablePaths(rows, 3, room, props);
+}
+
 // One row on the middle sheet has only 20 pt for a 21.05 pt paragraph.
 // Two rows can take its first line. Only a non-fixed row on the final
 // sheet can absorb the remaining text without moving another row.
@@ -981,23 +1002,15 @@ it.each([
   { row: 9, rule: "atLeast", header: 0, room: 134, fits: true, prefix: 0 },
   { row: 11, rule: "atLeast", header: 0, room: 134, fits: true, prefix: 1, pitch: 22 },
   { row: 13, rule: "atLeast", header: 1, room: 156, fits: true, prefix: 1, pitch: 26 },
+  { row: 13, rule: "atLeast", header: 0, room: 134.5, fits: true, prefix: 1, pitch: 26, midLinks: 0 },
+  { row: 13, rule: "atLeast", header: 2, room: 178, fits: true, prefix: 1, pitch: 22, midLinks: 0 },
   { row: 13, rule: "atLeast", header: 0, room: 130.25, fits: false },
   { row: 9, rule: "atLeast", header: 1, room: 152.25, fits: false },
   { row: 10, rule: "exact", header: 0, room: 131, fits: false },
 ])("fits a merge with row $row ($rule) below $header headings in $room pt", async ({
-  row, rule, header, room, fits, prefix = 0, pitch = 21.05,
+  row, rule, header, room, fits, prefix = 0, pitch = 21.05, midLinks,
 }) => {
-  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
-  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
-  const rows = Array.from({ length: 14 + header }, (_, n) => {
-    const i = n - header;
-    const mode = i === row ? rule : "exact";
-    const height = mode === "auto" ? "" : `<w:trHeight w:val="440" w:hRule="${mode}"/>`;
-    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") + height + "</w:trPr>" +
-      linkedCell("Left", i, 1, [3, 1, 4]) + linkedCell("Mid", i, 8, [1, 1, 1, 3], i < 8 ? 20 : pitch) +
-      "<w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>";
-  }).join("");
-  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, room, props)) {
+  for (const { tables, frames, xml } of await overlappingLabels(row, rule, header, pitch, room, { midLinks })) {
     expect(tables.map(t => t.rowCount - header)).toEqual(fits ? [4, 5 + prefix, 5 - prefix] : [5, 5, 4]);
     expect(tables.map(t => t.headerRowCount)).toEqual([header, header, header]);
     for (const frame of frames) {
@@ -1020,5 +1033,71 @@ it.each([
       expect(tables[2].rowHeightsPt?.[header + i - 9 - prefix])
         .toBeCloseTo(i === row ? height - 22 * (4 - prefix) : 22);
     }
+  }
+});
+
+// Five lines at 26.05 pt no longer fit in the last 130 pt. Moving one
+// row gives Left5–8 86 pt instead of 64 pt. Two Mid lines fit above the
+// last sheet. This also works for whole paragraphs without keepNext.
+it.each([
+  { row: 11, header: 0, pitch: 26.05 },
+  { row: 13, header: 2, pitch: 26.75 },
+  { row: 13, header: 0, pitch: 32 },
+  { row: 11, header: 2, pitch: 26.75, rule: "auto" },
+  { row: 11, header: 1, pitch: 26.05, leftLinks: 2 },
+  { row: 11, header: 0, pitch: 26.75, midLinks: 2 },
+  { row: 13, header: 1, pitch: 26.05, midLinks: 0 },
+  { row: 13, header: 1, pitch: 26.75, midLinks: 0, rule: "auto" },
+  { row: 11, header: 0, pitch: 26.8, stroke: 0.5, body: 134.75 },
+  { row: 11, header: 0, pitch: 26, leftLinks: 0, midLinks: 0 },
+  { row: 13, header: 2, pitch: 26.05, leftLinks: 0, midLinks: 0 },
+])("removes clipping at the original break with row $row and $pitch pt lines ($header headings)", async ({
+  row, header, pitch, leftLinks, midLinks, rule = "atLeast", stroke = 2, body = 134,
+}) => {
+  const room = body + header * 22;
+  const paths = await overlappingLabels(row, rule, header, pitch, room, { leftLinks, midLinks, stroke });
+  for (const { tables, frames, xml } of paths) {
+    expect(tables.map(t => t.rowCount - header)).toEqual([5, 6, 3]);
+    expect(tables.map(t => t.headerRowCount)).toEqual([header, header, header]);
+    const headings = Array.from({ length: header }, (_, i) => ["Left", "Mid", "Side"].map(label => label + (i - header)));
+    for (const table of tables) {
+      expect(table.cells.slice(0, header).map(row => row.map(c => c.textRuns.map(r => r.text).join(""))))
+        .toEqual(headings);
+    }
+    for (const frame of frames) {
+      expect(frame.bounds.y + frame.bounds.height + stroke / 2).toBeLessThanOrEqual(30 + room + 0.001);
+    }
+    for (const label of ["Left", "Mid", "Side"]) {
+      expect(xml.match(new RegExp(label + "\\d+", "g"))).toEqual(Array.from({ length: 14 }, (_, i) => label + i));
+    }
+    const left = tables[1].cells[header][0];
+    expect(left.textRuns.map(r => r.text).join("").split("\n")).toEqual(["Left5", "Left6", "Left7", "Left8"]);
+    expect(left.heightPt - stroke).toBeGreaterThanOrEqual(4 * 20);
+    const mid = tables[1].cells[header + 3].find(c => c.col === 1)!;
+    expect(mid.textRuns.map(r => r.text).join("").split("\n")).toEqual(["Mid8", "Mid9"]);
+    expect(mid.heightPt - stroke).toBeGreaterThanOrEqual(2 * pitch);
+    const last = tables[2].cells[header].find(c => c.col === 1)!;
+    expect(last.textRuns.map(r => r.text).join("").split("\n")).toEqual(["Mid10", "Mid11", "Mid12", "Mid13"]);
+    expect(last.heightPt).toBeCloseTo(4 * pitch + stroke);
+    for (let r = 11; r < 14; r++) {
+      expect(tables[2].rowHeightsPt?.[header + r - 11]).toBeCloseTo(r === row ? last.heightPt - 44 : 22);
+    }
+  }
+});
+
+// Moving the cut from after Mid10 to after Mid9 would break a different
+// link in the same chain. At 32.05 pt even two lines cannot share 64 pt.
+it.each([
+  { rule: "atLeast", pitch: 26.05, midLinks: 2 },
+  { rule: "atLeast", pitch: 32.05, prefix: 2 },
+  { rule: "exact", pitch: 26.05 },
+])("retains the cuts when recovery would violate $rule rows or a link at $pitch pt", async ({
+  rule, pitch, midLinks, prefix = 3,
+}) => {
+  for (const { tables } of await overlappingLabels(13, rule, 0, pitch, 134, { midLinks })) {
+    expect(tables.map(t => t.rowCount)).toEqual([6, 6, 2]);
+    const mid = tables[1].cells[2].find(c => c.col === 1)!;
+    expect(mid.textRuns.map(r => r.text).join("").split("\n")).toEqual(["Mid8", "Mid9", "Mid10"].slice(0, prefix));
+    if (rule === "exact") expect(tables.flatMap(t => t.rowHeightsPt)).toEqual(Array(14).fill(22));
   }
 });

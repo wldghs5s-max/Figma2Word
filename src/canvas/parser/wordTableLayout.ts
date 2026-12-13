@@ -563,16 +563,11 @@ function paddedMergePrefixes(
   return needed;
 }
 
-/** A protected paragraph can prevent line-level recovery. Intersect the
- * allowed row boundaries across merged cells, then verify a complete
- * replacement on the original sheets. */
-function alignMergedRows(
+/** Resolve borders and page capacities once for all attempts to realign
+ * a closed set of merges. Only the paragraph and row constraints vary. */
+function mergeAlignment(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
-  tracked: ReadonlySet<CanvasTableCell>,
-  { existing, growable }: {
-    existing?: ReadonlySet<MeasuredCellParagraph>;
-    growable?: ReadonlyMap<CanvasTableCell, number>;
-  } = {}
+  tracked: ReadonlySet<CanvasTableCell>
 ) {
   if (!frames.some(f => f.part.pieces?.some(p => p.overfull || p.widow || p.splitKeep))) return;
   if (frames.some(f => f.part.continuation || f.part.carryLastRow)) return;
@@ -597,6 +592,19 @@ function alignMergedRows(
     for (let r = part.start; r < table.headerRowCount; r++) space -= table.rowHeightsPt[r];
     maxBody = Math.max(maxBody, space);
   }
+  return { table, frames, plan, tracked, begin, limit, ruleBefore, largest, maxBody };
+}
+
+/** Intersect the allowed row boundaries across merged cells, then verify
+ * a complete replacement on the original sheets. */
+function alignMergedRows(
+  context: NonNullable<ReturnType<typeof mergeAlignment>>,
+  { existing, growable }: {
+    existing?: ReadonlySet<MeasuredCellParagraph>;
+    growable?: ReadonlyMap<CanvasTableCell, number>;
+  } = {}
+) {
+  const { table, frames, plan, tracked, begin, limit, ruleBefore, largest, maxBody } = context;
   const spare = new Map<CanvasTableCell, number>();
   const spent = new Map<CanvasTableCell, number>();
   const paddedCells = new Set<CanvasTableCell>();
@@ -609,10 +617,14 @@ function alignMergedRows(
       if (!cell.rowSpan) continue;
       const parts = table.splitParagraphs.get(cell);
       if (!parts) return;
+      const stop = r + cell.rowSpan;
+      const lastFlexible = growable?.get(cell);
+      // Every interior cut leaves the last row available. The measured
+      // page extent alone bounds this cell, so no prefix limits are used.
+      if (lastFlexible === stop - 1) continue;
       const capacity = existing ? 0 : largest.get(cell) ?? 0;
       let height = 0;
       let padded = false;
-      const stop = r + cell.rowSpan;
       for (let j = r; j < stop; j++) {
         const join = j === r ? 0 : ruleBefore(j);
         height += table.rowHeightsPt[j] + join;
@@ -624,7 +636,6 @@ function alignMergedRows(
       const top = needed ? table.rowMarginsPt[r].top : 0;
       const bottom = needed ? table.rowMarginsPt[stop - 1].bottom : 0;
       const slack = height - top - bottom - parts.reduce((sum, p) => sum + p.heightPt, 0);
-      const lastFlexible = growable?.get(cell);
       if (slack < -fitTolerancePt && lastFlexible === undefined) return;
       spare.set(cell, Math.max(0, slack));
       let i = 0;
@@ -721,10 +732,12 @@ function alignMergedRows(
     }
     if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
     for (const p of next.pieces ?? []) {
-      if (existing && (p.splitLine || (p.brokenLink && !existing.has(p.brokenLink)))) return;
       if (p.widow) return;
+      if (existing || growable) {
+        if (p.splitLine || (p.brokenLink && !existing?.has(p.brokenLink))) return;
+      }
       if (growable) {
-        if (p.splitLine || p.brokenLink || p.overfull) return;
+        if (p.overfull) return;
         // room describes the original tracks. For an eligible merge
         // the page extent above already includes any final row growth.
         const lastFlexible = growable.get(p.source);
@@ -753,29 +766,60 @@ function retryMergedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
   tracked: ReadonlySet<CanvasTableCell>
 ) {
-  if (frames.some(f => f.part.pieces?.some(p => p.splitKeep))) {
-    const final = frames[frames.length - 1].part;
-    // The new final sheet may start earlier than the original one.
-    let row = final.end - 1;
-    while (row > frames[0].part.start && table.fixedRows.has(row)) row--;
-    const growable = new Map<CanvasTableCell, number>();
-    for (const { source } of final.pieces ?? []) {
-      if (row > source.row && source.row + (source.rowSpan ?? 1) === final.end) growable.set(source, row);
-    }
-    if (growable.size) {
-      const aligned = alignMergedRows(table, frames, plan, tracked, { growable });
-      if (aligned) return aligned;
-    }
+  const context = mergeAlignment(table, frames, plan, tracked);
+  if (!context) return;
+  const aligned = alignMergedRows(context);
+  if (aligned) return aligned;
+
+  const clipped = frames.some(f => f.part.pieces?.some(p => p.overfull));
+  if (!clipped && !frames.some(f => f.part.pieces?.some(p => p.splitKeep))) return;
+  // Whole paragraphs can also overflow when neither cell has keepNext.
+  // The new final sheet may start earlier than the original one.
+  const final = frames[frames.length - 1].part;
+  let row = final.end - 1;
+  while (row > context.begin && table.fixedRows.has(row)) row--;
+  const growable = new Map<CanvasTableCell, number>();
+  for (const { source } of final.pieces ?? []) {
+    if (row > source.row && source.row + (source.rowSpan ?? 1) === final.end) growable.set(source, row);
+  }
+  if (growable.size) {
+    const expanded = alignMergedRows(context, { growable });
+    if (expanded) return expanded;
   }
   // If there is no shared cut preserving all links, a whole-paragraph
   // cut can still remove clipping without separating any new pair.
-  if (!frames.some(f => f.part.pieces?.some(p => p.overfull))) return;
+  if (!clipped) return;
   const existing = new Set<MeasuredCellParagraph>();
   for (const { part } of frames) for (const piece of part.pieces ?? []) {
     if (piece.splitLine) return;
     if (piece.brokenLink) existing.add(piece.brokenLink);
   }
-  if (existing.size) return alignMergedRows(table, frames, plan, tracked, { existing });
+  if (!existing.size) return;
+  const fixed = alignMergedRows(context, { existing });
+  if (fixed || !growable.size) return fixed;
+  // Permit only those same breaks while fitting the other column.
+  return alignMergedRows(context, { existing, growable });
+}
+
+function trackedMerges(table: WordTableSource, plan: ReturnType<typeof rowGroups>) {
+  const end = (cell: CanvasTableCell) => cell.row + (cell.rowSpan ?? 1);
+  const tracked = new Set<CanvasTableCell>();
+  const flexible: CanvasTableCell[] = [];
+  for (const cell of table.mergeBorders.keys()) {
+    const parts = table.splitParagraphs.get(cell);
+    const fixedEnd = table.fixedRows.has(end(cell) - 1);
+    if (parts?.some(p => p.keepHeightPt || (fixedEnd && p.takeLines))) tracked.add(cell);
+    else if (!fixedEnd && parts && parts.length > 1) flexible.push(cell);
+  }
+  if (!tracked.size) return tracked;
+  // An adjacent merge may start inside a protected label and end on a
+  // later sheet. Wait for its adjustable tail even without keepNext.
+  // Select direct overlaps before adding any, so a chain of ordinary
+  // labels cannot make the whole table wait.
+  const overlaps = flexible.filter(cell => plan.singleRow(cell.row).continued?.some(other =>
+    tracked.has(other) && end(other) < end(cell)));
+  for (const cell of overlaps) tracked.add(cell);
+  return tracked;
 }
 
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
@@ -784,12 +828,6 @@ export function* wordTableFragments(
   capacity: number | ((offset: number) => number) = Infinity
 ) {
   // Page and field lookups include sheets waiting for a merge to close.
-  const tracked = new Set<CanvasTableCell>();
-  for (const cell of table.mergeBorders.keys()) {
-    const parts = table.splitParagraphs.get(cell);
-    const fixedEnd = table.fixedRows.has(cell.row + (cell.rowSpan ?? 1) - 1);
-    if (parts?.some(p => p.keepHeightPt || (fixedEnd && p.takeLines))) tracked.add(cell);
-  }
   const pending = new Map<CanvasTableCell, MergePiece[]>();
   const buffered: BufferedPage[] = [];
   let ahead = 0;
@@ -812,6 +850,7 @@ export function* wordTableFragments(
     return part;
   };
   const plan = rowGroups(table);
+  const tracked = trackedMerges(table, plan);
   let groups = plan.groups;
   const initialHeaderHeight = table.rowHeightsPt.slice(0, header).reduce((a, b) => a + b, 0);
   const body = groups.findIndex(group => group.start === header);
@@ -998,8 +1037,7 @@ export function* wordTableFragments(
       if (!pending.size) {
         // A partial final row has a cursor on the following page. Replaying
         // it as a whole row would emit the remaining text twice.
-        const aligned = slice?.next ? undefined : alignMergedRows(table, buffered, plan, tracked) ??
-          retryMergedRows(table, buffered, plan, tracked);
+        const aligned = slice?.next ? undefined : retryMergedRows(table, buffered, plan, tracked);
         for (const [i, frame] of buffered.entries()) yield finish(aligned?.[i] ?? frame.part, frame.repeat);
         buffered.length = 0;
         ahead = 0;
