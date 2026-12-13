@@ -34,7 +34,7 @@ export function mergeTabStops(...levels: (WordTabStop[] | undefined)[]) {
   return stops.size ? [...stops.values()].sort((a, b) => a.twips - b.twips) : undefined;
 }
 
-// Left-aligned and justified paragraphs share a line origin. Stops have their own alignment.
+// Measure the ruler from the margin. The paragraph and each stop retain their own alignment.
 interface LeftTabStops {
   positions: number[];
   formats?: CanvasTabFormat[];
@@ -63,7 +63,8 @@ export function leftTabStops(style: WordIndent & {
   tabStops?: WordTabStop[]; defaultTabPt?: number; decimalSymbol?: string; align?: string; numId?: string;
 }): LeftTabStops | undefined {
   const left = style.leftTwips ?? 0, first = style.firstLineTwips ?? 0;
-  if (left < 0 || first < 0 || style.numId || (style.align && style.align !== "left" && style.align !== "justify")) return;
+  if (left < 0 || first < 0 || style.numId) return;
+  if (style.align && !["left", "justify", "center", "right"].includes(style.align)) return;
   const positions: number[] = [], formats: CanvasTabFormat[] = [];
   // A body box already includes the left indent in its page coordinate.
   // A cell keeps it on the paragraph. Measure relative to the same origin.

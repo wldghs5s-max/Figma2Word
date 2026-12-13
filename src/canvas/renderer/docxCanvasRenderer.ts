@@ -1007,6 +1007,11 @@ export class DocxCanvasRenderer {
       buffer = Math.max(2, Math.min(8, width * 0.025));
     }
 
+    // Expanding a centered or right-aligned paragraph moves its ruler.
+    // A list label carries its own text before the tab.
+    if (flowParagraph && (elem.paragraphAlign === "center" || elem.paragraphAlign === "right") &&
+        elem.textRuns?.some(r => r.listTabWidthPt && r.text === " ")) buffer = 0;
+
     if (buffer > 0 && (flowParagraph || (elem.type === "text" && elem.sourceNodeId))) {
       // Restrict only the extra width. Preserve intentionally overhanging
       // text and the alignment anchor even at a nested clipping boundary.

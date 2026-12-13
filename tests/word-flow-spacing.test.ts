@@ -1378,3 +1378,25 @@ it.each(["body", "cell"])("retains an aligned tab in a justified %s paragraph", 
   expect(word).toContain('<w:jc w:val="both"');
   expect(word).toContain("<w:tab/>");
 });
+
+it.each(["center", "right"])("keeps the ruler origin and editable tabs in %s paragraphs", async align => {
+  const props = '<w:tabs><w:tab w:val="right" w:pos="1440" w:leader="dot"/></w:tabs>' +
+    '<w:ind w:left="240" w:firstLine="120"/><w:jc w:val="' + align + '"/>';
+  const p = paragraph("AB" + tabToken + "CD", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>');
+  const cell = '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const { xml, canvasDocument } = await convert(p + cell);
+  const writer = new DocxCanvasRenderer();
+  const bytes = await writer.renderToBuffer(canvasDocument);
+  const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+  expect(word.match(/<w:tab\/>/g)).toHaveLength(2);
+  expect(word.match(/<w:tab w:val="right" w:pos="1440" w:leader="dot"\/>/g)).toHaveLength(2);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  const box = via.canvasDocument.pages[0].elements[0];
+  expect([box.paragraphAlign, box.bounds.x, box.bounds.width]).toEqual([align, 30, 360]);
+  const reloaded = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  // 72pt ruler less 12pt indent, 6pt first-line offset and two 12pt fields.
+  for (const section of [xml, reloaded]) {
+    expect(section.match(/<hp:tab width="3000" leader="3" type="2"\/>/g)).toHaveLength(2);
+  }
+});
