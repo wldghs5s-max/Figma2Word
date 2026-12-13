@@ -2227,7 +2227,7 @@ export class DocxCanvasParser {
     let innerPaddingPt: CanvasPadding | undefined;
     let verticalAlign: "top" | "center" | "bottom" | undefined;
     const textboxTagMatch = shapeXml.match(/<v:textbox\b[\s\S]*?>/);
-    let autoFit = false;
+    let autoFit: boolean | undefined;
     if (textboxTagMatch) {
       const tbAttrs = parseXmlAttributes(textboxTagMatch[0]);
       if (tbAttrs["inset"]) {
@@ -2253,7 +2253,8 @@ export class DocxCanvasParser {
         }
       }
       const tbStyle = parseVmlStyle(tbAttrs.style ?? "");
-      autoFit = /^(?:t|true|1)$/i.test(tbStyle["mso-fit-shape-to-text"] ?? "");
+      const fit = tbStyle["mso-fit-shape-to-text"];
+      if (/^(?:f|false|0|off|t|true|1|on)$/i.test(fit ?? "")) autoFit = /^(?:t|true|1|on)$/i.test(fit);
       const anchor = (tbStyle["v-text-anchor"] ?? styleMap["v-text-anchor"])?.toLowerCase();
       if (anchor === "middle") verticalAlign = "center";
       else if (anchor === "bottom") verticalAlign = "bottom";
@@ -2292,6 +2293,9 @@ export class DocxCanvasParser {
     const wordBoxWrap = (savedParagraph || exportedParagraph) && plainBox && autoFit && !rotation && !innerPaddingPt?.left &&
       !innerPaddingPt?.right && paragraphs.length === 1 && !/<wp:inline\b/.test(shapeXml) &&
       (wrap === "none" || wrap === "square") ? wrap : undefined;
+    const vmlTextBox: CanvasElement["vmlTextBox"] = textboxTagMatch && !wordBoxWrap && !cellShape
+      ? { wrap: wrap === "none" || wrap === "square" ? wrap : undefined, fitShapeToText: autoFit }
+      : undefined;
     const textRuns: CanvasTextRun[] = [];
     let paragraphIndent: CanvasParagraphIndent | undefined;
     let firstLineLeadingPt: number | undefined;
@@ -2307,6 +2311,7 @@ export class DocxCanvasParser {
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap);
+      if (vmlTextBox && parasToProcess.length === 1) vmlTextBox.wordWrap = pStyle.wordWrap;
       if (wordBoxWrap && !savedParagraph) unfittedWordWrap = pStyle.wordWrap ?? true;
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
       const indent = wordIndent(pStyle, undefined, innerWidth);
@@ -2422,6 +2427,7 @@ export class DocxCanvasParser {
       breakBeforePicture,
       breakHangulWords: splitHangul,
       hwpxFitSingleLine,
+      vmlTextBox: hasText ? vmlTextBox : undefined,
       wordBoxWrap,
       unfittedWordWrap,
       singleLine,

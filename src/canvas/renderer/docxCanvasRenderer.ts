@@ -950,7 +950,9 @@ export class DocxCanvasRenderer {
     // Single-line labels, metrics, chips, badges, button texts, and auto-width elements must NOT wrap,
     // preventing Word DirectWrite font variance from dropping words into invisible/awkward second lines.
     let wrapStyle = "mso-wrap-style:none";
-    if (hasText && (isTableCell || inline)) {
+    if (hasText && elem.vmlTextBox?.wrap) {
+      wrapStyle = "mso-wrap-style:" + elem.vmlTextBox.wrap;
+    } else if (hasText && (isTableCell || inline)) {
       // In Word, VML nowrap shrinks the rectangle to the text even with fit-to-text off.
       // Preserve the grid or paragraph width for alignment and natural line breaks.
       wrapStyle = "mso-wrap-style:square";
@@ -988,7 +990,7 @@ export class DocxCanvasRenderer {
     let buffer = 0;
     if (!elem.wordBoxWrap && elem.type === "text" && elem.textAutoResize === "WIDTH_AND_HEIGHT") {
       buffer = Math.max(3, width * 0.03);
-    } else if (hasText && !elem.wordBoxWrap && wrapStyle === "mso-wrap-style:none" &&
+    } else if (hasText && !elem.wordBoxWrap && !elem.vmlTextBox && wrapStyle === "mso-wrap-style:none" &&
         (elem.sourceNodeId || elem.sourceNodeType || elem.textAutoResize || flowParagraph)) {
       // Only a new label or flow paragraph needs the allowance. A VML or
       // DrawingML shape already has its painted width, including any room
@@ -1633,14 +1635,12 @@ export class DocxCanvasRenderer {
         (isPureText ||
           elem.textAutoResize === "HEIGHT" ||
           elem.textAutoResize === "WIDTH_AND_HEIGHT");
-      const fitTextAttr =
-        shouldFitHeight && !hasFill && !hasStroke
-          ? "mso-fit-shape-to-text:t"
-          : "mso-fit-shape-to-text:f";
+      const fit = elem.vmlTextBox?.fitShapeToText ?? (shouldFitHeight && !hasFill && !hasStroke);
+      const fitTextAttr = fit ? "mso-fit-shape-to-text:t" : "mso-fit-shape-to-text:f";
 
       const isTightLine = !!(firstLineHeight && firstLineHeight < maxFontSize * 1.25);
       const isVerticallyCenteredSingleLine = elem.verticalAlign === "center" && isSingleLine;
-      const useWordSpacing = inline || flowParagraph || elem.wordBoxWrap;
+      const useWordSpacing = inline || flowParagraph || elem.wordBoxWrap || elem.vmlTextBox;
       const spacingRun = !isTableCell
         ? elem.textRuns.find(run => useWordSpacing ? run.lineHeightRule : run.lineHeightRule === "auto") : undefined;
       const lineRule = spacingRun?.lineHeightRule ?? (isTightLine || isVerticallyCenteredSingleLine ? "atLeast" : "exact");
@@ -1658,8 +1658,9 @@ export class DocxCanvasRenderer {
       // In OpenXML ECMA-376 Part 1 §17.3.1.44, disabling word wrap in paragraph properties is <w:wordWrap w:val="0"/>
       // (Note: <w:noWrap/> is only valid in table cell properties w:tcPr per §17.4.38 and causes Word corruption dialogs)
       const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph) => {
-        const wordWrapXml = isSingleLine || elem.unfittedWordWrap === false || layout?.breakHangulWords || elem.breakHangulWords
-          ? '<w:wordWrap w:val="0"/>\n              ' : "";
+        const disableWrap = isSingleLine || elem.unfittedWordWrap === false || layout?.breakHangulWords || elem.breakHangulWords;
+        const wordWrap = elem.vmlTextBox ? elem.vmlTextBox.wordWrap : disableWrap ? false : undefined;
+        const wordWrapXml = wordWrap === undefined ? "" : `<w:wordWrap w:val="${wordWrap ? 1 : 0}"/>\n              `;
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
         const indent = paragraphIndentXml(layout?.paragraphIndent ?? boxIndent, runs);
         const endMark = paragraphMarkXml(runs) || (layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "");

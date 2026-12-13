@@ -48,6 +48,31 @@ it("does not enlarge the painted background of a one-line DrawingML shape", asyn
   expect(via.canvasDocument.pages[0].elements[0].bounds).toEqual({ x: 30, y: 50, width: 140, height: 14 });
 });
 
+it.each([
+  ["square", "f", "exact", 240, "1", false],
+  ["none", "t", "atLeast", 340, "0", true],
+  ["none", "f", "auto", 280, "", false],
+] as const)("keeps the imported VML wrap %s, fit %s and %s line rule", async (wrap, fit, rule, line, toggle, paint) => {
+  const wordWrap = toggle ? '<w:wordWrap w:val="' + toggle + '"/>' : "";
+  const spacing = 'w:line="' + line + '" w:lineRule="' + rule + '"';
+  const props = '<w:pPr>' + wordWrap + '<w:spacing ' + spacing + '/></w:pPr>';
+  const shape = textBox('<w:p>' + props + '<w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Details</w:t></w:r></w:p>')
+    .replace("height:160pt", "height:16pt;mso-wrap-style:" + wrap)
+    .replace("<v:textbox ", '<v:textbox style="mso-fit-shape-to-text:' + fit + '" ')
+    .replace('filled="f"', paint ? 'filled="t" fillcolor="#BBCCFF"' : 'filled="f"');
+  let result = await convert(shape);
+  for (let pass = 0; pass < 3; pass++) {
+    const bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+    const xml = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+    expect(xml).toContain("mso-wrap-style:" + wrap);
+    expect(xml).toContain("mso-fit-shape-to-text:" + fit);
+    expect(xml).toContain(spacing);
+    expect(xml.match(/<w:wordWrap\b[^>]*>/)?.[0] ?? "").toBe(wordWrap);
+    result = await new CanvasPipeline().convertDocxToHwpx(bytes);
+    expect(result.canvasDocument.pages[0].elements[0].textRuns![0].lineHeightRule).toBe(rule);
+  }
+});
+
 it.each(["VML", "DrawingML"])("preserves blank paragraphs and distinct manual breaks in %s text", async kind => {
   const body = '<w:p/><w:p><w:r><w:t>One</w:t><w:br/></w:r></w:p><w:p></w:p><w:p w:rsidR="12345678"/>' +
     '<w:p><w:r><w:t>Two</w:t></w:r></w:p><w:p/>';
