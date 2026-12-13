@@ -129,7 +129,19 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
   };
 }
 
-interface PartialParagraphStyle extends WordIndent, WordFonts {
+interface WordParagraphSpacing {
+  spaceBeforePt?: number;
+  spaceAfterPt?: number;
+  zeroBeforeLines?: boolean;
+  zeroAfterLines?: boolean;
+  autoBefore?: boolean;
+  autoAfter?: boolean;
+  lineHeightPt?: number;
+  lineHeightRule?: "exact" | "atLeast" | "auto";
+  lineHeightPct?: number;
+}
+
+interface PartialParagraphStyle extends WordIndent, WordFonts, WordParagraphSpacing {
   tabStops?: WordTabStop[];
   multipleTabs?: boolean;
   defaultTabPt?: number;
@@ -147,8 +159,6 @@ interface PartialParagraphStyle extends WordIndent, WordFonts {
   strike?: boolean;
   color?: string;
   align?: "left" | "center" | "right" | "justify";
-  spaceBeforePt?: number;
-  spaceAfterPt?: number;
   paragraphStyleId?: string;
   contextualSpacing?: boolean;
   pageBreakBefore?: boolean;
@@ -156,9 +166,6 @@ interface PartialParagraphStyle extends WordIndent, WordFonts {
   keepNext?: boolean;
   widowControl?: boolean;
   wordWrap?: boolean;
-  lineHeightPt?: number;
-  lineHeightRule?: "exact" | "atLeast" | "auto";
-  lineHeightPct?: number;
 }
 
 
@@ -272,32 +279,26 @@ function paragraphBreakProperties(pPr: string): PartialParagraphStyle {
   };
 }
 
-function parseParagraphSpacing(
-  xml: string
-): {
-  spaceBeforePt?: number;
-  spaceAfterPt?: number;
-  lineHeightPt?: number;
-  lineHeightRule?: "exact" | "atLeast" | "auto";
-  lineHeightPct?: number;
-} {
+function parseParagraphSpacing(xml: string): WordParagraphSpacing {
   const spMatch = xml.match(/<w:spacing\b[\s\S]*?>/);
   if (!spMatch) return {};
   const attrs = parseXmlAttributes(spMatch[0]);
-  const res: {
-    spaceBeforePt?: number;
-    spaceAfterPt?: number;
-    lineHeightPt?: number;
-    lineHeightRule?: "exact" | "atLeast" | "auto";
-    lineHeightPct?: number;
-  } = {};
-  if (attrs["w:before"]) {
-    const v = parseInt(attrs["w:before"], 10);
-    if (!isNaN(v)) res.spaceBeforePt = v / 20;
-  }
-  if (attrs["w:after"]) {
-    const v = parseInt(attrs["w:after"], 10);
-    if (!isNaN(v)) res.spaceAfterPt = v / 20;
+  const res: WordParagraphSpacing = {};
+  for (const [side, points, zeroLines, auto] of [
+    ["w:before", "spaceBeforePt", "zeroBeforeLines", "autoBefore"],
+    ["w:after", "spaceAfterPt", "zeroAfterLines", "autoAfter"],
+  ] as const) {
+    const twips = parseInt(attrs[side], 10);
+    if (!isNaN(twips)) res[points] = twips / 20;
+    // Zero lines needs no font metrics. A later twip value can replace an
+    // inherited zero, but loses to an explicit zero at its own level.
+    const lines = attrs[side + "Lines"]?.trim();
+    if (lines && /^[+-]?\d+$/.test(lines)) res[zeroLines] = Number(lines) === 0;
+    else if (res[points] !== undefined) res[zeroLines] = false;
+    const automatic = attrs[side + "Autospacing"]?.trim();
+    if (automatic && /^(?:0|1|true|false|on|off)$/i.test(automatic)) {
+      res[auto] = /^(?:1|true|on)$/i.test(automatic);
+    }
   }
   if (attrs["w:line"]) {
     const v = parseInt(attrs["w:line"], 10);
@@ -2866,6 +2867,10 @@ export class DocxCanvasParser {
     const spacing = parseParagraphSpacing(pPrXml);
     const style = { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml), ...wordIndentProperties(pPrXml),
       paragraphStyleId: styleId || styleSheet.defaultParagraphId };
+    // Automatic spacing inherits separately. Retain the twip estimate for
+    // automatic or nonzero line spacing until a line metric is available.
+    if (style.zeroBeforeLines && !style.autoBefore) style.spaceBeforePt = 0;
+    if (style.zeroAfterLines && !style.autoAfter) style.spaceAfterPt = 0;
     const tabs = wordTabStops(pPrXml);
     if (base.tabStops || tabs) {
       style.tabStops = mergeTabStops(styleSheet.defaults.tabStops, tableStyle?.tabStops, namedStyle?.tabStops, tabs);

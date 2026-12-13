@@ -114,6 +114,43 @@ it("measures empty paragraphs using their line rule and keeps both gaps around a
   expect(pages[0].elements.map(e => e.bounds.y)).toEqual([33, 98, 123, 146]);
 });
 
+it.each([
+  ['w:after="240" w:afterLines="-0"', 'w:before="160" w:beforeLines="+00"', 0],
+  ['w:after="240" w:afterLines="0"', 'w:before="160"', 8],
+  ['w:after="240"', 'w:before="160" w:beforeLines="0"', 12],
+  ['w:after="240" w:afterLines="0.2"', 'w:before="160" w:beforeLines=""', 12],
+] as const)("resolves each side before collapsing %s and %s in body and cells", async (after, before, gap) => {
+  const pair = paragraph("A").replace('w:after="0"', after) + paragraph("B").replace('w:before="0"', before);
+  const { pages } = await convert(pair + "<w:tbl><w:tr><w:tc>" + pair + "</w:tc></w:tr></w:tbl>");
+  const [a, b, table] = pages[0].elements;
+  expect([a.bounds.y, b.bounds.y, table.bounds.y]).toEqual([30, 48 + gap, 66 + gap]);
+  const cell = table.tableData!.cells[0][0];
+  expect(cell.paragraphLayouts!.map(p => p.spaceBeforePt)).toEqual([0, gap]);
+  expect(cell.heightPt).toBe(36 + gap);
+});
+
+it("resolves zero line units after style inheritance and keeps later overrides independent", async () => {
+  const styles = '<w:style w:type="paragraph" w:styleId="Base"><w:pPr>' +
+    '<w:spacing w:line="360" w:lineRule="exact" w:before="160" w:after="240" w:beforeAutospacing="on"/>' +
+    '</w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/>' +
+    '<w:pPr><w:spacing w:beforeLines="0" w:afterLines="0"/></w:pPr></w:style>';
+  const child = (attrs: string) => '<w:p><w:pPr><w:pStyle w:val="Child"/><w:spacing ' + attrs +
+    '/></w:pPr><w:r><w:t>Item</w:t></w:r></w:p>';
+  const { pages } = await convert(paragraph("Start") + child('w:beforeAutospacing="false"') +
+    child('w:beforeAutospacing="0" w:after="100"') + child('w:beforeAutospacing="off" w:before="140"') +
+    child('w:afterAutospacing="1"') + paragraph("End"), styles);
+  // For automatic spacing we keep the existing twip estimate until measured in Word.
+  expect(pages[0].elements.map(e => e.bounds.y)).toEqual([30, 48, 66, 91, 117, 147]);
+});
+
+it("keeps paragraphs together when clearing inherited spacing makes an exact page fit", async () => {
+  const styles = '<w:style w:type="paragraph" w:styleId="Last"><w:pPr><w:spacing w:before="120"/></w:pPr></w:style>';
+  const last = paragraph("Last", 0, 0, '<w:pStyle w:val="Last"/>').replace('w:before="0"', 'w:beforeLines="0"');
+  const { pages } = await convert(paragraph("First", 0, 0, "", 412) + last, styles);
+  expect(pages).toHaveLength(1);
+  expect(pages[0].elements[1].bounds.y).toBe(442);
+});
+
 it("applies contextual spacing by paragraph style in body and cells, respecting direct overrides", async () => {
   const style = '<w:style w:type="paragraph" w:styleId="List"><w:pPr><w:contextualSpacing/></w:pPr></w:style>';
   const list = '<w:pStyle w:val="List"/>';
