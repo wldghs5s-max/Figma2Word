@@ -169,6 +169,46 @@ it.each([
   }
 });
 
+it.each([
+  ["VML", 2, 69, 8], ["DrawingML", 2, 69, 8], ["DrawingML", 1, 40, 8],
+  ["VML", 2, 76, 0], ["DrawingML", 2, 64, 0], ["DrawingML", 1, 60, 0],
+] as const)("measures the first line of a %s shape with %i paragraphs at %ipt", async (kind, count, height, top) => {
+  // Two 20pt lines, the larger adjacent gap (7pt), then one 22pt line.
+  const first = '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="400" w:after="' + (count === 2 ? 80 : 0) +
+    '"/></w:pPr><w:r><w:rPr><w:sz w:val="20"/></w:rPr><w:t>First</w:t><w:br/><w:t>Next</w:t></w:r></w:p>';
+  const last = '<w:p><w:pPr><w:spacing w:before="140" w:lineRule="exact" w:line="440"/></w:pPr>' +
+    '<w:r><w:rPr><w:sz w:val="32"/></w:rPr><w:t>Last</w:t></w:r></w:p>';
+  const body = first + (count === 2 ? last : "");
+  const shape = kind === "VML" ? textBox(body).replace("height:160pt", "height:" + height + "pt") :
+    picture("rect").replace(/<a:solidFill>[\s\S]*?<\/a:ln>/, "<a:noFill/>")
+      .replace(/<wps:bodyPr[^>]*>/, '<wps:bodyPr tIns="0" bIns="0"/>')
+      .replace('cy="762000"', 'cy="' + height * 12700 + '"')
+      .replace(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/, "<w:txbxContent>" + body + "</w:txbxContent>");
+  let result = await convert(shape);
+  for (let pass = 0; pass < 2; pass++) {
+    const element = result.canvasDocument.pages[0].elements[0];
+    expect(element.bounds.height).toBe(height);
+    expect(element.firstLineLeadingPt ?? 0).toBe(top);
+    const doc = await JSZip.loadAsync(result.hwpxBuffer!);
+    const xml = await doc.file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/<hp:textMargin\b[^>]*\btop="(\d+)"/)![1]).toBe(String(top * 100));
+    if (!pass) result = await new CanvasPipeline().convertDocxToHwpx(
+      await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument));
+  }
+});
+
+it.each(["exact", "atLeast"])("keeps a DrawingML text box's %s spacing when the font fills the line", async rule => {
+  const p = '<w:p><w:pPr><w:wordWrap w:val="1"/><w:spacing w:line="280" w:lineRule="' + rule +
+    '"/></w:pPr><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>Full</w:t></w:r></w:p>';
+  const input = picture("rect").replace(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/,
+    "<w:txbxContent>" + p + "</w:txbxContent>");
+  const output = await new DocxCanvasRenderer().renderToBuffer((await convert(input)).canvasDocument);
+  const xml = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+  const content = xml.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/)![0];
+  expect(content).toContain('w:line="280" w:lineRule="' + rule + '"');
+  expect(content).toContain('<w:wordWrap w:val="1"/>');
+});
+
 it.each(["VML", "DrawingML"])("retains editable paragraphs and their separate line rules in a %s shape", async kind => {
   const body = '<w:p><w:pPr><w:jc w:val="right"/><w:wordWrap w:val="1"/><w:ind w:left="120" w:firstLine="80"/>' +
     '<w:spacing w:line="300" w:lineRule="exact" w:after="80"/></w:pPr><w:r><w:t>First</w:t><w:br/><w:t>Next</w:t></w:r></w:p>' +

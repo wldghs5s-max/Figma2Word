@@ -5,7 +5,7 @@ import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
 import { readLineHeightHint } from "../geometry/vmlLineHeight.js";
 import { tableEdges } from "../geometry/tableEdges.js";
 import { wordHangulProjection } from "../utils/scriptFonts.js";
-import { wordParagraphTitle } from "../utils/wordParagraph.js";
+import { wordParagraphTitle, wordShapeParagraphs } from "../utils/wordParagraph.js";
 import { readWordFontSize, readWordScale } from "../utils/wordFontSize.js";
 import {
   CanvasDocument,
@@ -579,6 +579,25 @@ function measurePictureParagraph(
     firstLineLeadingPt,
     height: autoLines?.metrics?.totalHeightPt ?? wordTextHeight(lines),
   };
+}
+
+/** A plain shape can have several fixed paragraphs. Use the same collapsed
+ * gaps as the HWPX writer and infer a baseline only for a fitted box. */
+function fixedShapeLeading(text: CanvasTextRun[], width: number, height: number, paragraphIndent?: CanvasParagraphIndent) {
+  if (width <= 0 || !text.length || text.some(r => r.inlinePicture)) return;
+  const paragraphs = wordShapeParagraphs(text) ?? [{ runs: text, layout: {
+    ...text[0], paragraphIndent, spaceBeforePt: 0, spaceAfterPt: 0, breakHangulWords: undefined,
+  } }];
+  let total = 0, after = 0, leading = 0;
+  for (const [index, { runs, layout }] of paragraphs.entries()) {
+    if (layout.lineHeightRule !== "exact" || !layout.lineHeightPt || !runs.length) return;
+    const box = wordTextBox(0, width, layout.paragraphIndent);
+    const lines = wordTextLines(runs, box.followingWidth, box.firstWidth, layout.breakHangulWords);
+    if (!index) leading = wordFirstLineLeading(runs, lines[0].end) ?? 0;
+    total += Math.max(after, layout.spaceBeforePt) + lines.length * layout.lineHeightPt;
+    after = layout.spaceAfterPt;
+  }
+  if (Math.abs(total + after - height) < 0.05) return leading;
 }
 
 /** Measure the text and pictures as a continuous stream, then recover the original objects. */
@@ -2436,7 +2455,7 @@ export class DocxCanvasParser {
       };
     }
     const parasToProcess = paragraphs.length > 0 ? paragraphs : [shapeXml];
-    const plainBox = tag === "rect" && !filled && !stroked && verticalAlign === "top" &&
+    const plainBox = tag === "rect" && !filled && !stroked && (!verticalAlign || verticalAlign === "top") &&
       !innerPaddingPt?.top && !innerPaddingPt?.bottom;
     const wrap = styleMap["mso-wrap-style"]?.toLowerCase();
     const wordBoxWrap = (savedParagraph || exportedParagraph) && plainBox && autoFit && !rotation && !innerPaddingPt?.left &&
@@ -2512,6 +2531,10 @@ export class DocxCanvasParser {
       textRuns.push(...pRuns);
     }
 
+    if (plainBox && !rotation && parasToProcess.length > 1) {
+      const inner = width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0);
+      firstLineLeadingPt = fixedShapeLeading(textRuns, inner, height);
+    }
     if (authored) for (const run of textRuns) Object.assign(run, authored);
     const hasText = textRuns.length > 0;
     let type: CanvasElementType = hasText ? "text" : "card";
@@ -3033,21 +3056,31 @@ export class DocxCanvasParser {
         const runs: CanvasTextRun[] = [];
         let paragraphAlign: CanvasElement["paragraphAlign"];
         let paragraphIndent: CanvasParagraphIndent | undefined;
+        let vmlTextBox: CanvasElement["vmlTextBox"];
         const paragraphs = outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g);
         const inner = widthPt - (shape.innerPaddingPt?.left ?? 0) - (shape.innerPaddingPt?.right ?? 0);
         for (const [i, paragraph] of paragraphs.entries()) {
           const paragraphStyle = this.resolveParagraphStyle(paragraph.xml, sheet, paragraphs.length > 1);
           if (!i) paragraphAlign = paragraphStyle.align;
           const indent = wordIndent(paragraphStyle, undefined, inner);
-          if (paragraphs.length === 1) paragraphIndent = nonzeroIndent(indent);
+          if (paragraphs.length === 1) {
+            paragraphIndent = nonzeroIndent(indent);
+            // The Word writer emits this DrawingML text box as VML. Keep
+            // its paragraph rule and wordWrap even on a tight single line.
+            vmlTextBox = { wordWrap: paragraphStyle.wordWrap };
+          }
           const pRuns = this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet);
           finishShapeParagraph(paragraph.xml, pRuns, paragraphStyle, sheet, i === paragraphs.length - 1,
             paragraphs.length > 1 ? indent : undefined);
           runs.push(...pRuns);
         }
+        const plain = shape.type === "card" && !shape.rotation && !shape.style.cornerRadius &&
+          !shape.style.fillColor && !shape.style.strokeColor && shape.verticalAlign === "top" &&
+          !shape.innerPaddingPt?.top && !shape.innerPaddingPt?.bottom;
+        const firstLineLeadingPt = plain ? fixedShapeLeading(runs, inner, heightPt, paragraphIndent) : undefined;
         const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
         elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx),
-          name: info.name,
+          name: info.name, firstLineLeadingPt, vmlTextBox,
           bounds: shape.bounds ?? bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign, paragraphIndent });
         continue;
       }
