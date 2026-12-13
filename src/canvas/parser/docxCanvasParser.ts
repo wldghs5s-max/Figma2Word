@@ -2996,7 +2996,7 @@ export class DocxCanvasParser {
       const repeat = pXml.includes("f2wPageField=") ? native?.repeatRun : undefined;
       const stops = repeat && leftTabStops(pStyle);
       const tabTokens = stops && new Set<CanvasTextRun>();
-      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images, tabTokens);
+      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens);
       prependListLabel(pRuns, label, indent.firstLinePt);
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
@@ -3031,7 +3031,7 @@ export class DocxCanvasParser {
           const runs = pRuns.map(repeat);
           if (tabs.size && stops) {
             for (const i of tabs) runs[i] = { ...runs[i], text: "    ", tabStopPt: undefined, listTabWidthPt: undefined };
-            measureLeftTabs(runs, tabs, stops, box.width, breakHangulWords(pStyle, runs));
+            measureLeftTabs(runs, tabs, stops, box.followingWidth, breakHangulWords(pStyle, runs));
           }
           return measure(runs, true, true).part;
         };

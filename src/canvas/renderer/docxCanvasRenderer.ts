@@ -61,19 +61,19 @@ function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, 
 function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], runs: CanvasTextRun[]) {
   const ruler = runs.find(r => r.listTabWidthPt && r.wordTabStopsPt);
   const points = ruler?.wordTabStopsPt ?? runs.flatMap(r => r.tabStopPt && r.listTabWidthPt ? [r.tabStopPt] : []);
-  const positions = new Map(points.map((pt, i) => [ptToTwip(pt + (indent?.leftPt ?? 0)), ruler?.wordTabFormats?.[i]]));
+  const first = ptToTwip(indent?.firstLinePt ?? 0);
+  const left = ptToTwip(indent?.leftPt ?? 0) + Math.max(0, -first);
+  const positions = new Map(points.map((pt, i) => [ptToTwip(pt) + left, ruler?.wordTabFormats?.[i]]));
   const stops = positions.size ? "<w:tabs>" + [...positions].sort(([a], [b]) => a - b)
     .map(([pos, fmt]) => {
       const leader = fmt?.leader ? ' w:leader="' + escapeXml(fmt.leader) + '"' : "";
       return '<w:tab w:val="' + escapeXml(fmt?.alignment ?? "left") + '" w:pos="' + pos + '"' + leader + '/>';
     }).join("") + "</w:tabs>" : "";
   if (!indent) return stops;
-  const first = ptToTwip(indent.firstLinePt);
-  const left = ptToTwip(indent.leftPt) + Math.max(0, -first);
   const right = ptToTwip(indent.rightPt);
   if (!left && !right && !first) return stops;
   const offset = first < 0 ? `w:hanging="${-first}"` : `w:firstLine="${first}"`;
-  const stop = first < 0 && runs.some(r => r.listTabWidthPt) ? `<w:tabs><w:tab w:val="left" w:pos="${left}"/></w:tabs>` : stops;
+  const stop = first < 0 && !ruler && runs.some(r => r.listTabWidthPt) ? `<w:tabs><w:tab w:val="left" w:pos="${left}"/></w:tabs>` : stops;
   return `${stop}<w:ind w:left="${left}" w:right="${right}" ${offset}/>`;
 }
 
@@ -1035,9 +1035,14 @@ export class DocxCanvasRenderer {
     let boxIndent = elem.paragraphIndent;
     const tabLeft = !isTableCell && elem.type === "text"
       ? elem.textRuns?.find(r => r.listTabWidthPt && r.wordTabLeftPt)?.wordTabLeftPt : undefined;
-    const restore = tabLeft && !boxIndent?.leftPt && tabLeft <= x ? tabLeft : 0;
+    // The ruler starts at the following line. A hanging first line already
+    // accounts for part of that distance inside the positioned box.
+    const leftPt = boxIndent?.leftPt ?? 0;
+    const firstLinePt = boxIndent?.firstLinePt ?? 0;
+    const outside = (tabLeft ?? 0) - leftPt - Math.max(0, -firstLinePt);
+    const restore = outside > 0 && outside <= x ? outside : 0;
     if (restore) {
-      boxIndent = { leftPt: restore, rightPt: boxIndent?.rightPt ?? 0, firstLinePt: boxIndent?.firstLinePt ?? 0 };
+      boxIndent = { leftPt: leftPt + restore, rightPt: boxIndent?.rightPt ?? 0, firstLinePt };
       adjustedX -= restore;
     }
     const effectiveWidth = width + buffer + restore;

@@ -780,6 +780,35 @@ it.each(["body", "cell"])("preserves tab stops relative to the indented %s and r
   expect(tabs(section)).toEqual(tabs(xml));
 });
 
+it.each([["body", 36], ["cell", 36], ["body", 12], ["cell", 12]] as const)(
+  "keeps custom and default tabs across a hanging break in a %s with a %ipt left indent", async (where, left) => {
+    const stop = '<w:tab w:val="right" w:pos="1920" w:leader="dot"/>';
+    const props = '<w:tabs>' + stop + '</w:tabs><w:ind w:left="' + left * 20 + '" w:hanging="240"/>';
+    const line = "ABC" + tabToken + "XYZ";
+    const p = paragraph(line + tabToken + "Z</w:t><w:br/><w:t>" + line, 0, 0, props)
+      .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>');
+    const body = where === "body" ? p :
+      '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+    const { canvasDocument: original, xml } = await convert(body);
+    let canvasDocument = original;
+    // ABC and XYZ each take 18pt. The next grid line after 96pt is 108pt.
+    const widths = [(96 - left + 12 - 36) * 100, 1200, (96 - left - 36) * 100];
+    const tabs = (s: string) => Array.from(s.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+    expect(tabs(xml)).toEqual(widths);
+    for (let pass = 0; pass < 2; pass++) {
+      const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+      const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+      expect(word).toContain("<w:tabs>" + stop + "</w:tabs>");
+      expect(word).toContain('w:left="' + left * 20 + '" w:right="0" w:hanging="240"');
+      if (where === "body") expect(word).toContain("margin-left:30.000pt");
+      const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+      const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+      expect(tabs(section)).toEqual(widths);
+      canvasDocument = via.canvasDocument;
+    }
+  }
+);
+
 it("wraps before a tab when only the first line has insufficient width", async () => {
   const props = '<w:tabs><w:tab w:val="left" w:pos="1640"/></w:tabs>' +
     '<w:ind w:left="360" w:firstLine="250" w:right="4580"/>';

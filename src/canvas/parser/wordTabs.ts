@@ -63,7 +63,7 @@ export function leftTabStops(style: WordIndent & {
   tabStops?: WordTabStop[]; defaultTabPt?: number; decimalSymbol?: string; align?: string; numId?: string;
 }): LeftTabStops | undefined {
   const left = style.leftTwips ?? 0, first = style.firstLineTwips ?? 0;
-  if (left < 0 || first < 0 || style.numId) return;
+  if (left < 0 || left + first < 0 || style.numId) return;
   if (style.align && !["left", "justify", "center", "right"].includes(style.align)) return;
   const positions: number[] = [], formats: CanvasTabFormat[] = [];
   // A body box already includes the left indent in its page coordinate.
@@ -71,11 +71,16 @@ export function leftTabStops(style: WordIndent & {
   for (const { kind, twips, leader } of style.tabStops ?? []) {
     if (kind === "clear") continue;
     if (kind === "other" || !Number.isSafeInteger(twips) || twips <= 0) return;
-    if (twips <= left) continue;
+    // Stops at or before the hanging indent can belong to a list label.
+    // Leave those paragraphs to hangingTabGap, including ambiguous rulers.
+    if (twips <= left) {
+      if (first < 0) return;
+      continue;
+    }
     positions.push((twips - left) / 20);
     formats.push({ alignment: kind, leader });
   }
-  if (positions.length || style.defaultTabPt) {
+  if (positions.length || (first >= 0 && style.defaultTabPt)) {
     const custom = formats.some(f => f.alignment !== "left" || f.leader);
     return { positions, formats: custom ? formats : undefined, decimalSymbol: style.decimalSymbol,
       firstLinePt: first / 20, leftPt: left / 20, intervalPt: style.defaultTabPt };
@@ -174,7 +179,7 @@ export function measureLeftTabs(
         // Editing can reveal a skipped stop. Keep the custom ruler separate
         // from a default grid line used only by the current text.
         run.tabStopPt = explicit;
-        if (stops.intervalPt && stops.leftPt) run.wordTabLeftPt = stops.leftPt;
+        if ((stops.intervalPt || stops.firstLinePt < 0) && stops.leftPt) run.wordTabLeftPt = stops.leftPt;
         if (stops.positions.length) run.wordTabStopsPt = stops.positions;
         if (stops.formats) {
           run.wordTabFormats = stops.formats;
