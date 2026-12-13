@@ -926,8 +926,8 @@ export class FigmaCanvasParser {
 
     const innerX = parentBox.x + pl;
     const innerY = parentBox.y + pt;
-    const innerW = Math.max(parent.layoutWrap === "WRAP" ? 1 : 20, parentBox.width - pl - pr);
-    const innerH = Math.max(16, parentBox.height - pt - pb);
+    const innerW = Math.max(parent.layoutSizingHorizontal || parent.layoutWrap === "WRAP" ? 1 : 20, parentBox.width - pl - pr);
+    const innerH = Math.max(parent.layoutSizingVertical ? 1 : 16, parentBox.height - pt - pb);
 
     const flow: { index: number; child: FigmaNode }[] = [];
     for (const [index, child] of children.entries()) {
@@ -952,7 +952,7 @@ export class FigmaCanvasParser {
         }), innerX, innerW, gap, primaryAlign);
         for (const [column, { index, child }] of items.entries()) {
           const { start, size } = columns[column];
-          const height = sizeOf(child, "y") ?? row.height;
+          const height = sizeOf(child, "y", size) ?? row.height;
           place(index, child.absoluteBoundingBox ?? {
             x: start, y: crossAxisStart(y, row.height, height, counterAlign), width: size, height,
           });
@@ -999,7 +999,7 @@ export class FigmaCanvasParser {
             }
           }
 
-          if (vertical) ch = sizeOf(child, "y") ?? ch;
+          if (vertical) ch = sizeOf(child, "y", cw) ?? ch;
 
           cb = {
             x: crossAxisStart(innerX, innerW, cw, counterAlign),

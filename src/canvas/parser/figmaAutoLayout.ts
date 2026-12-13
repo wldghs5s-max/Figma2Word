@@ -74,24 +74,29 @@ export function autoLayoutSizeResolver() {
   type Axis = "x" | "y";
   const cache = { x: new WeakMap<FigmaNode, number | undefined>(), y: new WeakMap<FigmaNode, number | undefined>() };
 
-  function sizeOf(node: FigmaNode, axis: Axis): number | undefined {
+  function sizeOf(node: FigmaNode, axis: Axis, assignedWidth?: number): number | undefined {
     if (node.absoluteBoundingBox) return axis === "x" ? node.absoluteBoundingBox.width : node.absoluteBoundingBox.height;
     const mode = axis === "x" ? node.layoutSizingHorizontal : node.layoutSizingVertical;
     if (mode !== "HUG") return fixedSize(node, axis);
+    // A growing frame can be reused in different columns. Its line breaks
+    // depend on the allocated width, so do not cache that height by node.
+    if (axis === "y" && assignedWidth !== undefined && node.layoutSizingHorizontal === "FILL") {
+      return measure(node, axis, assignedWidth);
+    }
     if (!cache[axis].has(node)) cache[axis].set(node, measure(node, axis));
     return cache[axis].get(node);
   }
 
-  function measure(node: FigmaNode, axis: Axis): number | undefined {
+  function measure(node: FigmaNode, axis: Axis, assignedWidth?: number): number | undefined {
     if (node.type === "TEXT" && axis === "y") {
-      const width = fixedSize(node, "x");
+      const width = assignedWidth ?? fixedSize(node, "x");
       return width && textHeightAtWidth(node, width);
     }
     if (node.layoutMode !== "HORIZONTAL" && node.layoutMode !== "VERTICAL") return;
+    const width = axis === "y" ? assignedWidth ?? sizeOf(node, "x") : undefined;
+    const inner = width === undefined ? undefined : Math.max(1, width - (node.paddingLeft ?? 0) - (node.paddingRight ?? 0));
     if (axis === "y" && node.layoutMode === "HORIZONTAL" && node.layoutWrap === "WRAP") {
-      const width = sizeOf(node, "x");
-      if (width === undefined) return;
-      const inner = Math.max(1, width - (node.paddingLeft ?? 0) - (node.paddingRight ?? 0));
+      if (inner === undefined) return;
       const lines = wrappedRows(node, inner, sizeOf);
       if (!lines) return;
       return lines.height + (node.paddingTop ?? 0) + (node.paddingBottom ?? 0);
@@ -100,7 +105,7 @@ export function autoLayoutSizeResolver() {
     let length = 0, count = 0;
     for (const child of node.children ?? []) {
       if (!inAutoLayout(child)) continue;
-      const size = sizeOf(child, axis);
+      const size = sizeOf(child, axis, node.layoutMode === "VERTICAL" ? inner : undefined);
       if (size === undefined) return;
       length = along ? length + size : Math.max(length, size);
       count++;

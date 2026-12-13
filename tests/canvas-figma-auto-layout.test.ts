@@ -109,6 +109,26 @@ it("includes every wrapped row in a content-sized frame before placing the next 
   expect(row.map(item => item.y)).toEqual([9, 9, 52, 93]);
 });
 
+it.each([false, true])("measures a wrapping frame at the width assigned by its column (nested %s)", nested => {
+  const grid: FigmaNode = { ...contentFrame("HORIZONTAL"), paddingLeft: 0, paddingRight: 0,
+    layoutWrap: "WRAP", counterAxisSpacing: 7, layoutSizingHorizontal: "FILL", children: cards() };
+  const child: FigmaNode = nested ? { ...grid, id: "stack", layoutMode: "VERTICAL", layoutWrap: "NO_WRAP",
+    paddingTop: 0, paddingBottom: 0, children: [grid] } : grid;
+  const measure = (width: number) => boxes({ layoutMode: "VERTICAL", itemSpacing: 5,
+    absoluteBoundingBox: { x: 0, y: 0, width, height: 360 },
+    children: [child, { ...labels[0], id: "tail" }] }).at(-1)?.y;
+  expect(measure(236)).toBe(93);
+  expect(measure(300)).toBe(57);
+});
+
+it("does not expand a small content-sized frame before aligning its child", () => {
+  const tiny: FigmaNode = { ...labels[0], size: { x: 12, y: 12 },
+    layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED" };
+  const frame: FigmaNode = { ...contentFrame("HORIZONTAL"), primaryAxisAlignItems: "MAX",
+    counterAxisAlignItems: "MAX", children: [tiny] };
+  expect(boxes({ layoutMode: "VERTICAL", children: [frame] })).toEqual([{ x: 12, y: 9, width: 12, height: 12 }]);
+});
+
 it.each(["HORIZONTAL", "VERTICAL"] as const)("keeps a floating label outside %s spacing", layoutMode => {
   const fixed: FigmaNode = { ...labels[0], size: { x: 40, y: 32 },
     layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED" };
