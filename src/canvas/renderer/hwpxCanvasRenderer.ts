@@ -1983,6 +1983,8 @@ ${paraPrEntries}
         if (part) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}"><hp:t>${escapeXml(part)}</hp:t></hp:run>`);
       }
     }
+    const mark = para.at(-1);
+    if (mark?.paragraphMark) breakStyles[lines.length - 1] = characters.id(mark);
     const markId = markSize !== undefined ? characters.id({ text: "", fontSizePt: markSize }) : 0;
     return lines.map((line, i) => {
       const content = line.join("") || `<hp:run charPrIDRef="${breakStyles[i] ?? markId}"><hp:t/></hp:run>`;

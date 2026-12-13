@@ -933,3 +933,44 @@ it("keeps signed spacing, horizontal scale and an explicit 100% reset separate i
   const xml = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
   expect([...xml.matchAll(/<w:w w:val="(\d+)"/g)].map(m => Number(m[1]))).toEqual([125, 60, 100, 80]);
 });
+
+async function markedLine(cell: boolean, mark: number, mode: "trailing" | "space" | "empty" | "blank" | "separate", exact = false) {
+  const font = (size: number) => '<w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="' + size * 2 + '"/></w:rPr>';
+  const run = (size: number, token: string) => '<w:r>' + font(size) + token + '</w:r>';
+  const text = '<w:t>Label</w:t>';
+  const props = '<w:pPr><w:spacing w:lineRule="' + (exact ? 'exact" w:line="400' : 'auto" w:line="240') +
+    '"/>' + font(mark) + '</w:pPr>';
+  const space = run(mark, '<w:t xml:space="preserve"> </w:t>');
+  const visible = mark === 22 ? 9 : 22;
+  const p = (runs: string) => '<w:p>' + props + runs + '</w:p>';
+  const body = mode === "empty" || mode === "blank"
+    ? p(run(visible, text)) + p(mode === "blank" ? space : "") + p(run(visible, text))
+    : p(mode === "separate" ? run(visible, text) + run(mark, "<w:br/>")
+      : run(visible, text + "<w:br/>") + (mode === "space" ? space : ""));
+  const block = cell ? "<w:tbl><w:tr><w:tc>" + body + "</w:tc></w:tr></w:tbl>" : body;
+  const xml = "<w:document><w:body>" + block + p(run(12, "<w:t>Next</w:t>")) + "</w:body></w:document>";
+  return convert(await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" }));
+}
+
+for (const cell of [false, true]) {
+  it.each([9, 22])("sizes only the final empty line from its %i pt mark (cell=" + cell + ")", async size => {
+    const original = await markedLine(cell, size, "trailing");
+    const y = (result: typeof original) => result.pages[0].elements.at(-1)!.bounds.y;
+    expect(y(original)).toBeCloseTo(y(await markedLine(cell, size, "space")), 2);
+    expect(y(original)).toBeCloseTo(y(await markedLine(cell, size, "separate")), 2);
+    const id = original.section.match(/<hp:run charPrIDRef="(\d+)"><hp:t\/><\/hp:run>/)![1];
+    expect(original.header).toContain('<hh:charPr id="' + id + '" height="' + size * 100 + '"');
+    const output = await new DocxCanvasRenderer().renderToBuffer(original.doc);
+    const xml = await (await JSZip.loadAsync(output)).file("word/document.xml")!.async("string");
+    const before = xml.slice(0, xml.indexOf("Label"));
+    expect(before.slice(before.lastIndexOf("<w:pPr>"), before.lastIndexOf("</w:pPr>")))
+      .toContain('<w:sz w:val="' + size * 2 + '"');
+  });
+
+  it("keeps exact lines fixed and respects styled empty paragraphs (cell=" + cell + ")", async () => {
+    const y = async (mode: Parameters<typeof markedLine>[2], exact = false) =>
+      (await markedLine(cell, 22, mode, exact)).pages[0].elements.at(-1)!.bounds.y;
+    expect(await y("trailing", true)).toBe(await y("space", true));
+    expect(await y("empty")).toBeCloseTo(await y("blank"), 2);
+  });
+}

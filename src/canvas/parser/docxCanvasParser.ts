@@ -447,6 +447,17 @@ function paragraphMark(pXml: string) {
   return { mark, markSize };
 }
 
+// Preserve the mark separately from the break. When two breaks are
+// consecutive, the intervening empty line still belongs to the second break.
+function endMarkRun(xml: string, runs: CanvasTextRun[], style: PartialParagraphStyle, sheet: WordStyleSheet) {
+  if (runs.length && !/[\r\n]$/.test(runs.at(-1)!.text)) return;
+  const { mark } = paragraphMark(xml);
+  if (!mark || !/<w:(?:sz|rFonts|rStyle)\b/.test(mark)) return;
+  const run: CanvasTextRun = { ...wordRunStyle(mark, style, sheet), text: "", paragraphMark: true };
+  if (runs.length) runs.push(run);
+  return run;
+}
+
 function breakHangulWords(style: PartialParagraphStyle, runs: CanvasTextRun[]) {
   if (style.wordWrap === false && runs.some(r => /[가-힣]/u.test(r.text))) return true;
   return undefined;
@@ -2182,6 +2193,7 @@ export class DocxCanvasParser {
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap);
       if (wordBoxWrap && !savedParagraph) unfittedWordWrap = pStyle.wordWrap ?? true;
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, width, relsMap);
+      if (pRuns.length && pIdx === parasToProcess.length - 1) endMarkRun(pXml, pRuns, pStyle, styleSheet);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
       // A real paragraph indent survives even if the box was resized and
@@ -2603,11 +2615,13 @@ export class DocxCanvasParser {
     const indent = wordIndent(style, listLabel, contentWidthPt, continuation);
     if (!continuation) prependListLabel(runs, listLabel, indent.firstLinePt);
 
+    const mark = endMarkRun(pXml, runs, style, styleSheet);
     if (runs.length === 0) {
       return {
         element: null,
         lines: [],
-        emptyAdvancePt: wordLineHeight({ ...style, text: "" }),
+        emptyAdvancePt: mark && style.lineHeightRule === "auto" ? emptyWordLineHeight(mark)
+          : wordLineHeight(mark ?? { ...style, text: "" }),
       };
     }
 
@@ -2770,9 +2784,11 @@ export class DocxCanvasParser {
       const box = wordTextBox(0, innerWidth, indent);
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.width, images);
       prependListLabel(pRuns, label, indent.firstLinePt);
-      const measuredStyle = !pRuns.length && markSize > 0 ? { ...pStyle, fontSizePt: markSize } : pStyle;
+      const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
+      const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
       const measure = (runs: CanvasTextRun[], first: boolean, last: boolean) => {
-        const layout = measurePictureParagraph(runs, measuredStyle, innerWidth, first ? indent : continuedIndent(indent)!);
+        const measuredRuns = !pRuns.length && mark && pStyle.lineHeightRule === "auto" ? [mark] : runs;
+        const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, first ? indent : continuedIndent(indent)!);
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;
         const part: MeasuredCellParagraph = {

@@ -76,10 +76,20 @@ function cellSpacingXml(layout: CanvasCellParagraph) {
 
 const defaultHalfPoints = 20;
 
+function paragraphMarkXml(runs: CanvasTextRun[]) {
+  const mark = runs.at(-1);
+  if (!mark?.paragraphMark) return "";
+  const { ascii, eastAsia } = resolveEastAsiaFont(mark.fontFamily);
+  return '<w:rPr><w:rFonts w:ascii="' + escapeXml(ascii) + '" w:hAnsi="' + escapeXml(mark.highAnsiFontFamily || ascii) +
+    '" w:eastAsia="' + escapeXml(mark.eastAsiaFontFamily || eastAsia) + '"/><w:sz w:val="' +
+    Math.round((mark.fontSizePt ?? 10) * 2) + '"/></w:rPr>';
+}
+
 function wordRunXml(
   run: CanvasTextRun, imageRelMap: Map<string, string>, nextDrawingId: () => number,
   isTableCell = false, textScalePct = 100, fromFigma = false
 ) {
+  if (run.paragraphMark) return "";
   const { ascii, eastAsia } = resolveEastAsiaFont(run.fontFamily);
   const fontAscii = escapeXml(ascii);
   const fontEastAsia = escapeXml(run.eastAsiaFontFamily || eastAsia);
@@ -182,7 +192,7 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
       ${toggle("wordWrap", p.wordWrap)}<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>
       <w:spacing w:before="${ptToTwip(p.spaceBeforePt)}" w:after="${ptToTwip(p.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>
       ${paragraphIndentXml(p.indent, false)}<w:jc w:val="${align === "justify" ? "both" : align}"/>
-    </w:pPr>${runs.map(r => wordRunXml(r, images, nextDrawingId)).join("")}</w:p>`);
+    ${paragraphMarkXml(runs)}</w:pPr>${runs.map(r => wordRunXml(r, images, nextDrawingId)).join("")}</w:p>`);
   }
   if (y > page.bounds.height - m.bottom + 0.01) return;
   return {
@@ -1630,7 +1640,7 @@ export class DocxCanvasRenderer {
           ? '<w:wordWrap w:val="0"/>\n              ' : "";
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
         const indent = paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent, runs.some(r => !!r.listTabWidthPt));
-        const endMark = layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "";
+        const endMark = paragraphMarkXml(runs) || (layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "");
         return `<w:p>
             <w:pPr>
               ${wordWrapXml}${indent}<w:jc w:val="${align === "justify" ? "both" : align}"/>

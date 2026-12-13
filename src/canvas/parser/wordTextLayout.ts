@@ -887,7 +887,8 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     inWord = word;
     inHangul = hangul;
   }
-  const final = textLine(text.length, height || emptyHeight);
+  const last = runs.at(-1)!;
+  const final = textLine(text.length, height || (last.paragraphMark ? wordLineHeight(last) : emptyHeight));
   // A sub-point difference at a closing mark can add a line in Viewer
   // even when the entire Word paragraph fits inside the first measure.
   if (!lines.length && lastSyllable?.index === text.length - 2 && used <= firstWidth + 1e-6 &&
@@ -975,6 +976,7 @@ export function wordRunSlicer(runs: CanvasTextRun[]) {
       runIndex++;
       changeIndex = 0;
     }
+    if (runStart === to && runs[runIndex]?.paragraphMark) slice.push({ ...runs[runIndex++] });
     return slice;
   };
 }

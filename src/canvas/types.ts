@@ -214,6 +214,8 @@ export interface CanvasStyle {
 
 export interface CanvasTextRun {
   text: string;
+  /** Zero-length formatting for the empty line after a terminal Word break. */
+  paragraphMark?: boolean;
   /** A trailing space in a list label represents a tab to the hanging indent. */
   listTabWidthPt?: number;
   /** Inline object at this run's position. Dimensions are in document points. */
