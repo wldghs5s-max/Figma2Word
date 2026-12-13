@@ -509,6 +509,10 @@ function finishShapeParagraph(
   } });
 }
 
+function nonzeroIndent(indent: CanvasParagraphIndent) {
+  return indent.leftPt || indent.rightPt || indent.firstLinePt ? indent : undefined;
+}
+
 function breakHangulWords(style: PartialParagraphStyle, runs: CanvasTextRun[]) {
   if (style.wordWrap === false && (wordHangulProjection(runs)?.runs ?? runs).some(r => /[가-힣]/u.test(r.text))) return true;
   return undefined;
@@ -537,7 +541,7 @@ function measurePictureParagraph(
     : [{ ...style, text: " " }];
   const split = breakHangulWords(style, runs);
   const lines = wordTextLines(measured, box.followingWidth, box.firstWidth, split);
-  const inset = indent.leftPt || indent.rightPt || indent.firstLinePt ? indent : undefined;
+  const inset = nonzeroIndent(indent);
   const fixed = style.lineHeightRule === "exact" ? style.lineHeightPt : undefined;
   const size = (r: CanvasTextRun) => r.inlinePicture?.heightPt ?? r.fontSizePt ?? 10;
   const tallest = fixed ? runs.reduce((h, r) => Math.max(h, size(r)), 0) : 0;
@@ -2409,10 +2413,10 @@ export class DocxCanvasParser {
         parasToProcess.length > 1 ? indent : undefined, !!wordBoxWrap);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
-      // A real paragraph indent survives even if the box was resized and
-      // the measured height can no longer establish the first baseline.
-      if (parasToProcess.length === 1 && (pRuns.some(r => r.listTabWidthPt) || (wordBoxWrap && /<w:ind\b/.test(pXml)))) {
-        paragraphIndent = indent;
+      // Direct and inherited indents survive a resize even when we cannot
+      // infer the first baseline from the height of the shape.
+      if (parasToProcess.length === 1) {
+        paragraphIndent = pRuns.some(r => r.listTabWidthPt) ? indent : nonzeroIndent(indent);
       }
       const plainLineBox = plainBox && (pStyle.lineHeightRule === "exact" || pStyle.lineHeightRule === "auto" ||
         (wordBoxWrap && pStyle.lineHeightRule === "atLeast"));
@@ -2971,20 +2975,23 @@ export class DocxCanvasParser {
         const content = dXml.match(/<w:txbxContent\b[^>]*>([\s\S]*?)<\/w:txbxContent>/)?.[1] ?? "";
         const runs: CanvasTextRun[] = [];
         let paragraphAlign: CanvasElement["paragraphAlign"];
+        let paragraphIndent: CanvasParagraphIndent | undefined;
         const paragraphs = outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g);
         const inner = widthPt - (shape.innerPaddingPt?.left ?? 0) - (shape.innerPaddingPt?.right ?? 0);
         for (const [i, paragraph] of paragraphs.entries()) {
           const paragraphStyle = this.resolveParagraphStyle(paragraph.xml, sheet, paragraphs.length > 1);
           if (!i) paragraphAlign = paragraphStyle.align;
-          const indent = paragraphs.length > 1 ? wordIndent(paragraphStyle, undefined, inner) : undefined;
+          const indent = wordIndent(paragraphStyle, undefined, inner);
+          if (paragraphs.length === 1) paragraphIndent = nonzeroIndent(indent);
           const pRuns = this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet);
-          finishShapeParagraph(paragraph.xml, pRuns, paragraphStyle, sheet, i === paragraphs.length - 1, indent);
+          finishShapeParagraph(paragraph.xml, pRuns, paragraphStyle, sheet, i === paragraphs.length - 1,
+            paragraphs.length > 1 ? indent : undefined);
           runs.push(...pRuns);
         }
         const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
         elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx),
           name: info.name,
-          bounds: shape.bounds ?? bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign });
+          bounds: shape.bounds ?? bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign, paragraphIndent });
         continue;
       }
       if (!resId) continue;

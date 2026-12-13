@@ -134,6 +134,41 @@ it.each([false, true])("decodes native and fallback names once, including numeri
   if (!native) expect(element.id).toBe("old&id");
 });
 
+it.each([
+  ["VML", "direct"], ["DrawingML", "direct"], ["VML", "style"], ["DrawingML", "style"],
+  ["VML", "reset"], ["DrawingML", "reset"],
+] as const)("keeps a single %s paragraph's %s indent independent of the shape height", async (kind, source) => {
+  const ind = '<w:ind w:left="240" w:right="140" w:hanging="80"/>';
+  const pr = source === "direct" ? ind : '<w:pStyle w:val="Caption"/>' +
+    (source === "reset" ? '<w:ind w:start="0" w:end="0" w:firstLine="0"/>' : "");
+  const para = '<w:p><w:pPr>' + pr + '<w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' +
+    '<w:r><w:t>Note</w:t><w:br/><w:t>Details</w:t></w:r></w:p>';
+  const box = kind === "VML" ? textBox(para) : picture("rect").replace(
+    /<w:txbxContent>[\s\S]*?<\/w:txbxContent>/, "<w:txbxContent>" + para + "</w:txbxContent>");
+  const pkg = new JSZip().file("word/document.xml", "<w:document><w:body><w:p><w:r>" + box + "</w:r></w:p></w:body></w:document>")
+    .file("word/styles.xml", '<w:styles><w:style w:type="paragraph" w:styleId="Caption"><w:pPr>' + ind + '</w:pPr></w:style></w:styles>');
+  let bytes = await pkg.generateAsync({ type: "nodebuffer" });
+  for (let i = 0; i < 2; i++) {
+    const result = await new CanvasPipeline().convertDocxToHwpx(bytes);
+    const element = result.canvasDocument.pages[0].elements[0];
+    const reset = source === "reset";
+    expect(element.paragraphIndent ?? { leftPt: 0, rightPt: 0, firstLinePt: 0 }).toEqual(
+      reset ? { leftPt: 0, rightPt: 0, firstLinePt: 0 } : { leftPt: 8, rightPt: 7, firstLinePt: -4 });
+    expect(element.textRuns!.some(r => r.shapeParagraphEnd)).toBe(false);
+    const hp = await JSZip.loadAsync(result.hwpxBuffer!);
+    const header = await hp.file("Contents/header.xml")!.async("string");
+    const section = await hp.file("Contents/section0.xml")!.async("string");
+    const lines = section.match(/<hp:subList\b[\s\S]*?<\/hp:subList>/)![0];
+    const formats = [...lines.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(([, id]) =>
+      header.match(new RegExp('<hh:paraPr id="' + id + '"[^>]*>[\\s\\S]*?</hh:paraPr>'))![0]);
+    expect(formats.map(f => Number(f.match(/intent value="(-?\d+)"/)![1]))).toEqual([reset ? 0 : -800, 0]);
+    expect(formats.map(f => Number(f.match(/left value="(\d+)"/)![1]))).toEqual(reset ? [0, 0] : [1600, 2400]);
+    bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+    const xml = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+    expect(xml.includes(ind)).toBe(!reset);
+  }
+});
+
 it.each(["VML", "DrawingML"])("retains editable paragraphs and their separate line rules in a %s shape", async kind => {
   const body = '<w:p><w:pPr><w:jc w:val="right"/><w:wordWrap w:val="1"/><w:ind w:left="120" w:firstLine="80"/>' +
     '<w:spacing w:line="300" w:lineRule="exact" w:after="80"/></w:pPr><w:r><w:t>First</w:t><w:br/><w:t>Next</w:t></w:r></w:p>' +
