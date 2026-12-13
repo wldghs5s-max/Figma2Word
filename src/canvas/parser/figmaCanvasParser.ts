@@ -13,6 +13,7 @@ import {
 } from "../types.js";
 import {
   FigmaNode,
+  FigmaBoundingBox,
   FigmaFileResponse,
   FigmaNodesResponse,
 } from "../../parser/types.js";
@@ -581,7 +582,8 @@ function compareFramePosition(a: FigmaNode, b: FigmaNode): number {
 }
 
 export class FigmaCanvasParser {
-  private imageMap: Record<string, string>;
+  private readonly imageOverrides: Record<string, string>;
+  private imageMap: Record<string, string> = {};
   private scalePolicy: ScalePolicy;
   private selectedFrameIds?: Set<string>;
   private titleOverride?: string;
@@ -590,7 +592,7 @@ export class FigmaCanvasParser {
   private imageRefMap = new Map<string, string>(); // figmaRef -> resourceId
 
   constructor(options?: FigmaCanvasParserOptions) {
-    this.imageMap = options?.imageMap || {};
+    this.imageOverrides = options?.imageMap || {};
     this.scalePolicy = options?.scalePolicy || "fit-a4";
     this.selectedFrameIds = options?.selectedFrameIds
       ? new Set(options.selectedFrameIds)
@@ -602,6 +604,7 @@ export class FigmaCanvasParser {
     this.resources = {};
     this.imageCounter = 0;
     this.imageRefMap.clear();
+    this.imageMap = this.imageOverrides;
 
     if (!input || typeof input !== "object" || Array.isArray(input)) {
       throw new Error(
@@ -614,7 +617,7 @@ export class FigmaCanvasParser {
       input.imageMap &&
       typeof input.imageMap === "object"
     ) {
-      this.imageMap = { ...input.imageMap, ...this.imageMap };
+      this.imageMap = { ...input.imageMap, ...this.imageOverrides };
     }
 
     const roots: FigmaNode[] = [];
@@ -884,9 +887,21 @@ export class FigmaCanvasParser {
    */
   private synthesizeMissingChildBounds(
     parent: FigmaNode,
-    parentBox: { x: number; y: number; width: number; height: number },
-  ): void {
-    if (!parent.children || parent.children.length === 0) return;
+    parentBox: FigmaBoundingBox,
+  ): FigmaNode {
+    const children = parent.children;
+    if (!children?.length) return parent;
+
+    // Copy only the path to synthesized boxes. The input may be frozen or
+    // shared by another export at a different width.
+    let updated: FigmaNode[] | undefined;
+    const place = (index: number, box: FigmaBoundingBox) => {
+      const child = children[index];
+      const placed = this.synthesizeMissingChildBounds(
+        child.absoluteBoundingBox ? child : { ...child, absoluteBoundingBox: box }, box,
+      );
+      if (placed !== child) (updated ??= children.slice())[index] = placed;
+    };
 
     const pl = (parent as any).paddingLeft || 0;
     const pr = (parent as any).paddingRight || 0;
@@ -902,8 +917,8 @@ export class FigmaCanvasParser {
     const innerW = Math.max(20, parentBox.width - pl - pr);
     const innerH = Math.max(16, parentBox.height - pt - pb);
 
-    const visChildren = parent.children.filter((c) => c.visible !== false);
-    if (visChildren.length === 0) return;
+    const visChildren = children.filter((c) => c.visible !== false);
+    if (visChildren.length === 0) return parent;
 
     if (layoutMode === "HORIZONTAL") {
       const missingCount = visChildren.filter(
@@ -930,8 +945,10 @@ export class FigmaCanvasParser {
         cursorX = innerX + (innerW - usedW);
       }
 
-      for (const child of visChildren) {
-        if (!child.absoluteBoundingBox) {
+      for (const [index, child] of children.entries()) {
+        if (child.visible === false) continue;
+        let cb = child.absoluteBoundingBox;
+        if (!cb) {
           let cw = defaultColW;
           let ch = innerH;
           if (child.type === "TEXT") {
@@ -945,21 +962,22 @@ export class FigmaCanvasParser {
           } else if (counterAlign === "MAX") {
             childY = innerY + Math.max(0, innerH - ch);
           }
-          (child as any).absoluteBoundingBox = {
+          cb = {
             x: cursorX,
             y: childY,
             width: cw,
             height: ch,
           };
         }
-        const cb = child.absoluteBoundingBox!;
         cursorX = Math.max(cursorX, cb.x + cb.width + gap);
-        this.synthesizeMissingChildBounds(child, cb);
+        place(index, cb);
       }
     } else {
       let cursorY = innerY;
-      for (const child of visChildren) {
-        if (!child.absoluteBoundingBox) {
+      for (const [index, child] of children.entries()) {
+        if (child.visible === false) continue;
+        let cb = child.absoluteBoundingBox;
+        if (!cb) {
           let cw = innerW;
           let ch = 32;
 
@@ -1029,18 +1047,18 @@ export class FigmaCanvasParser {
             childX = innerX + Math.max(0, innerW - cw);
           }
 
-          (child as any).absoluteBoundingBox = {
+          cb = {
             x: childX,
             y: cursorY,
             width: cw,
             height: ch,
           };
         }
-        const cb = child.absoluteBoundingBox!;
         cursorY = Math.max(cursorY, cb.y + cb.height + gap);
-        this.synthesizeMissingChildBounds(child, cb);
+        place(index, cb);
       }
     }
+    return updated ? { ...parent, children: updated } : parent;
   }
 
   /**
@@ -1072,7 +1090,7 @@ export class FigmaCanvasParser {
     const frameClips = frame.clipsContent !== false;
 
     // Synthesize bounds for Auto-Layout child nodes that omit explicit absoluteBoundingBox
-    this.synthesizeMissingChildBounds(frame, frameBox);
+    frame = this.synthesizeMissingChildBounds(frame, frameBox);
 
     const resolved = resolveScale(
       frameBox.width,
@@ -1827,12 +1845,13 @@ export class FigmaCanvasParser {
     }
 
     this.imageCounter++;
-    const dataUrl = this.imageMap[imageRef];
+    const dataUrl = Object.prototype.hasOwnProperty.call(this.imageMap, imageRef)
+      ? this.imageMap[imageRef] : undefined;
 
     let data: Uint8Array;
     let mimeType = "image/png";
 
-    if (dataUrl && dataUrl.startsWith("data:")) {
+    if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
       const decoded = decodeDataUrl(dataUrl);
       if (decoded) {
         mimeType = decoded.mime || "image/png";
