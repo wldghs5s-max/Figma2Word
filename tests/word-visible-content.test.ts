@@ -161,6 +161,48 @@ it("discards an old formatting snapshot without hiding its current run", async (
   expect(result.text).toBe("Live");
 });
 
+it.each(["body", "running"])("uses the first surviving row for conditional hidden text in %s tables", async where => {
+  const rule = '<w:style w:type="table" w:styleId="Base"><w:tblStylePr w:type="firstRow">' +
+    '<w:rPr><w:vanish/></w:rPr></w:tblStylePr></w:style>' +
+    '<w:style w:type="table" w:styleId="Grid"><w:basedOn w:val="Base"/></w:style>';
+  const custom = styles.replace("</w:styles>", rule + "</w:styles>");
+  const removed = row(paragraph(text("Old")), '<w:trPr><w:del w:id="7"/></w:trPr>');
+  const sample = (extra: string) => {
+    const head = row(paragraph(extra + text("Head", '<w:vanish w:val="0"/>')));
+    const grid = table(removed + head + row(paragraph(text("Data")))).replace("<w:tbl>",
+      '<w:tbl><w:tblPr><w:tblStyle w:val="Grid"/><w:tblLook w:firstRow="1"/></w:tblPr>');
+    return read((where === "body" ? grid : "") + paragraph(text("End")), where === "running" ? grid : "", custom);
+  };
+  const control = await sample("");
+  expect(control.text).toContain("HeadData");
+  expect(await sample(run(hidden + hidden))).toEqual(control);
+});
+
+it("respects paragraph and character visibility overrides in a hidden table", async () => {
+  const props = '<w:rPr><w:vanish w:val="0"/></w:rPr>';
+  const custom = styles.replace("</w:styles>",
+    '<w:style w:type="table" w:default="1" w:styleId="Grid"><w:rPr><w:vanish/></w:rPr></w:style>' +
+    '<w:style w:type="paragraph" w:styleId="Open">' + props + '</w:style>' +
+    '<w:style w:type="character" w:styleId="Public">' + props + '</w:style></w:styles>');
+  const content = paragraph(text("Discard") + text("Keep", '<w:rStyle w:val="Public"/>')) +
+    paragraph(text("Visible") + text("Discard", secret), '<w:pStyle w:val="Open"/>');
+  expect((await read(table(row(content)) + paragraph(text("End")), "", custom)).text).toBe("KeepVisibleEnd");
+});
+
+it("lets table formatting restore text hidden by document defaults without affecting the body", async () => {
+  const custom = '<w:styles><w:docDefaults><w:rPrDefault><w:rPr><w:vanish/></w:rPr></w:rPrDefault></w:docDefaults>' +
+    '<w:style w:type="table" w:default="1" w:styleId="Grid"><w:rPr><w:vanish w:val="off"/></w:rPr></w:style></w:styles>';
+  const content = paragraph(text("Cell") + text("Discard", "<w:vanish/>"));
+  const body = paragraph(text("Before")) + table(row(content)) + paragraph(text("After"));
+  expect((await read(body, "", custom)).text).toBe("Cell");
+});
+
+it("retains hidden document defaults when nested rows are flattened into the outer cell", async () => {
+  const defaults = '<w:styles><w:docDefaults><w:rPrDefault><w:rPr><w:vanish/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>';
+  const inner = table(row(paragraph(text("Discard") + text("Keep", '<w:vanish w:val="0"/>'))));
+  expect((await read(table(row(inner + paragraph(text("Outer")))), "", defaults)).text).toBe("Keep");
+});
+
 it("removes a deleted row, retaining an inserted row and the current cell text", async () => {
   const current = row(paragraph(text("Current")), '<w:trPr><w:ins w:id="6"/></w:trPr>');
   const removed = row(paragraph(text("Old")), '<w:trPr><w:del w:id="7"/></w:trPr>');

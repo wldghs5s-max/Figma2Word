@@ -3031,7 +3031,9 @@ export class DocxCanvasParser {
           { ...inherited, ...wordCellFill(tcPrXml, styleSheet.theme) };
 
         const verticalAlign = wordCellAlign(tcPrXml) ?? styledAlign ?? "top";
-        const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
+        const hidden = tableTextStyle.vanish ?? styleSheet.defaults.vanish;
+        const cellXml = hidden ? visibleWordContent(tcXml, styleSheet, true) : tcXml;
+        const tcParaXmls = outerWordElements(cellXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
         const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, {
           numbering, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
