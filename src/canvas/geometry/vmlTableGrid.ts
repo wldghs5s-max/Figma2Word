@@ -34,7 +34,7 @@ function decimalGaps(counts: number[], width: number) {
 // Include vertical continuations so a deleted rectangle never looks like an
 // intentional gap. Decimal pairs keep alternating gaps within the VML id limit.
 function omittedColumns(rows: CanvasTableCell[][], width: number) {
-  if (rows.length * 2 > maxGridLength) return;
+  if (rows.length > maxGridLength) return;
   const before = rows.map(() => width);
   const after = rows.map(() => width);
   for (const [r, row] of rows.entries()) {
@@ -47,6 +47,30 @@ function omittedColumns(rows: CanvasTableCell[][], width: number) {
     }
   }
   if (before.some(Boolean) || after.some(Boolean)) return before.flatMap((n, i) => [n, after[i]]);
+}
+
+// A normal "p" field has a three-digit width in hundredths of a point
+// per track and two digits per row. If it cannot fit, "q" stores a pair
+// of small omissions as 6 * before + after. "t" additionally uses two
+// digits per width in twips, only when the conversion is exact.
+function packedColumns(x: number[], gaps: number[] | undefined, room: number) {
+  if (1 + 2 * (x.length - 1) > room) return "";
+  const widths = x.slice(1).map((v, i) => Math.round(v * 100) - Math.round(x[i] * 100));
+  if (!widths.every(w => w >= 100 && w < 36 ** 3)) return "";
+  const tracks = widths.map(w => w.toString(36).padStart(3, "0")).join("");
+  if (gaps && x.length - 1 <= 36 && 2 + tracks.length + gaps.length <= room) {
+    return "p" + tracks + "_" + gaps.map(n => n.toString(36)).join("");
+  }
+  let pairs = "";
+  if (gaps) {
+    if (!gaps.every(n => n >= 0 && n < 6)) return "";
+    pairs = "_";
+    for (let i = 0; i < gaps.length; i += 2) pairs += (6 * gaps[i] + gaps[i + 1]).toString(36);
+  }
+  if (widths.every(w => w % 5 === 0 && w / 5 < 36 ** 2)) {
+    return "t" + widths.map(w => (w / 5).toString(36).padStart(2, "0")).join("") + pairs;
+  }
+  return "q" + tracks + pairs;
 }
 
 /** Keep hidden boundaries in hundredths of a point on the first actual
@@ -79,14 +103,9 @@ export function tableGridSuffix(rows: CanvasTableCell[][], y: number[], x: numbe
     if (shorter.length < rowData.length) rowData = shorter;
     grid = join(rowData, columns, omissions);
   }
-  // For wide sparse tables use three base-36 digits per individual width
-  // (hundredths of a point) and one per omitted count. No loss of precision.
-  if (grid.length > maxGridLength && gaps && x.length - 1 <= 36) {
-    const widths = x.slice(1).map((v, i) => Math.round(v * 100) - Math.round(x[i] * 100));
-    if (widths.every(w => w >= 100 && w < 36 ** 3)) {
-      grid = join(rowData, "p" + widths.map(w => w.toString(36).padStart(3, "0")).join(""),
-        gaps.map(n => n.toString(36)).join(""));
-    }
+  if (grid.length > maxGridLength && columns) {
+    const packed = packedColumns(x, gaps, maxGridLength - (rowData ? rowData.length + 1 : 0));
+    if (packed) grid = join(rowData, packed);
   }
   return grid && grid.length <= maxGridLength ? "_grid_" + grid : "";
 }
@@ -103,13 +122,24 @@ export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[]
   if (grid.length > maxGridLength) return;
   // Expand only the bounded column segment. The same geometry and coverage
   // checks below apply to either encoding, including moved or deleted cells.
-  const packed = grid.match(/^(r[\dx_]+_)?p((?:[0-9a-z]{3}){1,36})_([0-9a-z]+)$/);
+  const packed = grid.match(/^(r[\dx_]+_)?([pqt])([0-9a-z]+)(?:_([0-9a-z]+))?$/);
   if (packed) {
+    const [, prefix, format, tracks, pairs] = packed;
+    const digits = format === "t" ? 2 : 3;
+    if (tracks.length % digits || (format === "p" && (!pairs || tracks.length / digits > 36))) return;
+    const offsets: number[] = [];
     let x = 0;
-    const offsets = packed[2].match(/.../g)!.map(token => x += parseInt(token, 36));
-    const counts = Array.from(packed[3], ch => parseInt(ch, 36));
-    if (counts.some(n => n >= offsets.length)) return;
-    grid = (packed[1] ?? "") + "c" + offsets.join("_") + "_" + decimalGaps(counts, offsets.length);
+    for (let i = 0; i < tracks.length; i += digits) {
+      x += parseInt(tracks.slice(i, i + digits), 36) * (format === "t" ? 5 : 1);
+      offsets.push(x);
+    }
+    grid = (prefix ?? "") + "c" + offsets.join("_");
+    if (pairs) {
+      const raw = Array.from(pairs, ch => parseInt(ch, 36));
+      const counts = format === "p" ? raw : raw.flatMap(n => [Math.floor(n / 6), n % 6]);
+      if (counts.some(n => n >= offsets.length)) return;
+      grid += "_" + decimalGaps(counts, offsets.length);
+    }
   }
   const match = ("_" + grid).match(/^(?:_r(\d+(?:_\d+)*|\d+x\d+(?:_\d+x\d+)*))?(?:_c(\d+(?:_\d+)*)(?:_s(\d+))?)?$/);
   if (!match) return;

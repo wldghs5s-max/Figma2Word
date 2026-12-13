@@ -931,11 +931,13 @@ it.each(["alternating", "vertical", "tail"])("retains omitted columns over long 
   expect(word.match(/_grid_(\w+)"/)?.[1].length).toBeLessThanOrEqual(190);
 });
 
-it.each([11, 24])("preserves %i unequal Word tracks across many different omitted edges within the shape id limit", async n => {
-  const widths = Array.from({ length: n }, (_, i) => 280 + 6 * i);
+it.each([
+  [11, 6], [24, 19], [25, 3], [36, 5], [36, 0], [40, 0],
+])("preserves %i unequal Word tracks with up to %i omitted columns within the shape id limit", async (n, limit) => {
+  const widths = Array.from({ length: n }, (_, i) => n <= 24 ? 280 + 6 * i : 160 + 3 * i);
   const grid = widths.map(w => '<w:gridCol w:w="' + w + '"/>').join("");
   const rows = Array.from({ length: 58 }, (_, i) => {
-    const before = 1 + (i % (n - 5)), after = 1 + i % 3;
+    const before = limit ? 1 + i % limit : 0, after = limit ? 1 + i % 3 : 0;
     return '<w:tr><w:trPr><w:gridBefore w:val="' + before + '"/><w:gridAfter w:val="' + after +
       '"/><w:trHeight w:hRule="exact" w:val="200"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="' +
       (n - before - after) + '"/></w:tcPr><w:p><w:r><w:t>R' + i + '</w:t></w:r></w:p></w:tc></w:tr>';
@@ -967,5 +969,25 @@ it("validates compact Word table widths and omissions before promoting a single 
   for (const gaps of ["01", "10", "1", "1111", "1z", "11_"]) expect(await parse(widths, gaps)).toBeUndefined();
   for (const tracks of [widths.slice(1), "000" + widths.slice(3), widths.slice(0, 3) + "100" + widths.slice(6)]) {
     expect(await parse(tracks, "11")).toBeUndefined();
+  }
+});
+
+it.each(["q", "t"])("checks packed %s widths, sparse edge counts and moved anchors before restoring a table", async format => {
+  const widths = format === "t" ? [40, 60, 50] : [40.02, 360.03, 50.01];
+  const scale = format === "t" ? 20 : 100;
+  const digits = format === "t" ? 2 : 3;
+  const tracks = widths.map(w => Math.round(w * scale).toString(36).padStart(digits, "0")).join("");
+  const parse = async (value: string) => {
+    const box = savedGrid(0, "_hdr0_grid_" + format + value).replace("_c_0_0", "_c_0_1")
+      .replace("margin-left:30pt", "margin-left:95pt").replace("width:5in", "width:" + widths[1] + "pt");
+    const doc = await new CanvasPipeline().convertDocxToHwpx(await savedBoxes(box));
+    return doc.canvasDocument.pages[0].elements.find(e => e.tableData);
+  };
+  const table = await parse(tracks + "_7"); // one omitted on each side
+  expect(table?.bounds.x).toBeCloseTo(95 - widths[0]);
+  expect(table?.tableData?.colWidthsPt).toEqual(widths);
+  for (const bad of [tracks, tracks + "_6", tracks + "_z", tracks + "_77", tracks.slice(1) + "_7",
+    tracks.slice(0, digits) + "0".repeat(digits) + tracks.slice(2 * digits) + "_7"]) {
+    expect(await parse(bad)).toBeUndefined();
   }
 });
