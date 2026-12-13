@@ -728,8 +728,6 @@ export function wordBarePictureLines(
   mark: CanvasTextRun, measured: CanvasTextRun[], lines: TextLine[], hasNextParagraph = false
 ): CanvasCellParagraph["autoLines"] {
   const minimum = mark.lineHeightRule === "atLeast" ? mark.lineHeightPt : undefined;
-  // Blank lines have their own font minimum. Keep their existing layout.
-  if (minimum && lines.some(line => line.start === line.end)) return;
   const take = wordRunSlicer(measured);
   const rows: ManualLine[] = [];
   for (const [i, line] of lines.entries()) {
@@ -737,7 +735,15 @@ export function wordBarePictureLines(
       // A break sizes the empty line that it ends. The final empty line
       // takes its size from the paragraph mark.
       const next = lines[i + 1];
-      const run = next ? take(line.start, next.start)[0] ?? mark : mark;
+      // A cut can turn an internal empty line into the end of a cell
+      // fragment. The slicer retains its own terminating break as a mark.
+      const end = measured.at(-1);
+      const run = (next ? take(line.start, next.start)[0] : end?.paragraphMark ? end : undefined) ?? mark;
+      if (minimum) {
+        line.height = wordLineHeight(run);
+        rows.push({ height: line.height, leading: 0, em: run.fontSizePt ?? 10 });
+        continue;
+      }
       const box = autoLineBox([run], true, "flow");
       line.height = markPitch(run, box);
       const leading = Math.max(0, box.leading - 0.8 * Math.max(0, box.natural - line.height));

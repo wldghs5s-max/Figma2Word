@@ -680,8 +680,8 @@ function captionFace(text: CanvasTextRun) {
 /** A fragment can start and end with icons from different hard lines.
  * Word has a single paragraph mark. Give the first line's break its own
  * face and size without changing the picture or any following text. */
-function markCaptionBreak(runs: CanvasTextRun[], text: CanvasTextRun) {
-  const index = runs.findIndex(run => !run.inlinePicture && run.text);
+function markCaptionBreak(runs: CanvasTextRun[], text: CanvasTextRun, after = -1) {
+  const index = runs.findIndex((run, i) => i > after && !run.inlinePicture && run.text);
   const run = runs[index];
   const br = run?.text.match(/^(?:\r\n?|\n)/)?.[0];
   if (!br) return;
@@ -2590,7 +2590,7 @@ export class DocxCanvasParser {
     const widthHint = readWordWidthHint(heightHint?.shapeId ?? vmlId);
     const shapeId = widthHint?.shapeId ?? heightHint?.shapeId ?? vmlId;
     const cellShape = cellAddress
-      ? shapeId.match(/^s_\d+_\d+(?:_inset(?<inset>\d+))?(?:_wrap(?<wrap>[nhfum0]{2}))?(?:_hdr(?<header>\d+)(?:_grid_(?<grid>.*))?)?$/)?.groups
+      ? shapeId.match(/^s_\d+_\d+(?:_inset(?<inset>\d+))?(?:_wrap(?<wrap>[nhfumb0]{2}))?(?:_hdr(?<header>\d+)(?:_grid_(?<grid>.*))?)?$/)?.groups
       : undefined;
     const savedCell = savedRect && cellShape && cellAddress;
     const exportedShapeId = /^s_\d+_\d+$/.test(shapeId);
@@ -3084,10 +3084,11 @@ export class DocxCanvasParser {
     }
     if (trailingBreak) {
       // A final empty line uses the paragraph mark, not the preceding glyph.
-      if (reflow && style.lineHeightRule === "auto") {
+      if (reflow && (style.lineHeightRule === "auto" || style.lineHeightRule === "atLeast")) {
         const { mark } = paragraphMark(xml);
         const breakRun = { ...wordRunStyle(mark ?? "", style, sheet), text: "", paragraphMark: true };
-        yield { kind: "break" as const, height: emptyWordLineHeight(breakRun), breakRun };
+        const height = style.lineHeightRule === "auto" ? emptyWordLineHeight(breakRun) : wordLineHeight(breakRun);
+        yield { kind: "break" as const, height, breakRun };
       } else {
         yield { kind: "break" as const, height: trailingBreak };
       }
@@ -3642,18 +3643,23 @@ export class DocxCanvasParser {
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
       // Inline text boxes reserve transparent pictures but have their own
       // baseline. Use the mark only for actual picture paragraphs.
-      const saved = pStyle.lineHeightRule === "auto"
-        ? captionContinuation(wrap, pIdx === 0, pIdx === tcParaXmls.length - 1) : undefined;
-      const bare = !saved && !label && pRuns.some(r => r.inlinePicture) && pRuns.every(r => !/[^\r\n]/.test(r.text)) &&
-        !pXml.includes("<w:txbxContent");
       const auto = pStyle.lineHeightRule === "auto";
+      const hint = captionContinuation(wrap, pIdx === 0, pIdx === tcParaXmls.length - 1);
+      const pictureOnly = !label && pRuns.every(r => !/[^\r\n]/.test(r.text)) && !pXml.includes("<w:txbxContent");
+      // A page of empty lines can still belong to a picture paragraph.
+      // If the user has inserted text or removed the mark, use the new content.
+      const blankEdge = hint?.start === "blank" || hint?.end === "blank";
+      const useHint = blankEdge ? mark && pictureOnly && (auto || pStyle.lineHeightRule === "atLeast") : auto;
+      const saved = useHint ? hint : undefined;
+      const bare = pictureOnly && (saved ? blankEdge : pRuns.some(r => r.inlinePicture));
       const explicitFonts = /<w:(?:rFonts|rStyle)\b/.test(markXml ?? "");
       const markedEdge = saved?.start === "mark" || saved?.end === "mark";
       const pictureMark = (bare || markedEdge) && (auto || explicitFonts)
         ? { ...wordRunStyle(markXml ?? "", pStyle, styleSheet), text: "" } : undefined;
-      // A final blank line inherits the paragraph defaults, not the font of
-      // the break above it. Only materialize this mark for a measured caption.
-      const captionMark = auto && !mark && !bare && /[\r\n]$/.test(pRuns.at(-1)?.text ?? "") &&
+      // A trailing blank line inherits the paragraph defaults even when
+      // the preceding break has a different typeface or size.
+      const minimum = bare && pStyle.lineHeightRule === "atLeast" && pStyle.lineHeightPt;
+      const captionMark = (auto || minimum) && !mark && /[\r\n]$/.test(pRuns.at(-1)?.text ?? "") &&
         pRuns.some(r => r.inlinePicture) && !pXml.includes("<w:txbxContent")
         ? { ...wordRunStyle(markXml ?? "", pStyle, styleSheet), text: "", paragraphMark: true } : undefined;
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
@@ -3661,11 +3667,24 @@ export class DocxCanvasParser {
         runs: CanvasTextRun[], first: boolean, last: boolean, target: "flow" | "cell" = "cell",
         continuation?: CaptionContinuation, captionText?: CanvasTextRun
       ) => {
-        const measuredRuns = !pRuns.length && mark && auto ? [mark] : last && captionMark ? [...runs, captionMark] : runs;
+        let measuredRuns = runs;
+        if (!pRuns.length && mark && (auto || minimum)) measuredRuns = [mark];
+        else if (last && captionMark && !runs.at(-1)?.paragraphMark) measuredRuns = [...runs, captionMark];
         const fragmentIndent = first ? indent : continuedIndent(indent)!;
         // When a small picture ends up alone, its line still uses the
         // caption's text face. Store that face on the editable Word mark.
         let lineMark: CanvasTextRun | undefined = pictureMark;
+        const blank = continuation?.start === "blank" || continuation?.end === "blank";
+        // The consumed break sizes the last empty line. Preserve the
+        // original picture metrics on the first break after a picture,
+        // leaving the picture's own editable run untouched.
+        if (blank && bare && auto) {
+          const picture = runs.findIndex(r => r.inlinePicture);
+          if (picture >= 0) {
+            if (native && pictureMark) markCaptionBreak(runs, pictureMark, picture);
+            else lineMark = runs.find((r, i) => i > picture && !r.inlinePicture && r.text) ?? pictureMark;
+          }
+        }
         if (captionText) {
           lineMark = { ...captionText, fontFamily: captionFace(captionText), text: "" };
           if (runs.every(r => r.inlinePicture)) continuation = undefined;
@@ -3678,11 +3697,10 @@ export class DocxCanvasParser {
         }
         // A paragraph minimum fixes the baseline of bare pictures without
         // using the editing font. Keep the original Word rule in the layout.
-        const minimum = bare && pStyle.lineHeightRule === "atLeast" && pStyle.lineHeightPt;
         const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent, target,
-          auto ? lineMark : minimum ? { ...pStyle, text: "" } : undefined, continuation,
+          auto ? lineMark : minimum ? { ...pStyle, text: "" } : undefined, blank ? undefined : continuation,
           last && pIdx + 1 < tcParaXmls.length);
-        if (last && captionMark && layout.autoLines?.metrics) runs = measuredRuns;
+        if (layout.autoLines?.metrics && ((last && captionMark) || blank)) runs = measuredRuns;
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;
         const part: MeasuredCellParagraph = {
@@ -3694,7 +3712,7 @@ export class DocxCanvasParser {
             breakHangulWords: native || tcParaXmls.length > 1 || layout.multiline ? layout.breakHangulWords : undefined,
             singleLineOffsetPt: layout.singleLineOffsetPt,
             autoLines: layout.autoLines,
-            captionContinuation: auto ? continuation : undefined,
+            captionContinuation: auto || blank ? continuation : undefined,
             wrappedLines: layout.wrappedLines,
             align: pStyle.align ?? "left", spaceBeforePt: before, spaceAfterPt: after,
             lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
@@ -3724,6 +3742,9 @@ export class DocxCanvasParser {
         // Match the offsets used by measurePictureParagraph without replacing
         // the original picture run's formatting. Each trial can revisit a cut.
         const tokens = pRuns.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" + r.text } : r);
+        // A terminal blank can be the only line on the next page.
+        // Supply its actual mark so the slicer never borrows the last break.
+        if (bare && captionMark) tokens.push(captionMark);
         // Anchor offsets use the same picture tokens as the line splitter.
         // A list marker was prepended after the run indices were recorded.
         const offsets = boxes?.map(box => tokens.slice(0, box.run + (label?.text ? 1 : 0))
@@ -3739,7 +3760,10 @@ export class DocxCanvasParser {
           for (const run of textRuns) if (run.inlinePicture) run.text = run.text.slice(1);
           let continuation: CaptionContinuation | undefined;
           let captionText: CanvasTextRun | undefined;
-          if (unmeasured && (wraps || !textRuns.some(r => r.inlinePicture) ||
+          const cutBlank = end < lines.length && lines[end - 1].start === lines[end - 1].end;
+          if (bare && (auto || minimum) && ((auto && cutBlank) || !textRuns.some(r => r.inlinePicture))) {
+            continuation = end < lines.length ? { end: "blank" } : { start: "blank" };
+          } else if (unmeasured && (wraps || !textRuns.some(r => r.inlinePicture) ||
               !textRuns.some(r => /[^\r\n]/.test(r.text)))) {
             // Keep the original line boxes if the complete caption could
             // not be measured. A single-script slice may look measurable.

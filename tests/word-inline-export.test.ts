@@ -2577,3 +2577,82 @@ it.each(["separate", "combined"])("carries fractional picture advances across %s
     }
   }
 });
+
+function pictureBreak(face: string, size: number) {
+  return '<w:r><w:rPr><w:rFonts w:ascii="' + face + '" w:hAnsi="' + face + '"/><w:sz w:val="' +
+    (2 * size) + '"/></w:rPr><w:br/></w:r>';
+}
+
+it.each(["auto", "atLeast"] as const)("uses the default mark on the final blank line after a styled picture break (%s)", async rule => {
+  const br = pictureBreak("Arial", 22);
+  const { hwpx, word } = await pictureOnlyCell([[5, br, br, 24, br]], rule, rule === "auto" ? 240 : 400);
+  expect(word.match(/<w:br\b/g)).toHaveLength(3);
+  for (const buffer of hwpx) {
+    const pkg = await JSZip.loadAsync(buffer);
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const xml = await pkg.file("Contents/section0.xml")!.async("string");
+    const cell = xml.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+    expect(blankFontSizes(cell, header)).toEqual([2200, 1000]);
+    if (rule === "atLeast") {
+      expect(cell).toMatch(/<hp:cellMargin\b[^>]* top="1100"/);
+      // 20pt minimum, 22pt break at 120%, 24pt picture, 20pt minimum.
+      expect(cell).toMatch(/<hp:cellSz\b[^>]* height="9040"/);
+    }
+  }
+});
+
+it.each([
+  ["Arial", 22, 37.5], ["Courier New", 18, 32.6],
+] as const)("keeps the %s break on the page it ends without changing the adjacent picture", async (font, size, first) => {
+  const br = pictureBreak(font, size);
+  const { direct, via, hwpx } = await pictureOnlyCell([[5, br, br, 24]], "auto", 240, 45);
+  const again = await roundtrip(await new DocxCanvasRenderer().renderToBuffer(via));
+  for (const doc of [direct, via, again.via]) {
+    const tables = doc.pages.flatMap(p => p.elements.filter(e => e.tableData));
+    expect(tables).toHaveLength(2);
+    expect(tables[0].bounds.height).toBeCloseTo(first, 1);
+    expect(tables[1].bounds.height).toBeCloseTo(26.69, 1);
+  }
+  for (const buffer of [...hwpx, ...again.hwpx]) {
+    const pkg = await JSZip.loadAsync(buffer);
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const xml = await pkg.file("Contents/section0.xml")!.async("string");
+    const cell = xml.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+    expect(cell).toMatch(/<hp:cellMargin\b[^>]* top="452"/);
+    expect(blankFontSizes(cell, header)).toEqual([size * 100]);
+  }
+});
+
+it("keeps an isolated final picture paragraph mark on a page of its own through two exports", async () => {
+  const br = pictureBreak("Arial", 22);
+  const { via, hwpx } = await pictureOnlyCell([[5, br, 24, br]], "auto", 240, 45);
+  const again = await roundtrip(await new DocxCanvasRenderer().renderToBuffer(via));
+  for (const buffer of [...hwpx, ...again.hwpx]) {
+    const pkg = await JSZip.loadAsync(buffer);
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+    expect(cells).toHaveLength(2);
+    expect(cells[1]).toMatch(/<hp:cellMargin\b[^>]* top="110"/);
+    expect(blankFontSizes(cells[1], header)).toEqual([1000]);
+  }
+});
+
+it("retains the two blank lines between pictures on a page with minimum spacing", async () => {
+  const first = pictureBreak("Arial", 8);
+  const second = pictureBreak("Courier New", 18);
+  const { via, hwpx } = await pictureOnlyCell([[24, first, first, second, 24]], "atLeast", 240, 35);
+  const again = await roundtrip(await new DocxCanvasRenderer().renderToBuffer(via));
+  for (const buffer of [...hwpx, ...again.hwpx]) {
+    const pkg = await JSZip.loadAsync(buffer);
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const cells = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!;
+    expect(cells).toHaveLength(3);
+    expect(blankFontSizes(cells[1], header)).toEqual([800, 1800]);
+    const refs = [...cells[1].matchAll(/<hp:p [^>]*paraPrIDRef="(\d+)"/g)];
+    const rules = refs.map(m => header.match(new RegExp('<hh:paraPr id="' + m[1] + '"[\\s\\S]*?</hh:paraPr>'))![0]);
+    expect(rules[0]).toContain('lineSpacing type="PERCENT" value="150"');
+    expect(rules[1]).toContain('lineSpacing type="PERCENT" value="120"');
+  }
+});

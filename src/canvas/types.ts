@@ -291,7 +291,7 @@ export interface CanvasCellLineBox {
 }
 
 /** How to measure a caption when its drawing or part of its text is on another page. */
-export type CaptionPitch = "nominal" | "hangul" | "flow" | "unmeasured" | "mark";
+export type CaptionPitch = "nominal" | "hangul" | "flow" | "unmeasured" | "mark" | "blank";
 export interface CaptionContinuation {
   start?: CaptionPitch;
   end?: CaptionPitch;
