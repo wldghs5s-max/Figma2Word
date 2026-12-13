@@ -21,6 +21,7 @@ import {
   CanvasResource,
   CanvasBounds,
   canvasRotationDegrees,
+  inlineParagraphId,
   ptToHwpu,
   ptToTwip,
   twipToPt,
@@ -238,7 +239,7 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
   for (const [i, p] of body.paragraphs.entries()) {
     const e = elements[i];
     const runs = e.textRuns;
-    if (e.type !== "text" || (e.inlineRow?.id ?? e.id) !== p.id || !runs?.length ||
+    if (e.type !== "text" || (inlineParagraphId(e) ?? e.id) !== p.id || !runs?.length ||
         (e.paragraphIndent?.firstLinePt ?? 0) !== p.indent.firstLinePt ||
         runs.some(r => r.inlinePicture && !images.has(r.inlinePicture.imageRef))) return;
     y += Math.max(p.spaceBeforePt, body.paragraphs[i - 1]?.spaceAfterPt ?? 0);

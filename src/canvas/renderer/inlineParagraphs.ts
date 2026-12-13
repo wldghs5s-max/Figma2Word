@@ -1,4 +1,4 @@
-import type { CanvasElement, CanvasTextRun } from "../types.js";
+import { inlineParagraphId, type CanvasElement, type CanvasTextRun } from "../types.js";
 
 /** A drawing's editing font does not set the em of the surrounding line. */
 export function textFontSize(run: CanvasTextRun, fallback = 10) {
@@ -15,7 +15,8 @@ export function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasEl
       continue;
     }
     const start = i - 1;
-    while (i < elements.length && elements[i].inlineRow?.id === row.id) i++;
+    const paragraphId = inlineParagraphId(first);
+    while (i < elements.length && inlineParagraphId(elements[i]) === paragraphId) i++;
     const parts = elements.slice(start, i);
     const text = parts.find(e => e.type === "text");
     if (!text || parts.some(e => e.type !== "text" && !(e.type === "image" && e.imageRef))) {

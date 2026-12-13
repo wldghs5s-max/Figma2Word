@@ -2298,3 +2298,55 @@ it.each([
     }
   }
 });
+
+it("keeps row identities while joining the two picture lines in a page with running text", async () => {
+  const { direct, word, hwpx } = await roundtrip(await makeInlineStoryReport());
+  const body = direct.pages[0].elements.filter(e => !e.wordStory).slice(-4);
+  expect(body.map(e => e.type)).toEqual(["text", "image", "text", "image"]);
+  const ids = body.map(e => e.inlineRow!.id);
+  expect(ids[0]).toBe(ids[1]);
+  expect(ids[2]).toBe(ids[3]);
+  expect(ids[0]).not.toBe(ids[2]);
+  expect(word.match(/<w:br\b/g) ?? []).toHaveLength(1);
+  const boxes = word.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g)!;
+  expect(boxes.find(b => b.includes("One "))).toContain("Two ");
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const box = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!.find(x => x.includes("One "))!;
+    expect(box).toContain("Two ");
+    expect(box.match(/<hp:p\b/g)).toHaveLength(2);
+    expect(box.match(/<hp:pic\b/g)).toHaveLength(2);
+  }
+});
+
+it.each([
+  ["flow", 2, 430, [2]],
+  ["split", 4, 67, [2, 2]],
+  ["keep", 3, 95, [2, 1]],
+] as const)("joins only picture lines on the same page (%s)", async (kind, count, room, perPage) => {
+  const zip = await flowingReport("");
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const contents = xml.match(/<\/w:pPr>([\s\S]*?)<\/w:p>/)![1];
+  const rows = Array.from({ length: count }, (_, i) => contents
+    .replace("입장", "입장" + (i + 1)).replace(/<wp:docPr id="\d+"/, '<wp:docPr id="' + (i + 1) + '"'));
+  zip.file("word/document.xml", xml.replace(contents, rows.join("<w:r><w:br/></w:r>"))
+    .replace('w:h="9800"', 'w:h="' + (1200 + 20 * room) + '"')
+    .replace("<w:pPr>", kind === "keep" ? '<w:pPr><w:keepNext/><w:widowControl w:val="0"/>' : "<w:pPr>"));
+  const { direct, via, word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g) ?? []).toHaveLength(count - perPage.length);
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(count);
+  if (kind === "flow") {
+    expect(direct.pages[0].wordBody?.paragraphs).toHaveLength(3);
+    expect(word).not.toContain("<w:txbxContent>");
+  }
+  expect(direct.pages.map(p => p.elements.filter(e => e.type === "image").length).filter(Boolean)).toEqual(perPage);
+  expect(via.pages).toHaveLength(direct.pages.length);
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const boxes = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!.filter(x => x.includes("<hp:pic "));
+    expect(boxes.map(x => x.match(/<hp:p\b/g)!.length)).toEqual(perPage);
+    expect(boxes.map(x => x.match(/<hp:pic\b/g)!.length)).toEqual(perPage);
+  }
+});

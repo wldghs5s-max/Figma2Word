@@ -412,6 +412,8 @@ export interface CanvasElement {
   /** Word text and pictures that can reflow together in a page's editable paragraph. */
   inlineRow?: {
     id: string;
+    /** Shared by distinct picture rows joined by manual breaks in a Word paragraph. */
+    paragraphId?: string;
     /** Insert a Word line break before this fragment only inside the same page. */
     hardBreakBefore?: boolean;
     leftPt: number;
@@ -479,6 +481,11 @@ export interface CanvasElement {
   sourceNodeId?: string;
   sourceNodeType?: string;
   unsupportedProperties?: string[];
+}
+
+/** Existing inline rows use one ID for both the physical row and the paragraph. */
+export function inlineParagraphId(element: CanvasElement) {
+  return element.inlineRow?.paragraphId ?? element.inlineRow?.id;
 }
 
 export function canvasRotationDegrees(element: CanvasElement): number {

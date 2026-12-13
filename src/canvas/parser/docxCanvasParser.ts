@@ -23,6 +23,7 @@ import {
   CanvasStyle,
   CanvasPadding,
   CanvasBounds,
+  inlineParagraphId,
   twipToPt,
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
@@ -334,12 +335,12 @@ function bodyParagraph(
   if (!text || style.contextualSpacing || style.pageBreakBefore || spaceBeforePt < 0 || spaceAfterPt < 0 ||
       (lineHeightRule !== "exact" && !text.autoLineSpacingPct)) return;
 
-  const row = first.inlineRow;
-  if (row ? parts.some(e => e.inlineRow?.id !== row.id) : parts.length !== 1) return;
+  const paragraphId = inlineParagraphId(first);
+  if (paragraphId ? parts.some(e => inlineParagraphId(e) !== paragraphId) : parts.length !== 1) return;
   // In particular, trailing blank lines can be represented by a vertical gap
   // alone. They cannot be removed when switching to flowing paragraphs.
   if ((xml.match(/<(?:wp:inline|v:imagedata)\b/g)?.length ?? 0) !== parts.filter(e => e.type === "image" && e.imageRef).length) return;
-  if (row && (xml.match(/<w:(?:br|cr)\b/g)?.length ?? 0) !== parts.filter(e => e.inlineRow?.hardBreakBefore).length) return;
+  if (paragraphId && (xml.match(/<w:(?:br|cr)\b/g)?.length ?? 0) !== parts.filter(e => e.inlineRow?.hardBreakBefore).length) return;
   // Negative or oversized insets were clamped by the page layout. They
   // no longer describe the original paragraph's available line width.
   const left = style.leftTwips ?? 0;
@@ -347,7 +348,7 @@ function bodyParagraph(
   if (left + Math.min(0, firstLine) < 0 || (style.rightTwips ?? 0) < 0 ||
       left + Math.max(0, firstLine) + (style.rightTwips ?? 0) > (width - 1) * 20) return;
   return {
-    id: row?.id ?? first.id, indent: wordIndent(style, undefined, width),
+    id: paragraphId ?? first.id, indent: wordIndent(style, undefined, width),
     spaceBeforePt, spaceAfterPt, keepNext, keepLines, widowControl, wordWrap,
   };
 }
@@ -897,9 +898,11 @@ function linkFixedTabRows(rows: InlineRow[], box: ReturnType<typeof wordTextBox>
 
 /** Join measured soft wraps without introducing new hard breaks. */
 function linkManualRows(rows: InlineRow[], nextId: () => string) {
-  // Leave independent single-line picture rows in their original boxes.
-  if (!rows.some(r => r.plainLines || r.emptyRun || r.measured || r.nominal) ||
-      !rows.some((row, i) => i > 0 && !row.index)) return;
+  if (!rows.some((row, i) => i > 0 && !row.index)) return;
+  // Single-line picture rows have their own identities and coordinates.
+  // A manual break joins them for editing only within the current page.
+  const pictureRows = rows.every(r => !r.plainLines && !r.emptyRun && !r.measured && !r.nominal);
+  if (pictureRows && rows.some(r => !r.elements.some(e => e.type === "image"))) return;
   const box = rows.find(row => row.elements.length)?.elements[0].inlineRow;
   if (!box) return;
   const lines = [];
@@ -941,7 +944,8 @@ function linkManualRows(rows: InlineRow[], nextId: () => string) {
     row.manual = lines[i];
     if (row.emptyRun) row.elements.push(lines[i].text);
     for (const element of row.elements) {
-      element.inlineRow!.id = id;
+      if (pictureRows) element.inlineRow!.paragraphId = id;
+      else element.inlineRow!.id = id;
       if (row.measured || row.nominal) element.inlineRow!.firstLineLeadingPt = lines[i].leading;
     }
     if (i && !row.index) row.elements[0].inlineRow!.hardBreakBefore = true;
