@@ -1163,3 +1163,46 @@ it.each([
     expect(measure([separator], target)).toEqual(measure(Array.from(separator), target));
   }
 });
+
+it.each([true, false])("keeps the empty line on each side of a page break, explicit end mark = %s", marked => {
+  const run = (text: string, fontSizePt: number): CanvasTextRun => ({
+    text, fontSizePt, fontFamily: "Arial", lineHeightPt: 12, lineHeightRule: "exact",
+  });
+  const runs = [run("A\n", 10), run("\n", 22)];
+  if (marked) runs.push({ ...run("", 15), paragraphMark: true });
+  const lines = wordTextLines(runs, 240);
+  const pages = [...wordTextPages(runs, lines, 24, 24, false)];
+  expect(pages.map(p => p.runs.map(r => r.text).join(""))).toEqual(["A\n", ""]);
+  expect(pages.map(p => p.runs.at(-1))).toMatchObject([
+    { paragraphMark: true, fontSizePt: 22 }, { paragraphMark: true, fontSizePt: marked ? 15 : 22 },
+  ]);
+});
+
+it.each(["marked", "unmarked", "middle", "terminal"])("keeps the size of a manual blank line (%s)", async mode => {
+  const cell = mode === "middle" || mode === "terminal";
+  const font = cell ? "Arial" : "맑은 고딕";
+  const style = (pt: number) => '<w:rPr><w:rFonts w:ascii="' + font + '" w:hAnsi="' + font +
+    '" w:eastAsia="맑은 고딕"/><w:sz w:val="' + (pt * 2) + '"/></w:rPr>';
+  const run = (pt: number, body: string) => "<w:r>" + style(pt) + body + "</w:r>";
+  const rule = mode === "terminal" ? "exact" : "auto";
+  const spacing = '<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="' + rule + '"/>';
+  const mark = mode === "marked" ? style(22) : "";
+  const runs = cell ? run(22, "<w:t>A</w:t><w:br/>") +
+    (mode === "middle" ? run(10, "<w:cr/>") + run(22, "<w:t>B</w:t>") : "")
+    : run(10, "<w:br/>") + run(22, "<w:cr/>");
+  const p = '<w:p><w:pPr><w:widowControl w:val="0"/>' + spacing + mark + "</w:pPr>" + runs + "</w:p>";
+  const content = cell ? '<w:tbl><w:tblGrid><w:gridCol w:w="6000"/></w:tblGrid><w:tr><w:tc>' + p +
+    "</w:tc></w:tr></w:tbl>" : p;
+  const xml = "<w:document><w:body>" + content +
+    '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr>' +
+    '<w:r><w:t>Next</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="1990"/>' +
+    '<w:pgMar w:top="600" w:bottom="600" w:left="400" w:right="400"/></w:sectPr></w:body></w:document>';
+  const first = await convert(await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" }));
+  const via = await convert(await new DocxCanvasRenderer().renderToBuffer(first.doc));
+  for (const result of [first, via]) {
+    const sizes = Array.from(result.section.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t\/><\/hp:run>/g), ([, id]) =>
+      Number(result.header.match(new RegExp('<hh:charPr id="' + id + '" height="(\\d+)"'))![1]) / 100);
+    expect(sizes).toEqual(cell ? [mode === "middle" ? 10 : 22] : [10, 22, 22]);
+    if (mode === "middle") expect(result.pages).toHaveLength(2);
+  }
+});

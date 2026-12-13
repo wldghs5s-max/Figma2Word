@@ -102,9 +102,16 @@ function runFontsXml(run: CanvasTextRun, fromFigma: boolean) {
     '" w:eastAsia="' + escapeXml(east) + '"' + cs + '/>';
 }
 
-function paragraphMarkXml(runs: CanvasTextRun[]) {
-  const mark = runs.at(-1);
-  if (!mark?.paragraphMark) return "";
+function paragraphMarkXml(runs: CanvasTextRun[], defaultSizePt?: number) {
+  let mark = runs.at(-1);
+  if (!mark?.paragraphMark) {
+    if (!defaultSizePt) return "";
+    // A terminal break sizes the last blank line unless an explicit mark overrides it.
+    if (!mark || !/[\r\n]$/.test(mark.text) || mark.fontSizePt === defaultSizePt) {
+      return '<w:rPr><w:sz w:val="' + Math.round(defaultSizePt * 2) + '"/></w:rPr>';
+    }
+    mark = { ...mark, text: "", paragraphMark: true };
+  }
   return '<w:rPr>' + runFontsXml(mark, false) + '<w:sz w:val="' +
     Math.round((mark.fontSizePt ?? 10) * 2) + '"/></w:rPr>';
 }
@@ -1682,7 +1689,7 @@ export class DocxCanvasRenderer {
         const wordWrapXml = wordWrap === undefined ? "" : `<w:wordWrap w:val="${wordWrap ? 1 : 0}"/>\n              `;
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
         const indent = paragraphIndentXml(layout?.paragraphIndent ?? boxIndent, runs);
-        const endMark = paragraphMarkXml(runs) || (layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "");
+        const endMark = paragraphMarkXml(runs, layout?.fontSizePt);
         return `<w:p>
             <w:pPr>
               ${wordWrapXml}${indent}<w:jc w:val="${align === "justify" ? "both" : align}"/>

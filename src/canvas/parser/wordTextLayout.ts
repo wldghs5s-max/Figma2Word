@@ -977,7 +977,7 @@ export function wordRunSlicer(runs: CanvasTextRun[]) {
   let runIndex = 0;
   let runStart = 0;
   let changeIndex = 0;
-  return (from: number, to: number) => {
+  return (from: number, to: number, emptyPageLine = false) => {
     const slice: CanvasTextRun[] = [];
     while (runIndex < runs.length && runStart < to) {
       const run = runs[runIndex];
@@ -1002,7 +1002,18 @@ export function wordRunSlicer(runs: CanvasTextRun[]) {
       runIndex++;
       changeIndex = 0;
     }
-    if (runStart === to && runs[runIndex]?.paragraphMark) slice.push({ ...runs[runIndex++] });
+    if (runStart === to && runs[runIndex]?.paragraphMark) {
+      slice.push({ ...runs[runIndex++] });
+    } else if (emptyPageLine) {
+      // A page cut consumes the break that sizes an empty line. Read its
+      // style without advancing past the next page's paragraph mark.
+      const next = runs[runIndex];
+      const source = next ?? runs[runIndex - 1];
+      const ch = next ? next.text[to - runStart] : source?.text.at(-1);
+      if (source && (ch === "\r" || ch === "\n")) {
+        slice.push({ ...source, text: "", paragraphMark: true, inlinePicture: undefined, listTabWidthPt: undefined });
+      }
+    }
     return slice;
   };
 }
@@ -1012,7 +1023,11 @@ export function wordTextRange(
   takeRuns: ReturnType<typeof wordRunSlicer>, lines: TextLine[], first: number, end: number, kind: "page" | "row" = "page"
 ) {
   const from = lines[first].start;
-  const textRuns = takeRuns(from, lines[end - 1].end);
+  const last = lines[end - 1];
+  // A final blank line on its own page has no preceding run to inherit.
+  const emptyPageLine = kind === "page" && last.start === last.end &&
+    (end < lines.length || (first > 0 && end === first + 1));
+  const textRuns = takeRuns(from, last.end, emptyPageLine);
   const auto = lines[first].auto;
   const visible = lines.slice(first, end);
   // Inline rows are joined later. Only a real page boundary changes

@@ -470,11 +470,12 @@ function endMarkRun(xml: string, runs: CanvasTextRun[], style: PartialParagraphS
  * even for adjacent blank paragraphs or after a terminal break. */
 function finishShapeParagraph(
   xml: string, runs: CanvasTextRun[], style: PartialParagraphStyle, sheet: WordStyleSheet,
-  last: boolean, indent?: CanvasParagraphIndent
+  last: boolean, indent?: CanvasParagraphIndent, keepEmptyMark = false
 ) {
   const mark = endMarkRun(xml, runs, style, sheet);
+  // A page fragment can contain just the paragraph mark of a blank line.
+  if (mark && !runs.length && (indent || keepEmptyMark)) runs.push(mark);
   if (!indent) return;
-  if (mark && !runs.length) runs.push(mark);
   runs.push({ text: last ? "" : "\n", shapeParagraphEnd: {
     align: style.align ?? "left", wordWrap: style.wordWrap, breakHangulWords: breakHangulWords(style, runs),
     paragraphIndent: indent, spaceBeforePt: style.spaceBeforePt ?? 0, spaceAfterPt: style.spaceAfterPt ?? 0,
@@ -2364,7 +2365,7 @@ export class DocxCanvasParser {
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet,
         wordTextBox(0, innerWidth, indent).followingWidth, relsMap);
       finishShapeParagraph(pXml, pRuns, pStyle, styleSheet, pIdx === parasToProcess.length - 1,
-        parasToProcess.length > 1 ? indent : undefined);
+        parasToProcess.length > 1 ? indent : undefined, !!wordBoxWrap);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
       // A real paragraph indent survives even if the box was resized and
