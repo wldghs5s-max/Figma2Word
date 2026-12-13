@@ -727,3 +727,66 @@ it.each(leadingRowCases)("fits $group after $prefix $rule rows (header $header, 
     expect(last.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels.slice(-expected[1]));
   }
 });
+
+it.each([
+  { row: 1, rule: "atLeast", tall: false, keep: true, first: 4 },
+  { row: 2, rule: "auto", tall: false, keep: true, first: 4 },
+  { row: 8, rule: "atLeast", tall: false, keep: true, first: 4 },
+  { row: 1, rule: "auto", tall: true, keep: true, first: 4 },
+  { row: 2, rule: "atLeast", tall: true, keep: true, first: 4 },
+  { row: 9, rule: "auto", tall: true, keep: true, first: 5 },
+  { row: 2, rule: "atLeast", tall: true, keep: false, first: 5 },
+  { row: 9, rule: "auto", tall: true, keep: false, first: 6 },
+])("respects a measured $rule row inside a merge (row $row, tall $tall, keep $keep)", async ({
+  row, rule, tall, keep, first,
+}) => {
+  // The leading row belongs only to the first page. The adjacent column
+  // sets the height of one row in the merge, including any extra line.
+  const count = tall ? 10 : 9;
+  const gap = tall ? 4 : 3;
+  const mid = "</w:t><w:br/><w:t>";
+  const text = Array.from({ length: 2 * gap + 2 }, (_, i) => "Label" + i);
+  const block = (lines: string[], link = false) =>
+    paragraph(run(lines.join(mid)), "<w:keepLines/>" + (link ? "<w:keepNext/>" : ""));
+  const label = block(text.slice(0, gap)) + block([text[gap]], keep) + block(text.slice(gap + 1));
+  const side = Array.from({ length: count }, (_, i) => "Side" + i);
+  const rows = side.map((name, i) => {
+    const height = i === row ? rule : "exact";
+    const merge = i === 0 ? "" : i === 1 ? '<w:vMerge w:val="restart"/>' : "<w:vMerge/>";
+    const left = i === 0 ? paragraph(run("Lead")) : i === 1 ? label : "<w:p/>";
+    const right = paragraph(run(name + (i === row && tall ? mid + "Extra" : "")));
+    return '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="' + height + '"/></w:trPr>' +
+      "<w:tc><w:tcPr>" + merge + "</w:tcPr>" + left + "</w:tc><w:tc>" + right + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, tall ? 120 : 100)) {
+    expect(tables.map(t => t.rowCount)).toEqual([first, count - first]);
+    expect(tables.flatMap(t => t.rowHeightsPt)).toEqual(side.map((_, i) => i === row && tall ? 40 : 20));
+    expect(xml.match(/Side\d+/g)).toEqual(side);
+    expect(xml.match(/Label\d+/g)).toEqual(text);
+    expect(xml.match(/Extra/g) ?? []).toHaveLength(tall ? 1 : 0);
+    expect(tables[1].cells[0][0].textRuns.map(r => r.text).join("").split("\n"))
+      .toEqual(text.slice(keep ? gap : gap + 1));
+  }
+});
+
+it.each(["exact", "atLeast"])("preserves a non-repeating merged heading after moving a $rule row", async rule => {
+  const fixed = '<w:trHeight w:val="400" w:hRule="exact"/>';
+  const banner = "<w:tr><w:trPr><w:tblHeader/>" + fixed + "</w:trPr><w:tc>" +
+    paragraph(run("Caption")) + "</w:tc><w:tc>" + paragraph(run("Code")) + "</w:tc></w:tr>";
+  const lines = Array.from({ length: 9 }, (_, i) => "Value" + i);
+  const block = (labels: string[], link = "") => paragraph(run(labels.join("</w:t><w:br/><w:t>")),
+    link + "<w:keepLines/>");
+  const content = block(lines.slice(0, 4)) + block([lines[4]], "<w:keepNext/>") + block(lines.slice(5));
+  const rows = lines.map((_, i) =>
+    "<w:tr><w:trPr>" + (i ? "" : "<w:tblHeader/>") + (i === 1 ? fixed.replace("exact", rule) : fixed) +
+    "</w:trPr><w:tc><w:tcPr>" + (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') +
+    "</w:tcPr>" + (i ? "<w:p/>" : content) + "</w:tc><w:tc>" + paragraph(run("Entry" + i)) +
+    "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(banner + rows, 2, 120)) {
+    expect(tables.map(t => t.rowCount)).toEqual([5, 6]);
+    expect(tables.map(t => t.headerRowCount)).toEqual([2, 1]);
+    expect(xml.match(/Caption/g)).toHaveLength(2);
+    expect(xml.match(/Value\d+/g)).toEqual(lines);
+    expect(xml.match(/Entry\d+/g)).toEqual(lines.map((_, i) => "Entry" + i));
+  }
+});

@@ -551,9 +551,9 @@ function paddedMergePrefixes(
 }
 
 /** A protected paragraph can prevent line-level recovery. Intersect the
- * allowed row boundaries across fixed columns, then verify a complete
+ * allowed row boundaries across merged cells, then verify a complete
  * replacement on the original sheets. */
-function alignFixedRows(
+function alignMergedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
   tracked: ReadonlySet<CanvasTableCell>, existing?: ReadonlySet<MeasuredCellParagraph>
 ) {
@@ -577,12 +577,10 @@ function alignFixedRows(
   const paddedCells = new Set<CanvasTableCell>();
   const limits = new Map<number, { cell: CanvasTableCell; maxSpent: number }[]>();
   const blocked = new Set<number>();
-  // Whole rows before the first merge stay on the first sheet. Their
-  // measured heights consume space, but they never supply merge room.
-  let firstMerge = Math.max(table.headerRowCount, begin);
-  while (firstMerge < limit && !table.cells[firstMerge].some(cell => cell.rowSpan)) firstMerge++;
-  for (let r = firstMerge; r < limit; r++) {
-    if (!table.fixedRows.has(r)) return;
+  // Auto and minimum rows already include the measured heights of
+  // neighboring cells. Use these tracks without assuming the merge can
+  // stretch them to accommodate a different cut.
+  for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
     for (const cell of table.cells[r]) {
       if (!cell.rowSpan) continue;
       const parts = table.splitParagraphs.get(cell);
@@ -665,7 +663,10 @@ function alignFixedRows(
       const inner = paddedCells.has(p.source) && p.more && end < limit
         ? table.rowMarginsPt[end - 1].bottom + table.rowMarginsPt[end].top : 0;
       const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used) + inner;
-      if (p.widow || p.overfull || empty > (spare.get(p.source) ?? 0) + fitTolerancePt) return;
+      // An elastic row can grow during measure without reporting clipping.
+      // Such a placement no longer agrees with the tracks used above.
+      if (p.widow || p.used > p.room + fitTolerancePt ||
+          empty > (spare.get(p.source) ?? 0) + fitTolerancePt) return;
       spent.set(p.source, empty);
     }
     replacement.push({ ...next, newPage: part.newPage, continuation: 0 });
@@ -688,7 +689,7 @@ function retryClippedRows(
     if (piece.splitLine) return;
     if (piece.brokenLink) existing.add(piece.brokenLink);
   }
-  if (existing.size) return alignFixedRows(table, frames, plan, tracked, existing);
+  if (existing.size) return alignMergedRows(table, frames, plan, tracked, existing);
 }
 
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
@@ -716,6 +717,14 @@ export function* wordTableFragments(
     if (table.cells[r].some(cell => r + (cell.rowSpan ?? 1) > header)) header = r;
   }
   if (header < marked) table = { ...table, headerRowCount: header };
+  // A heading merged into the body is marked only where it first appears.
+  // Count it after selecting the final row cuts, including replacement pages.
+  const finish = (part: BufferedPage["part"], repeat: number) => {
+    if (header < marked && part.start < marked) {
+      part.data.headerRowCount = repeat + Math.min(marked, part.end) - part.start;
+    }
+    return part;
+  };
   const plan = rowGroups(table);
   let groups = plan.groups;
   const initialHeaderHeight = table.rowHeightsPt.slice(0, header).reduce((a, b) => a + b, 0);
@@ -883,11 +892,6 @@ export function* wordTableFragments(
         ({ low, best, slice } = extra);
       }
     }
-    // Count both repeated rows and original heading rows visible here.
-    // A long heading can itself continue onto the next sheet.
-    if (header < marked && start < marked) {
-      best.data.headerRowCount = repeat + Math.min(marked, best.end) - start;
-    }
     // Commit each merged cell's paragraph and line only for the selected page.
     consumed = best.nextMerged;
     // Wait only for merges that may need reflow. The caller emits text,
@@ -906,14 +910,15 @@ export function* wordTableFragments(
       buffered.push({ part: selected, page, space, repeat, headingRows });
       if (newPage) ahead++;
       if (!pending.size) {
-        const aligned = alignFixedRows(table, buffered, plan, tracked) ??
+        // A partial final row has a cursor on the following page. Replaying
+        // it as a whole row would emit the remaining text twice.
+        const aligned = slice?.next ? undefined : alignMergedRows(table, buffered, plan, tracked) ??
           retryClippedRows(table, buffered, plan, tracked);
-        if (aligned) yield* aligned;
-        else for (const frame of buffered) yield frame.part;
+        for (const [i, frame] of buffered.entries()) yield finish(aligned?.[i] ?? frame.part, frame.repeat);
         buffered.length = 0;
         ahead = 0;
       }
-    } else yield selected;
+    } else yield finish(selected, repeat);
     // A label-only continuation repeats the physical row and frame but
     // leaves all ordinary cells exhausted. No previous text is replayed.
     cursors = slice?.next;
@@ -927,5 +932,5 @@ export function* wordTableFragments(
     continuation = cursors ? continuation + 1 : 0;
     first = cursors ? low : low + 1;
   }
-  for (const frame of buffered) yield frame.part;
+  for (const frame of buffered) yield finish(frame.part, frame.repeat);
 }
