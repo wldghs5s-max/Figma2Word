@@ -27,6 +27,82 @@ async function bothPaths(rows: string, props = "") {
   return [direct, await new CanvasPipeline().convertDocxToHwpx(docx)];
 }
 
+function textBox(kind: string, label: string) {
+  const content = '<w:txbxContent>' + paragraph(label, 12) + '</w:txbxContent>';
+  if (kind === "vml") {
+    return '<w:pict><v:rect id="box" style="position:absolute;margin-left:48pt;margin-top:90pt;' +
+      'width:96pt;height:24pt;mso-position-horizontal-relative:page;mso-position-vertical-relative:page">' +
+      '<v:textbox inset="0,0,0,0">' + content + '</v:textbox></v:rect></w:pict>';
+  }
+  return '<w:drawing><wp:anchor relativeHeight="15"><wp:positionH relativeFrom="page"><wp:posOffset>609600</wp:posOffset>' +
+    '</wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>1143000</wp:posOffset></wp:positionV>' +
+    '<wp:extent cx="1219200" cy="304800"/><a:graphic><a:graphicData><wps:wsp><wps:spPr>' +
+    '<a:prstGeom prst="rect"/></wps:spPr><wps:txbx>' + content +
+    '</wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>';
+}
+
+it.each(["vml", "drawing"])("keeps a floating %s label independent of its table cell", async kind => {
+  const anchor = textBox(kind, "Label");
+  const xml = paragraph("Before</w:t>" + anchor + "<w:t>After");
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(row(xml, paragraph("Other")))) {
+    const elements = canvasDocument.pages[0].elements;
+    const grid = elements.find(e => e.tableData)!;
+    expect(grid.tableData!.cells[0][0].textRuns.map(r => r.text).join("")).toBe("BeforeAfter");
+    expect(grid.tableData!.rowHeightsPt).toEqual([20]);
+    const labels = elements.filter(e => e.textRuns?.[0].text === "Label");
+    expect(labels.map(e => e.bounds)).toEqual([{ x: 48, y: 90, width: 96, height: 24 }]);
+    expect(labels[0].zIndex).toBeGreaterThan(grid.zIndex);
+    expect(elements.find(e => e.textRuns?.[0].text === "End")!.bounds.y).toBe(50);
+    const out = await JSZip.loadAsync(hwpxBuffer!);
+    const section = await out.file("Contents/section0.xml")!.async("string");
+    expect(section.match(/<hp:t>Label<\/hp:t>/g)).toHaveLength(1);
+    expect(section.match(/<hp:tbl\b[\s\S]*?<\/hp:tbl>/)![0]).not.toContain("Label");
+  }
+});
+
+it.each(["vml", "drawing"])("places a %s box only on the page with its anchor line", async kind => {
+  const values = labels(29);
+  values[22] += "</w:t>" + textBox(kind, "Later") + "<w:t>";
+  const cell = paragraph(values.join("</w:t><w:br/><w:t>"));
+  for (const { canvasDocument } of await bothPaths(row(cell, paragraph("B")))) {
+    const items = canvasDocument.pages.map(page => page.elements.filter(e => e.textRuns?.[0].text === "Later"));
+    expect(items.map(list => list.length)).toEqual([0, 1]);
+    const table = canvasDocument.pages[1].elements.find(e => e.tableData)!;
+    expect(table.tableData!.cells[0][0].textRuns.map(r => r.text).join("")).toContain("A23");
+  }
+});
+
+it("repeats anchored header boxes but never replays a consumed body cell", async () => {
+  const first = paragraph("Title</w:t>" + textBox("vml", "Repeated") + "<w:t>");
+  const later = paragraph("Last</w:t>" + textBox("drawing", "Once") + "<w:t>");
+  const rows = row(first, paragraph("H"), "<w:tblHeader/>") + row(lines(24) + later, paragraph("B"));
+  for (const { canvasDocument } of await bothPaths(rows)) {
+    const boxes = canvasDocument.pages.map(page => page.elements.filter(e =>
+      ["Repeated", "Once"].includes(e.textRuns?.[0].text ?? "")));
+    expect(boxes.map(list => list.map(e => e.textRuns![0].text))).toEqual([["Repeated"], ["Repeated", "Once"]]);
+    expect(new Set(boxes.flat().map(e => e.id)).size).toBe(3);
+  }
+});
+
+it("uses the table layer between back and front text boxes without leaking hidden text", async () => {
+  const back = textBox("drawing", "Behind").replace("<wp:anchor ", '<wp:anchor behindDoc="1" ');
+  const hidden = textBox("vml", "Private").replace("position:absolute", "position:absolute;visibility:hidden");
+  const omitted = textBox("drawing", "Hidden").replace("<a:graphic>", '<wp:docPr id="2" name="X" hidden="1"/><a:graphic>');
+  const first = textBox("vml", "Front").replace('id="box"', 'id="s_0_2" alt="title_c_0_0" o:spid="1"');
+  const other = textBox("drawing", "Top").replaceAll('relativeFrom="page"', "relativeFrom = 'page'");
+  const shapes = [other, back, hidden, omitted, first].join("");
+  const cell = paragraph("A</w:t>" + shapes + "<w:t>B");
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(row(cell, paragraph("C")))) {
+    const items = canvasDocument.pages[0].elements;
+    const grid = items.find(e => e.tableData)!;
+    expect(grid.tableData!.cells[0][0].textRuns.map(r => r.text).join("")).toBe("AB");
+    expect(items.map(e => e.tableData ? "Table" : e.textRuns?.[0].text)).toEqual(["Behind", "Table", "Front", "Top", "End"]);
+    expect(new Set(items.map(e => e.id)).size).toBe(items.length);
+    const out = await JSZip.loadAsync(hwpxBuffer!);
+    expect(await out.file("Contents/section0.xml")!.async("string")).not.toMatch(/Private|Hidden/);
+  }
+});
+
 it("continues the columns of an oversized row independently and places subsequent rows after the final part", async () => {
   const rows = row(lines(46), lines(24, "B")) + row(paragraph("Last"), paragraph("Cell"));
   for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {

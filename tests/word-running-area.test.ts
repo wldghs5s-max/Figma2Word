@@ -169,6 +169,29 @@ it.each(["body", "header", "footer"])("does not expose hidden VML boxes or hidde
   expect(labels(xml).filter(t => t !== "Body")).toEqual(["Visible"]);
 });
 
+it.each(["header", "footer"])("does not move a page-relative text box with its %s table", async kind => {
+  const box = '<w:pict><v:rect style="position:absolute;margin-left:32pt;margin-top:64pt;width:60pt;height:24pt">' +
+    '<v:textbox><w:txbxContent>' + paragraph("Badge", 12) + '</w:txbxContent></v:textbox></v:rect></w:pict>';
+  const table = (shape: string) => '<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>' +
+    paragraph("Cell</w:t>" + shape + "<w:t>Text") + '</w:tc></w:tr></w:tbl>';
+  const input = paragraph("Body").repeat(10) + section(reference(kind));
+  const control = await convert(input, { [kind]: table("") });
+  const result = await convert(input, { [kind]: table(box) });
+  const placement = (pages: CanvasPage[]) => pages.map(p =>
+    p.elements.filter(e => e.textRuns?.[0].text !== "Badge").map(e => e.bounds));
+  expect(placement(result.pages)).toEqual(placement(control.pages));
+  const writer = new DocxCanvasRenderer();
+  const via = await new CanvasPipeline().convertDocxToHwpx(await writer.renderToBuffer(result.doc));
+  for (const pages of [result.pages, via.canvasDocument.pages]) {
+    expect(pages).toHaveLength(2);
+    for (const page of pages) {
+      const badges = page.elements.filter(e => e.textRuns?.[0].text === "Badge");
+      expect(badges).toHaveLength(1);
+      expect(badges[0]).toMatchObject({ bounds: { x: 32, y: 64 }, wordStory: { kind } });
+    }
+  }
+});
+
 it("does not reserve body space for an anchored header drawing", async () => {
   const fixed = '<w:p><w:r><w:drawing><wp:anchor><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
     '<wp:positionV relativeFrom="page"><wp:posOffset>381000</wp:posOffset></wp:positionV><wp:extent cx="381000" cy="762000"/>' +

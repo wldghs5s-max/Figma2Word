@@ -1479,6 +1479,36 @@ function anchorPosition(
   return origin;
 }
 
+type CellBox = { xml: string; run: number; behind: boolean };
+type CellBoxes = WeakMap<CanvasCellParagraph, CellBox[]>;
+type NativeTable = WordTableSource & { boxes: CellBoxes };
+
+/** Only detach floating text boxes with page coordinates. A VML picture
+ * can contain several shapes, including ones that still belong to the run. */
+function collectCellBoxes(xml: string, kind: "pict" | "drawing", run: number, boxes: CellBox[]) {
+  if (kind === "pict") {
+    if (xml.includes("<v:group")) return xml;
+    return xml.replace(vmlShapePattern, shape => {
+      if (!shape.includes("<v:textbox") || isInlineVmlShape(shape)) return shape;
+      const st = parseVmlStyle(parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "").style ?? "");
+      if (["horizontal", "vertical"].some(axis =>
+        (st["mso-position-" + axis + "-relative"] ?? "page") !== "page")) return shape;
+      boxes.push({ xml: shape, run, behind: Number(st["z-index"]) < 0 });
+      return "";
+    });
+  }
+  const anchor = xml.match(/<wp:anchor\b[^>]*>/)?.[0];
+  if (!anchor || !xml.includes("<wps:txbx") || xml.includes("<wpg:wgp")) return xml;
+  const h = xml.match(/<wp:positionH\b[^>]*>/)?.[0];
+  const v = xml.match(/<wp:positionV\b[^>]*>/)?.[0];
+  if (!h || !v || parseXmlAttributes(h).relativeFrom !== "page" || parseXmlAttributes(v).relativeFrom !== "page") return xml;
+  const props = parseXmlAttributes(xml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
+  if (!/^(1|true|on)$/i.test(props.hidden ?? "")) {
+    boxes.push({ xml, run, behind: /^(1|true|on)$/i.test(parseXmlAttributes(anchor).behindDoc ?? "") });
+  }
+  return "";
+}
+
 function wordTableElement(table: WordTableSource, part: WordTableFragment,
   block: number, y: number, zIndex: number): CanvasElement {
   const first = part.data.cells[0][0];
@@ -1874,7 +1904,10 @@ export class DocxCanvasParser {
           if (part.extent > bodyArea().height + 1e-6) {
             warnings.push(`Table ${bIdx}, rows ${part.start + 1}–${part.end} exceed the page height as an indivisible row group.`);
           }
-          currentElements.push(wordTableElement(table, part, bIdx, flowCursorY, nextFlowZ++));
+          const elements = this.tableElements(table, part, bIdx, flowCursorY, nextFlowZ,
+            pageStart.number, getActivePageSpec(), relsMap, styleSheet);
+          currentElements.push(...elements);
+          nextFlowZ += elements.length;
           flowCursorY += part.extent;
         }
         continue;
@@ -2223,7 +2256,8 @@ export class DocxCanvasParser {
     relsMap: Map<string, string>,
     pageIdx: number,
     elemIdx: number,
-    styleSheet: WordStyleSheet
+    styleSheet: WordStyleSheet,
+    objectId?: string
   ): VmlElement | null {
     const tagMatch = shapeXml.match(/<v:(rect|roundrect|shape|line|oval|polyline)\b/);
     if (!tagMatch) return null;
@@ -2237,7 +2271,7 @@ export class DocxCanvasParser {
     if (styleMap.visibility?.toLowerCase() === "hidden" || styleMap.display?.toLowerCase() === "none") return null;
 
     // Attribute values are already decoded, including literal entity text in layer names.
-    const altText = attrs.alt ?? "";
+    const altText = objectId ?? attrs.alt ?? "";
     const titleText = attrs["o:title"] ?? "";
     const vmlId = attrs.id ?? "";
     const elementId = altText || vmlId || `elem_p${pageIdx}_e${elemIdx}`;
@@ -2496,8 +2530,6 @@ export class DocxCanvasParser {
       else if (anchor === "top") verticalAlign = "top";
     }
 
-    const align: "left" | "center" | "right" | "justify" = resolveWordAlign(shapeXml) || "left";
-
     const paragraphs = outerWordElements(shapeXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
     // Measure the actual Word layout first. Only restore a matching, single
     // Figma paragraph for downstream renderers, never inherited spacing.
@@ -2659,7 +2691,7 @@ export class DocxCanvasParser {
       style,
       innerPaddingPt,
       textRuns: hasText ? textRuns : undefined,
-      paragraphAlign: align,
+      paragraphAlign: shapeStyles[0]?.align ?? "left",
       paragraphIndent,
       firstLineLeadingPt,
       autoLineSpacingPct,
@@ -2748,17 +2780,19 @@ export class DocxCanvasParser {
 
   private paragraphRunsWithPictures(
     xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>,
-    tabTokens?: Set<CanvasTextRun>
+    tabTokens?: Set<CanvasTextRun>, boxes?: CellBox[]
   ): CanvasTextRun[] {
-    if (!xml.includes("<w:drawing") && !tabTokens) return this.extractRunsFromParagraphXml(xml, style, sheet, width);
+    if (!xml.includes("<w:drawing") && !tabTokens && !boxes) return this.extractRunsFromParagraphXml(xml, style, sheet, width);
     if (xml.includes("<w:tab")) tabTokens ??= new Set();
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
     for (const part of paragraphParts(xml, style, sheet)) {
+      const content = boxes && part.kind !== "text" ? collectCellBoxes(part.xml, part.kind, runs.length, boxes) : part.xml;
+      if (!content) continue;
       if (part.kind !== "drawing") {
-        runs.push(...this.extractRunsFromParagraphXml(part.xml, style, sheet, width, tabTokens));
-      } else if (part.xml.includes("<wp:inline")) {
-        for (const picture of this.parseDrawingElements(part.xml, box, 0, images, 0, 0, sheet)) {
+        runs.push(...this.extractRunsFromParagraphXml(content, style, sheet, width, tabTokens));
+      } else if (content.includes("<wp:inline")) {
+        for (const picture of this.parseDrawingElements(content, box, 0, images, 0, 0, sheet)) {
           if (!picture.imageRef) continue;
           runs.push({
             text: "", fontSizePt: style.fontSizePt, lineHeightRule: style.lineHeightRule,
@@ -2920,7 +2954,10 @@ export class DocxCanvasParser {
         const table = this.parseNativeWordTable(block.xml, margin.left, width, styles, numbering, images);
         if (!table) continue;
         for (const part of wordTableFragments(table)) {
-          elements.push(wordTableElement(table, part, i, cursor, 0));
+          for (const element of this.tableElements(table, part, i, cursor, 0, pageNumber, spec, images, styles)) {
+            elements.push(element);
+            if (!element.tableData) fixed.add(element);
+          }
           cursor += part.extent;
           bottom = cursor;
         }
@@ -3198,11 +3235,41 @@ export class DocxCanvasParser {
     return elements;
   }
 
+  /** The paragraph layout survives row fit trials. Emit only the anchors
+   * present on the selected fragment, including repeated headers. */
+  private tableElements(
+    table: NativeTable, part: WordTableFragment, block: number, y: number, z: number,
+    pageNumber: number, page: { width: number; height: number; margin: Required<CanvasPadding> },
+    images: Map<string, string>, sheet: WordStyleSheet
+  ) {
+    const grid = wordTableElement(table, part, block, y, z);
+    const behind: CanvasElement[] = [];
+    const front: CanvasElement[] = [];
+    for (const row of part.data.cells) for (const cell of row) {
+      for (const layout of cell.paragraphLayouts ?? []) for (const box of table.boxes.get(layout) ?? []) {
+        const index = behind.length + front.length;
+        const id = grid.id + "_box_" + pageNumber + "_" + index;
+        const element = box.xml.startsWith("<v:")
+          ? this.parseVmlShape(box.xml, images, pageNumber, index, sheet, id)
+          : this.parseDrawingElements(box.xml, page, 0, images, 0, block, sheet)[0];
+        if (!element) continue;
+        element.id = id;
+        (box.behind ? behind : front).push(element);
+      }
+    }
+    if (!front.length && !behind.length) return [grid];
+    const byLayer = (a: CanvasElement, b: CanvasElement) => a.zIndex - b.zIndex;
+    const elements = [...behind.sort(byLayer), grid, ...front.sort(byLayer)];
+    elements.forEach((element, i) => { element.zIndex = z + i; });
+    return elements;
+  }
+
   /** Native table cells and their VML representation use the same paragraph and baseline rules. */
   private parseCellParagraphs(
     tcParaXmls: string[], innerWidth: number, styleSheet: WordStyleSheet, images: Map<string, string>,
     native?: {
       numbering: WordNumbering;
+      boxes: CellBoxes;
       tableTextStyle?: PartialParagraphStyle;
       repeatRun?: (run: CanvasTextRun) => CanvasTextRun;
     }
@@ -3225,7 +3292,8 @@ export class DocxCanvasParser {
       const repeat = pXml.includes("f2wPageField=") ? native?.repeatRun : undefined;
       const stops = repeat && leftTabStops(pStyle);
       const tabTokens = stops && new Set<CanvasTextRun>();
-      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens);
+      const boxes: CellBox[] | undefined = native && pXml.includes("<w:txbxContent") ? [] : undefined;
+      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens, boxes);
       prependListLabel(pRuns, label, indent.firstLinePt, () => wordRunStyle(markXml ?? "", pStyle, styleSheet));
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
@@ -3249,6 +3317,7 @@ export class DocxCanvasParser {
             lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,
           },
         };
+        if (native && boxes?.length && first && last) native.boxes.set(part.layout, boxes);
         return { part, lines: layout.lines };
       };
       const { part, lines } = measure(pRuns, true, true);
@@ -3269,10 +3338,20 @@ export class DocxCanvasParser {
         // Match the offsets used by measurePictureParagraph without replacing
         // the original picture run's formatting. Each trial can revisit a cut.
         const tokens = pRuns.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" + r.text } : r);
+        // Anchor offsets use the same picture tokens as the line splitter.
+        // A list marker was prepended after the run indices were recorded.
+        const offsets = boxes?.map(box => tokens.slice(0, box.run + (label?.text ? 1 : 0))
+          .reduce((n, run) => n + run.text.length, 0));
         part.takeLines = cellLineFragments(lines.length, pStyle.widowControl ?? true, (first, end) => {
           const { textRuns } = wordTextRange(wordRunSlicer(tokens), lines, first, end);
           for (const run of textRuns) if (run.inlinePicture) run.text = run.text.slice(1);
-          return measure(textRuns, first === 0, end === lines.length).part;
+          const fragment = measure(textRuns, first === 0, end === lines.length).part;
+          if (boxes?.length && offsets) {
+            const anchored = boxes.filter((_, i) => offsets[i] >= lines[first].start &&
+              offsets[i] < (lines[end]?.start ?? Infinity));
+            if (anchored.length) native.boxes.set(fragment.layout, anchored);
+          }
+          return fragment;
         });
       }
       parts.push(part);
@@ -3288,7 +3367,7 @@ export class DocxCanvasParser {
     numbering: WordNumbering,
     images: Map<string, string>,
     repeatRun?: (run: CanvasTextRun) => CanvasTextRun
-  ): WordTableSource | null {
+  ): NativeTable | null {
     const grid = wordTableGrid(tblXml);
     if (!grid) return null;
     const { tblPrXml, rows, colCount, rawColWidthsPt } = grid;
@@ -3308,6 +3387,7 @@ export class DocxCanvasParser {
     const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
     const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();
     const splitParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
+    const boxes: CellBoxes = new WeakMap();
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
     const firstBodyRow = rows.findIndex(row => !isWordToggleEnabled(row.trPr, "w:tblHeader"));
@@ -3374,7 +3454,7 @@ export class DocxCanvasParser {
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
         const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, {
-          numbering, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
+          numbering, boxes, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
         });
         const neededCellH = Math.max(1, height);
         if (!fixedRows.has(r) && !vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH);
@@ -3428,7 +3508,7 @@ export class DocxCanvasParser {
     }
 
     return {
-      x: tableX, width: tableTotalW,
+      x: tableX, width: tableTotalW, boxes,
       headerRowCount,
       repeatHeader: !dynamicCells.size ? undefined : () => {
         const heights = rowHeightsPt.slice(0, headerRowCount);

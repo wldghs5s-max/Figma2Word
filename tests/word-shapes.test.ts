@@ -124,6 +124,20 @@ it("uses the compatibility shape for unsupported geometry and decodes Word fixed
   }
 });
 
+it.each(["", '<w:jc w:val="center"/>'])("resolves VML paragraph alignment through its style before applying %j", async direct => {
+  const caption = '<w:p><w:pPr><w:pStyle w:val="Caption"/>' + direct + '</w:pPr><w:r><w:t>Note</w:t></w:r></w:p>';
+  const pkg = new JSZip().file("word/document.xml",
+    "<w:document><w:body><w:p><w:r>" + textBox(caption) + "</w:r></w:p></w:body></w:document>")
+    .file("word/styles.xml", '<w:styles><w:style w:type="paragraph" w:styleId="Caption"><w:pPr>' +
+      '<w:jc w:val="right"/></w:pPr></w:style></w:styles>');
+  const pipeline = new CanvasPipeline();
+  const result = await pipeline.convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const via = await pipeline.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument));
+  for (const { canvasDocument } of [result, via]) {
+    expect(canvasDocument.pages[0].elements[0].paragraphAlign).toBe(direct ? "center" : "right");
+  }
+});
+
 it.each([false, true])("decodes native and fallback names once, including numeric character references (native=%s)", async native => {
   const encoded = "결재 &#38; A &quot;x&quot; &#x1F4DD; &amp;lt;";
   const xml = native ? picture("rect").replace("Approval", encoded)
