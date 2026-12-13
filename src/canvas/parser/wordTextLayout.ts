@@ -566,25 +566,41 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
   return { boxes, autoLines, pageMetrics };
 }
 
-/** A compressed wrap can be too tight for the measured ascent and descent.
- * For uniform text below one em, keep the original nominal line advance
- * and picture bounds. Only use this when joining whole, uncut hard lines. */
-export function compactPictureWrap(runs: CanvasTextRun[], lines: TextLine[], pct: number) {
-  if (pct <= 0 || pct >= 100 || lines.length < 2 || lines.some(line => line.breakBeforePicture)) return;
-  const text = runs.filter(r => !r.inlinePicture && r.text);
+/** Keep the existing line boxes when compressed text or different script
+ * metrics prevent scaling a whole wrap from a common ascent and descent. */
+export function nominalPictureWrap(runs: CanvasTextRun[], lines: TextLine[], pct: number) {
+  if (pct <= 0 || lines.length < 2 || lines.some(line => line.breakBeforePicture)) return;
+  const text = scriptFontRuns(runs.filter(r => !r.inlinePicture && r.text));
   const font = text[0]?.fontSizePt;
-  if (!font || text.some(r => r.fontSizePt !== font || !runLineMetrics(r, false, true))) return;
+  if (!font) return;
+  const first = runLineMetrics(text[0], false, true);
+  if (!first) return;
+  let different = false;
+  for (const run of text) {
+    const metrics = runLineMetrics(run, false, true);
+    if (!metrics || run.fontSizePt !== font) return;
+    different ||= metrics.pitch !== first.pitch || metrics.descent !== first.descent;
+  }
+  if (pct >= 120 && !different) return;
   const rows = pictureRowSizes(runs, lines, font, false);
   if (!rows) return;
-  const boxes = rows.map(({ picture }) => ({ em: Math.max(font, picture), heightPt: Math.max(font * pct / 100, picture) }));
+  // Match positionInlineRow: text keeps the space below its baseline
+  // when an inline picture raises the top of the line.
+  const height = font * pct / 100;
+  const baseline = Math.min(height, font);
+  const boxes = rows.map(({ picture }) => ({
+    em: Math.max(font, picture), heightPt: Math.max(baseline, picture) + (height - baseline),
+  }));
   const last = boxes.at(-1)!;
   // Preserve the distance to the final line even when a picture in
-  // the middle is taller than the nominal compressed text advance.
+  // the middle is taller than the nominal text advance.
   const totalHeightPt = boxes.reduce((sum, line) => sum + line.heightPt, 0);
   const beforeLast = boxes.slice(0, -1).reduce((sum, line) => sum + line.em, 0);
   const percent = Math.max(1, Math.round(100 * (totalHeightPt - last.heightPt) / beforeLast));
   return { boxes, autoLines: { metrics: {
     spacingPct: [percent], firstLeadingPt: 0, lastTrailingPt: last.heightPt - last.em,
+    // With a taller picture, a constant gap preserves each line's advance.
+    gapPt: height > font && boxes.some(b => b.em > font) ? height - font : undefined,
     totalHeightPt, breakBeforePicture: undefined,
   } } };
 }
@@ -795,7 +811,7 @@ function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: numbe
     const picture = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
     const group = lines.slice(i, end).map(line => ({ ...line, start: line.start - start, end: line.end - start }));
     if (picture) {
-      const wrap = wordPictureLine(span, picture, pct, group) ?? compactPictureWrap(span, group, pct);
+      const wrap = wordPictureLine(span, picture, pct, group) ?? nominalPictureWrap(span, group, pct);
       if (!wrap || wrap.autoLines.metrics.breakBeforePicture) return;
       const layout = wrap.autoLines.metrics;
       for (const box of wrap.boxes) {

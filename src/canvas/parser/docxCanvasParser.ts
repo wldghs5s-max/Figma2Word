@@ -42,7 +42,7 @@ import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordList
 import { decimalTabSymbol, defaultTabStopPt, leftTabStops, localizeTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  clearHangulFit, compactPictureWrap, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
+  clearHangulFit, nominalPictureWrap, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
   wordBarePictureLine, wordBarePictureLines, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight,
   wordPictureLine, wordRunSlicer, wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";
@@ -796,9 +796,9 @@ function wrapInlineRow(parts: CanvasElement[], width: number, firstWidth: number
     flushText(true);
     return row;
   });
-  const compact = manual && !auto && pictures.length && format.lineHeightRule === "auto"
-    ? compactPictureWrap(runs, lines, format.lineHeightPct ?? 120) : undefined;
-  return { rows, lines, auto, compact };
+  const nominal = manual && !auto && pictures.length && format.lineHeightRule === "auto"
+    ? nominalPictureWrap(runs, lines, format.lineHeightPct ?? 120) : undefined;
+  return { rows, lines, auto, nominal };
 }
 
 /** Keep unsupported drawings separate and wrap only at existing object boundaries. */
@@ -855,7 +855,7 @@ interface InlineRow {
   height: number;
   extraAfterPt?: number;
   measured?: ReturnType<typeof wordPictureLine>;
-  compact?: ReturnType<typeof compactPictureWrap>;
+  nominal?: ReturnType<typeof nominalPictureWrap>;
   index?: number;
   plainLines?: ReturnType<typeof wordTextLines>;
   wrapInsetPt?: number;
@@ -898,7 +898,7 @@ function linkFixedTabRows(rows: InlineRow[], box: ReturnType<typeof wordTextBox>
 /** Join measured soft wraps without introducing new hard breaks. */
 function linkManualRows(rows: InlineRow[], nextId: () => string) {
   // Leave independent single-line picture rows in their original boxes.
-  if (!rows.some(r => r.plainLines || r.emptyRun || r.measured || r.compact) ||
+  if (!rows.some(r => r.plainLines || r.emptyRun || r.measured || r.nominal) ||
       !rows.some((row, i) => i > 0 && !row.index)) return;
   const box = rows.find(row => row.elements.length)?.elements[0].inlineRow;
   if (!box) return;
@@ -920,7 +920,7 @@ function linkManualRows(rows: InlineRow[], nextId: () => string) {
     }
     const text = row.elements.find(e => e.type === "text");
     if (!text || row.elements.some(part => !part.inlineRow)) return;
-    const wrap = row.measured ?? row.compact;
+    const wrap = row.measured ?? row.nominal;
     if (wrap) {
       const { metrics } = wrap.autoLines;
       const line = wrap.boxes[row.index ?? 0];
@@ -942,7 +942,7 @@ function linkManualRows(rows: InlineRow[], nextId: () => string) {
     if (row.emptyRun) row.elements.push(lines[i].text);
     for (const element of row.elements) {
       element.inlineRow!.id = id;
-      if (row.measured || row.compact) element.inlineRow!.firstLineLeadingPt = lines[i].leading;
+      if (row.measured || row.nominal) element.inlineRow!.firstLineLeadingPt = lines[i].leading;
     }
     if (i && !row.index) row.elements[0].inlineRow!.hardBreakBefore = true;
   }
@@ -987,7 +987,7 @@ function setManualPageSpacing(page: InlineRow[]) {
   }
   const spacing = manualLineSpacing(page.map((row, i) => ({
     height: row.height, leading: row.manual!.leading, em: row.manual!.em, plain: lines[i],
-    picture: (row.measured ?? row.compact)?.autoLines.metrics,
+    picture: (row.measured ?? row.nominal)?.autoLines.metrics,
   })));
   text.autoLineSpacingPct = spacing.spacingPct;
   text.autoLineBeforePt = spacing.beforePt;
@@ -1201,7 +1201,7 @@ function* measureInlineRows(
       };
       element.paragraphIndent = i ? continuedIndent(indent) : indent;
     }
-    yield { elements, ...advance, measured: wrapped?.auto, compact: wrapped?.compact,
+    yield { elements, ...advance, measured: wrapped?.auto, nominal: wrapped?.nominal,
       index: i, wrapInsetPt: wrapped?.lines[i].wrapInsetPt,
       baseIndent: i ? continuedIndent(box.paragraphIndent) : box.paragraphIndent };
   }
@@ -2311,7 +2311,7 @@ export class DocxCanvasParser {
             // A page cut can isolate a blank line or change the spacing of
             // a wrapped picture. Only join those runs when the whole group fits.
             if (splitLines && pStyle.lineHeightRule === "auto" &&
-                (!pending.some(r => r.emptyRun || r.measured || r.compact) ||
+                (!pending.some(r => r.emptyRun || r.measured || r.nominal) ||
                   (!pStyle.keepNext && wordTextHeight(pending) <= available))) {
               linkManualRows(pending, nextPartId);
             } else if (splitLines && tabTokens?.size && pStyle.lineHeightRule === "exact" && pStyle.lineHeightPt &&

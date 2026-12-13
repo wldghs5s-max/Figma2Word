@@ -2263,3 +2263,38 @@ it("uses the rounded Courier width of a later hard line containing the picture",
     expect(doc.pages[0].elements[0].paragraphIndent?.rightPt).toBe(0.01);
   }
 });
+
+it.each([
+  [240, 24], [300, 24], [240, 5], [200, 5],
+] as const)("keeps the break and line advances of a bilingual wrap at %i twips with a %ipt picture", async (line, height) => {
+  const zip = await JSZip.loadAsync(await manualPictureReport("Note", "가".repeat(40) + "\nEdit", line));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replaceAll("맑은 고딕", "Calibri")
+    .replaceAll('cy="304800"', 'cy="' + height * 12700 + '"'));
+  const { direct, via, word, hwpx } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(word.match(/<w:br\b/g) ?? []).toHaveLength(1);
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(1);
+  // Two lines use the existing nominal advance. The taller drawing raises
+  // only the first baseline. The English line has Calibri's measured pitch.
+  const pitch = 12 * line / 200;
+  const first = Math.max(12, height) + pitch - 12;
+  const last = 12 * (2500 / 2048) * line / 240;
+  for (const doc of [direct, via]) {
+    const elements = doc.pages[0].elements;
+    expect(elements.at(-1)!.bounds.y).toBeCloseTo(30 + first + pitch + last + 8, 1);
+    const text = elements.find(e => e.type === "text")!;
+    expect(text.autoLineSpacingPct).toHaveLength(2);
+    if (height > 12) expect(text.autoLineGapsPt?.[0]).toBeCloseTo(pitch - 12);
+  }
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const box = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/g)!.find(x => x.includes("<hp:pic "))!;
+    expect(box.match(/<hp:p\b/g)).toHaveLength(2);
+    expect(box).toContain("Edit");
+    if (height > 12) {
+      const header = await pkg.file("Contents/header.xml")!.async("string");
+      expect(header).toContain('lineSpacing type="BETWEEN_LINES" value="' + Math.round((pitch - 12) * 200) + '"');
+    }
+  }
+});
