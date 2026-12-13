@@ -477,6 +477,7 @@ function measurePictureParagraph(
     if (boxes.every(box => box.heightPt > 0)) wrappedLines.boxes = boxes;
   }
   return {
+    lines,
     paragraphIndent: measuredIndent(inset, lines),
     multiline: lines.length > 1,
     hwpxFitSingleLine: autoLines?.metrics && lines[0].fitSingleLine,
@@ -2082,6 +2083,15 @@ export class DocxCanvasParser {
           autoLineGapPt = layout.autoLines?.metrics?.gapPt;
           autoLineBeforePt = layout.autoLines?.metrics?.beforePt;
           breakBeforePicture = layout.autoLines?.metrics?.breakBeforePicture;
+          // A page cut can leave a text-only fragment of an inline picture
+          // paragraph. Recover its measured Hangul advance even when no word
+          // would move, still respecting the width cap of every soft line.
+          if (inlineLabel && exportedShapeId && titleText === altText && !hasPicture &&
+              autoFit && !rotation && wrap === "square" && !innerPaddingPt?.left && !innerPaddingPt?.right &&
+              layout.autoLines?.metrics && layout.multiline && !splitHangul &&
+              !pRuns.some(r => r.hwpxHangulRatioPct || /[^가-힣 ]/u.test(r.text))) {
+            fitHangulWords(pRuns, layout.lines, true);
+          }
           // Word saves fitted labels at their actual text width. A viewer
           // with slightly wider glyphs can wrap the last word out of the box.
           if ((savedRect || (savedParagraph && wordBoxWrap)) && plainLineBox && !rotation && !hasPicture &&

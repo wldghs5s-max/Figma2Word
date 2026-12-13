@@ -133,3 +133,57 @@ it("excludes only the trailing space of the actual last line when fitting a page
     expect(chunks.join("")).toBe(prefix + "\uFFFC" + afterPicture + emphasis + suffix);
   }
 });
+
+async function spacedPicturePages(textPage: number) {
+  // Each line has 27 syllables (one replaced by the picture) and seven
+  // spaces. The next word cannot fit even at the Viewer's default width.
+  const first = "기재하신 정보와 연락처를 확인하고 다음 단계로 진행해 주십시오 ";
+  const last = "보내주신 자료를 검토하고 필요한 서류를 추가 요청할 예정입니다";
+  const plain = first + last;
+  const mixed = first + "담당자는 관련 자료를\uFFFC 확인하고 필요한 서류를 다시 요청합니다";
+  const [left, right] = (textPage ? [mixed, plain] : [plain, mixed]).join(" ").split("\uFFFC");
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  zip.file("word/document.xml", xml.replace(/<\/w:p>[\s\S]*?(?=<w:sectPr>)/, "</w:p>")
+    .replace('w:bottom="600"', 'w:bottom="7800"')
+    .replace('w:line="480" w:lineRule="exact"', 'w:line="320" w:lineRule="auto"')
+    .replaceAll("Arial", "맑은 고딕").replaceAll('w:val="20"', 'w:val="24"')
+    .replaceAll('cy="152400"', 'cy="304800"')
+    .replace("Invoice 1048", left).replace(" End", right));
+
+  return { plain, source: await zip.generateAsync({ type: "nodebuffer" }) };
+}
+
+it.each([0, 1])("keeps the width of spaced Hangul on a text-only page of a picture paragraph (index %i)", async page => {
+  const { plain, source } = await spacedPicturePages(page);
+  const pipe = new CanvasPipeline();
+  const renderer = new DocxCanvasRenderer();
+  let data: Buffer = source;
+  for (const route of ["direct", "round", "again"]) {
+    const result = await pipe.convertDocxToHwpx(data);
+    expect(result.canvasDocument.pages, route).toHaveLength(2);
+    const [box] = inlineParagraphs(result.canvasDocument.pages[page].elements);
+    expect(box.textRuns!.map(r => r.text).join("").trimEnd(), route).toBe(plain);
+    expect(box.autoLineSpacingPct, route).toEqual([231]);
+    expect(box.bounds.height, route).toBeCloseTo(55.33, 1);
+    expect(box.textRuns!.map(r => r.hwpxHangulRatioPct ?? 100), route).toEqual([104, 104]);
+    if (route !== "again") data = await renderer.renderToBuffer(result.canvasDocument);
+  }
+});
+
+it("does not infer inline paragraph widths from a mismatched title or a resized label", async () => {
+  const { source } = await spacedPicturePages(0);
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(source);
+  const output = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const zip = await JSZip.loadAsync(output);
+  const xml = await zip.file("word/document.xml")!.async("string");
+  for (const changed of [xml.replace(/o:title="inline_[^"]+"/, 'o:title="Label"'),
+    xml.replace(/;height:[\d.]+pt/, ";height:80pt")]) {
+    expect(changed).not.toBe(xml);
+    zip.file("word/document.xml", changed);
+    const parsed = await pipe.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+    const [box] = parsed.canvasDocument.pages[0].elements;
+    expect(box.textRuns!.map(r => r.hwpxHangulRatioPct ?? 100)).toEqual([100, 100]);
+  }
+});

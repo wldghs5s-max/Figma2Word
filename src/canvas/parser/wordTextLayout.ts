@@ -356,7 +356,7 @@ function applyLineRatios(runs: CanvasTextRun[], text: string, lines: TextLine[],
 
 /** Prefer a single editable HWPX scale for lines that can reflow
  * together. A page cut removes the constraint imposed by the next word. */
-export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[]) {
+export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[], preserveInlineAdvance = false) {
   if (lines.length < 2 || !lines.some((l, i) => i + 1 < lines.length && l.hangulFit?.next)) return;
   const size = runs[0]?.fontSizePt ?? 10;
   if (runs.some(r => r.inlinePicture || r.listTabWidthPt || r.letterSpacingPt || (r.fontSizePt ?? 10) !== size ||
@@ -378,7 +378,7 @@ export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[]) {
       min = Math.max(min, Math.floor(100 * (room - next.gapEm) / extended) + 1);
     }
   }
-  if (min <= 100 || min > maxHangulRatio || max < 100) return;
+  if ((!preserveInlineAdvance && min <= 100) || min > maxHangulRatio || max < 100) return;
   const text = runs.map(r => r.text).join("");
   if (min > max) {
     // A tight line may only have room for the nominal syllable width.
