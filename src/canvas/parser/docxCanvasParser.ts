@@ -1611,8 +1611,8 @@ function wordTableGrid(tblXml: string) {
 
 /** For fixed tables an absolute width gives the distance between two grid
  * boundaries, even when the cell spans several columns. Resolve the boundaries
- * in integer twips before wrapping text. If the table total is explicit,
- * only the unmeasured tracks between known boundaries need an estimate. */
+ * in integer twips before wrapping text. Only unmeasured tracks between
+ * known boundaries need an estimate. */
 function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
   const { colCount, rows, rawColWidthsPt } = grid;
   if (rawColWidthsPt.length === colCount && rawColWidthsPt.every(w => w > 0 && Number.isFinite(w))) return;
@@ -1660,7 +1660,7 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
     }
     if (row.after && !add(col, row.after, width(trPr, "wAfter"))) return;
   }
-  if (!total && edges.size !== colCount + 1) return;
+  if (!edges.has(0) || !edges.has(colCount)) return;
 
   const positions = new Map([[0, 0]]);
   const pending = [0];
@@ -1681,6 +1681,20 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
   // interior boundaries with no constraint share only their own residual,
   // keeping fractions until gridTrackSizes rounds the cumulative positions.
   if (positions.size !== edges.size) return;
+  if (!total && positions.size !== colCount + 1) {
+    // Without an absolute total, infer the extent only if every visible
+    // cell edge is known. Another row may expose a merged interior.
+    const declared = properties.match(/<w:tblW\b[^>]*>/)?.[0];
+    if (declared && parseXmlAttributes(declared)["w:type"] !== "auto") return;
+    for (const row of rows) {
+      let col = row.before;
+      if (!positions.has(col)) return;
+      for (const cell of row.cells) {
+        col += cell.span;
+        if (!positions.has(col)) return;
+      }
+    }
+  }
   const widths: number[] = [];
   let start = 0;
   for (let end = 1; end <= colCount; end++) {

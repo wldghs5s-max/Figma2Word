@@ -632,3 +632,38 @@ it("does not distribute across isolated width constraints or nonpositive residua
     expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([60, 54, 54, 48]);
   }
 });
+
+it.each(["", '<w:tblW w:type="auto" w:w="0"/>'])(
+  "derives a fixed table extent from visible spans when the total is unspecified (case %#)", async props => {
+    const label = "가나다라마바사 아자차카타파하 가나다라 라인 테스트 텍스트";
+    const body = "<w:tr>" + sizedCell(1200, label) + sizedCell(4000, "Middle", 2) + sizedCell(960, "End") + "</w:tr>";
+    const direct = await measuredGrid([], body, props);
+    const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+    for (const route of [direct, await new CanvasPipeline().convertDocxToHwpx(docx)]) {
+      const table = route.canvasDocument.pages[0].elements[0];
+      expect(table.bounds.width).toBe(308);
+      expect(table.tableData!.cells[0].map(c => c.widthPt)).toEqual([60, 200, 48]);
+      expect(table.tableData!.rowHeightsPt).toEqual([72]);
+      const xml = await (await JSZip.loadAsync(route.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+      expect(xml).toContain('<hp:cellSz width="20000" height="7200"');
+    }
+  });
+
+it("holds an inferred table extent to every visible cell edge in any row order", async () => {
+  const row = (a: number, b: number, c: number) =>
+    "<w:tr>" + sizedCell(a) + sizedCell(b, "Middle", 2) + sizedCell(c) + "</w:tr>";
+  const outside = row(1200, 0, 960);
+  const middle = row(0, 4000, 0);
+  const exposed = "<w:tr>" + sizedCell(0).repeat(4) + "</w:tr>";
+  for (const rows of [outside + middle, middle + outside]) {
+    const result = await measuredGrid([], rows);
+    expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([60, 100, 100, 48]);
+  }
+  const percent = await measuredGrid([], outside + middle, '<w:tblW w:type="pct" w:w="2500"/>');
+  expect(percent.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([90, 90, 90, 90]);
+  for (const rows of [outside, middle, row(1200, 4000, 0), row(0, 4000, 960),
+    exposed + outside + middle, middle + outside + exposed, outside + middle + row(0, 4010, 0)]) {
+    const result = await measuredGrid([], rows);
+    expect(result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([90, 90, 90, 90]);
+  }
+});
