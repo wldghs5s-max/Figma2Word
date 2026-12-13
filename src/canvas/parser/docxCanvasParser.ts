@@ -129,6 +129,7 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
 interface PartialParagraphStyle extends WordIndent, WordFonts {
   vanish?: boolean;
   kerningMinPt?: number;
+  letterSpacingPt?: number;
   numId?: string;
   listLevel?: number;
   fontSizePt?: number;
@@ -152,6 +153,13 @@ interface PartialParagraphStyle extends WordIndent, WordFonts {
   lineHeightPct?: number;
 }
 
+
+function runLetterSpacingPt(xml: string): number | undefined {
+  const tag = xml.match(/<w:spacing\b[^>]*>/)?.[0];
+  if (!tag) return;
+  const twips = parseXmlAttributes(tag)["w:val"];
+  if (/^[+-]?\d+$/.test(twips)) return Number(twips) / 20;
+}
 
 function kerningThreshold(xml: string) {
   const tag = xml.match(/<w:kern\b[^>]*>/)?.[0];
@@ -361,13 +369,6 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
     color = styleSheet.theme.resolve(cAttrs, "val") ?? color;
   }
 
-  let letterSpacingPt: number | undefined;
-  const rSpMatch = rXml.match(/<w:spacing\b[^>]*w:val=[^>]*>/);
-  if (rSpMatch) {
-    const twips = parseInt(parseXmlAttributes(rSpMatch[0])["w:val"] || "", 10);
-    if (!isNaN(twips)) letterSpacingPt = Math.round((twips / 20) * 100) / 100;
-  }
-
   const boldFlag = isWordToggleEnabled(rXml, "w:b");
   const bold = boldFlag !== undefined ? boldFlag : Boolean(inherited?.bold);
   const italicFlag = isWordToggleEnabled(rXml, "w:i");
@@ -389,7 +390,7 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
     lineHeightPt: inherited.lineHeightPt,
     lineHeightRule: inherited?.lineHeightRule,
     lineHeightPct: inherited?.lineHeightPct,
-    letterSpacingPt,
+    letterSpacingPt: runLetterSpacingPt(rXml) ?? inherited.letterSpacingPt,
   };
 }
 
@@ -927,6 +928,8 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
     const rPr = block.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
     const pPr = block.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
     Object.assign(out, fonts.read(rPr));
+    const spacing = runLetterSpacingPt(rPr);
+    if (spacing !== undefined) out.letterSpacingPt = spacing;
     const kern = kerningThreshold(rPr);
     if (kern !== undefined) out.kerningMinPt = kern;
     const sz = rPr.match(/<w:sz\b[\s\S]*?>/)?.[0];

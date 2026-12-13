@@ -991,3 +991,40 @@ it("keeps the last two measured inline lines with the following paragraph", asyn
   expect(pages.map(p => p.elements.filter(e => e.type === "image").length)).toEqual([0, 1]);
   expect(pages[1].elements.at(-1)!.bounds.y).toBe(30 + 2 * 24 + 8);
 });
+
+it("inherits signed run spacing through defaults, paragraph and character styles including explicit zero", async () => {
+  const tracked = (twips: number) => '<w:spacing w:val="' + twips + '"/>';
+  const style = (type: string, name: string, props: string) =>
+    '<w:style w:type="' + type + '" w:styleId="' + name + '">' + props + '</w:style>';
+  const styles = '<w:docDefaults><w:rPrDefault><w:rPr>' + tracked(9) + '</w:rPr></w:rPrDefault></w:docDefaults>' +
+    style("paragraph", "Wide", '<w:pPr><w:spacing w:after="80"/></w:pPr><w:rPr>' + tracked(30) + '</w:rPr>') +
+    style("paragraph", "Child", '<w:basedOn w:val="Wide"/>') +
+    style("character", "Tight", '<w:rPr>' + tracked(-15) + '</w:rPr>') +
+    style("character", "Reset", '<w:basedOn w:val="Tight"/><w:rPr>' + tracked(0) + '</w:rPr>');
+  const run = (name: string, props = "") => '<w:r><w:rPr>' + props + '</w:rPr><w:t>' + name + '</w:t></w:r>';
+  const tight = '<w:rStyle w:val="Tight"/>';
+  const body = paragraph("Default") + '<w:p><w:pPr><w:pStyle w:val="Child"/></w:pPr>' +
+    run("P") + run("C", tight) + run("R", '<w:rStyle w:val="Reset"/>') +
+    run("D", tight + tracked(0)) + run("S", tight + tracked(17)) + '</w:p>';
+  const { pages } = await convert(body, styles);
+  expect(pages[0].elements.flatMap(e => e.textRuns!.map(r => r.letterSpacingPt))).toEqual([.45, 1.5, -.75, 0, 0, .85]);
+});
+
+it.each(["body", "cell"])("wraps inherited spacing like direct formatting in a %s", async place => {
+  const track = '<w:spacing w:val="60"/>';
+  const styles = '<w:style w:type="paragraph" w:styleId="Tracked"><w:rPr>' + track + '</w:rPr></w:style>';
+  const layout = async (direct: boolean) => {
+    const p = '<w:p><w:pPr>' + (direct ? "" : '<w:pStyle w:val="Tracked"/>') +
+      '<w:spacing w:line="400" w:lineRule="exact"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="24"/>' +
+      (direct ? track : "") + '</w:rPr><w:t>' + "i".repeat(70) + '</w:t></w:r></w:p>';
+    const content = place === "body" ? p : '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid>' +
+      '<w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+    const { pages } = await convert(content + paragraph("End"), styles);
+    const [first, next] = pages[0].elements;
+    const runs = first.tableData?.cells[0][0].textRuns ?? first.textRuns;
+    return [first.bounds.height, next.bounds.y, runs?.[0].letterSpacingPt];
+  };
+  const direct = await layout(true);
+  expect(direct[0]).toBeGreaterThanOrEqual(40);
+  expect(await layout(false)).toEqual(direct);
+});
