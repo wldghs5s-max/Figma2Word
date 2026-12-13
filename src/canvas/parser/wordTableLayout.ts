@@ -150,9 +150,8 @@ function sliceRow(table: WordTableSource, row: number, available: number, cursor
   let height = 0;
   let original = 0;
   for (const [i, cell] of table.cells[row].entries()) {
-    // Merged cells, non-top alignment and cantSplit need different positioning.
     const parts = table.splitParagraphs.get(cell);
-    if (cell.rowSpan || cell.verticalAlign !== "top" || !parts?.length) return;
+    if (cell.rowSpan || !parts?.length) return;
     if (!cursors && parts.some(p => p.heightPt > room + 1e-6 && !p.takeLines)) return;
     original = Math.max(original, cell.heightPt);
     let { paragraph, line } = cursors?.[i] ?? { paragraph: 0, line: 0 };
@@ -174,7 +173,12 @@ function sliceRow(table: WordTableSource, row: number, available: number, cursor
     }
     const copy = { ...cell, heightPt: used };
     if (!visible.length) blankContinuation(copy);
-    else Object.assign(copy, wordCellContent(visible));
+    else {
+      Object.assign(copy, wordCellContent(visible));
+      // As in a vertical merge, align the opening fragment normally. On
+      // subsequent pages resume the text directly below the top padding.
+      if (cursors) copy.verticalAlign = "top";
+    }
     cells.push(copy);
     next.push({ paragraph, line });
     more ||= paragraph < parts.length;

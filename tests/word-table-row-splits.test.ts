@@ -92,3 +92,43 @@ it("does not split around a paragraph that cannot fit even on its own", async ()
   expect(canvasDocument.pages[0].elements[0].bounds.height).toBe(470);
   expect(canvasDocument.diagnostics.warnings.some(s => s.includes("indivisible"))).toBe(true);
 });
+
+function aligned(content: string, align: "top" | "center" | "bottom") {
+  return '<w:tcPr><w:vAlign w:val="' + align + '"/></w:tcPr>' + content;
+}
+
+it.each(["center", "bottom"] as const)("keeps a short %s label on the first fragment of a tall row", async align => {
+  const rows = row(lines(46), aligned(paragraph("Label"), align)) + row(paragraph("Last"), paragraph("Cell"));
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {
+    const tables = canvasDocument.pages.map(p => p.elements[0].tableData!);
+    expect(tables.map(t => t.rowHeightsPt)).toEqual([[420], [420], [80, 20]]);
+    const labels = tables.map(t => t.cells[0][1]);
+    expect(labels[0].verticalAlign).toBe(align);
+    expect(labels.map(c => c.textRuns.map(r => r.text).join(""))).toEqual(["Label", "", ""]);
+    const xml = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    const labelCell = xml.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!.find(c => c.includes("Label"));
+    expect(labelCell).toContain('vertAlign="' + align.toUpperCase() + '"');
+    expect(xml.match(/Label/g)).toHaveLength(1);
+  }
+});
+
+it.each(["center", "bottom"] as const)("starts a %s cell at the top when its own text continues", async align => {
+  const tokens = labels(26, "B");
+  const content = paragraph(tokens.join("</w:t><w:br/><w:t>"));
+  const rows = row(aligned(lines(38), align), aligned(content, align));
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {
+    const tables = canvasDocument.pages.map(p => p.elements[0].tableData!);
+    expect(tables.map(t => t.rowHeightsPt)).toEqual([[420], [340]]);
+    expect(tables.map(t => t.cells[0].map(c => c.verticalAlign))).toEqual([[align, align], ["top", "top"]]);
+    expect(tables.map(t => t.cells[0][1].textRuns.map(r => r.text).join(""))).toEqual(
+      [tokens.slice(0, 21).join("\n"), tokens.slice(21).join("\n")]);
+    const xml = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/B\d+(?=<\/hp:t>)/g)).toEqual(tokens);
+  }
+});
+
+it("keeps an explicit no-split row intact even beside a centered label", async () => {
+  const { canvasDocument } = await convert(row(lines(26), aligned(paragraph("Label"), "center"), "<w:cantSplit/>"));
+  expect(canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData).map(e => e.bounds.height))).toEqual([520]);
+  expect(canvasDocument.diagnostics.warnings.some(s => s.includes("indivisible"))).toBe(true);
+});
