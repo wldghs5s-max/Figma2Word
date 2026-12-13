@@ -988,12 +988,14 @@ export class DocxCanvasRenderer {
       buffer = Math.max(2, Math.min(8, width * 0.025));
     }
 
-    if (flowParagraph && buffer > 0) {
-      // Spend only the spare paper on the expanding side(s) of the anchor.
-      // Never shrink the source paragraph, even for negative Word margins.
-      const right = pageWidthPt - x - width;
-      const room = elem.paragraphAlign === "right" ? x :
-        elem.paragraphAlign === "center" ? 2 * Math.min(x, right) : right;
+    if (buffer > 0 && (flowParagraph || (elem.type === "text" && elem.sourceNodeId))) {
+      // Restrict only the extra width. Preserve intentionally overhanging
+      // text and the alignment anchor even at a nested clipping boundary.
+      const clip = elem.clipBounds;
+      const left = x - (clip ? Math.max(0, clip.x) : 0);
+      const right = (clip ? Math.min(pageWidthPt, clip.x + clip.width) : pageWidthPt) - x - width;
+      const room = elem.paragraphAlign === "right" ? left :
+        elem.paragraphAlign === "center" ? 2 * Math.min(left, right) : right;
       buffer = Math.max(0, Math.min(buffer, room));
     }
     const effectiveWidth = width + buffer;

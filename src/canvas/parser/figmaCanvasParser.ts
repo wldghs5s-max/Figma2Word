@@ -1426,9 +1426,7 @@ export class FigmaCanvasParser {
                 }
               : undefined;
 
-          const rawTar =
-            (child.style as any)?.textAutoResize ||
-            (child as any).textAutoResize;
+          const rawTar = child.style?.textAutoResize || child.textAutoResize;
           const textAutoResize:
             | "NONE"
             | "HEIGHT"
@@ -1447,6 +1445,8 @@ export class FigmaCanvasParser {
             name: child.name,
             type: "text",
             bounds: { x: xPt, y: textYPt, width: wPt, height: textHPt },
+            // A label that fits now may need extra width for font substitution in Word.
+            clipBounds: activeClip,
             zIndex: currentZIndex++,
             rotation: (child as any).rotation,
             opacity: finalElemOpacity,

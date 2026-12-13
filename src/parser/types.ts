@@ -32,6 +32,7 @@ export interface FigmaTypeStyle {
   fontSize?: number;
   fontWeight?: number | string;
   textAlignHorizontal?: "LEFT" | "CENTER" | "RIGHT" | "JUSTIFIED";
+  textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";
   textAlignVertical?: "TOP" | "CENTER" | "BOTTOM";
   letterSpacing?: number;
   lineHeightPx?: number;
@@ -98,6 +99,7 @@ export interface FigmaNode {
 
   // Text attributes
   characters?: string;
+  textAutoResize?: FigmaTypeStyle["textAutoResize"];
   style?: FigmaTypeStyle;
   characterStyleOverrides?: number[];
   styleOverrideTable?: Record<string | number, FigmaTypeStyle>;

@@ -117,7 +117,7 @@ function extractCellLineIntent(
   if (textNodes.length > 1) return { singleLine: false };
 
   const t = textNodes[0];
-  const rawTar = (t.style as any)?.textAutoResize || (t as any).textAutoResize;
+  const rawTar = t.style?.textAutoResize || t.textAutoResize;
   const textAutoResize: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE" | undefined =
     rawTar === "NONE" ||
     rawTar === "HEIGHT" ||
