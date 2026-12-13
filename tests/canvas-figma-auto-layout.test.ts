@@ -48,6 +48,41 @@ it("positions nested text after centering the parent and respects fixed child co
   expect(mixed.map(b => b.y)).toEqual([6, 30]);
 });
 
+it.each([
+  ["CENTER", 0, [66, 90, 114]],
+  ["MAX", 8, [110, 142, 174]],
+  ["SPACE_BETWEEN", 8, [6, 90, 174]],
+] as const)("keeps the %s column aligned when the middle label has coordinates", (primaryAxisAlignItems, itemSpacing, expected) => {
+  const fixed = { ...labels[1], absoluteBoundingBox: { x: -42, y: 15 + expected[1], width: 216, height: 24 } };
+  const column = boxes({ layoutMode: "VERTICAL", primaryAxisAlignItems, itemSpacing,
+    children: [labels[0], fixed, labels[2]] });
+  expect(column.map(b => b.y)).toEqual(expected);
+});
+
+function centeredFrame(id: string, sizing: Partial<FigmaNode>): FigmaNode {
+  return { id, type: "FRAME", name: id, layoutMode: "VERTICAL", primaryAxisAlignItems: "CENTER", ...sizing,
+    children: [{ ...labels[0], id: id + "-text", characters: id }] };
+}
+
+it("divides vertical fill space independently above and below a fixed sibling", () => {
+  const fixed = { ...labels[1], absoluteBoundingBox: { x: -42, y: 125, width: 216, height: 24 } };
+  const column = boxes({ layoutMode: "VERTICAL", itemSpacing: 4, children: [
+    centeredFrame("One", { layoutSizingVertical: "FILL" }),
+    { ...labels[0], id: "hidden", visible: false },
+    centeredFrame("Two", { layoutGrow: 1 }), fixed,
+    centeredFrame("Three", { layoutSizingVertical: "FILL" }),
+  ] });
+  expect(column.map(b => [b.y, b.height])).toEqual([[6, 48], [58, 48], [110, 24], [138, 60]]);
+});
+
+it("reserves natural text and explicit frame heights before dividing the rest", () => {
+  const column = boxes({ layoutMode: "VERTICAL", itemSpacing: 3, children: [
+    labels[0], centeredFrame("Fixed", { size: { x: 216, y: 42 }, layoutSizingVertical: "FIXED" }),
+    centeredFrame("One", { layoutSizingVertical: "FILL" }), centeredFrame("Two", { layoutSizingVertical: "FILL" }),
+  ] });
+  expect(column.map(b => [b.y, b.height])).toEqual([[6, 24], [33, 42], [78, 58.5], [139.5, 58.5]]);
+});
+
 it.each([0, 8, 6.5])("fills each gap around a fixed sibling independently with %s px spacing", itemSpacing => {
   const fixed = { ...labels[1], absoluteBoundingBox: { x: 10, y: 21, width: 40, height: 192 } };
   const row = boxes({ layoutMode: "HORIZONTAL", primaryAxisAlignItems: "CENTER", itemSpacing,

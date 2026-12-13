@@ -78,6 +78,8 @@ export interface FigmaNode {
   effects?: any[];
 
   // Auto Layout attributes
+  layoutGrow?: number;
+  layoutSizingVertical?: "FIXED" | "HUG" | "FILL";
   layoutMode?: "NONE" | "HORIZONTAL" | "VERTICAL" | "GRID" | string;
   primaryAxisAlignItems?: "MIN" | "CENTER" | "MAX" | "SPACE_BETWEEN";
   counterAxisAlignItems?: "MIN" | "CENTER" | "MAX" | "BASELINE";

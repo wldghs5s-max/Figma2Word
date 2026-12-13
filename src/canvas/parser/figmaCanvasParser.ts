@@ -24,6 +24,7 @@ import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
 import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
+import { layoutAxis } from "./figmaAutoLayout.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
 function lineDimensions(width: number, height: number, rotation = 0) {
@@ -957,12 +958,8 @@ export class FigmaCanvasParser {
       }
       fillUntil(innerX + innerW);
     } else {
-      // Explicit positions anchor the column. Only translate an entirely
-      // inferred stack, and resolve descendants after its final placement.
-      const alignStack = layoutMode === "VERTICAL" && primaryAlign !== "MIN" &&
-        visChildren.every(child => !child.absoluteBoundingBox);
-      const distribute = alignStack && primaryAlign === "SPACE_BETWEEN";
-      const spacing = distribute ? 0 : gap;
+      const vertical = layoutMode === "VERTICAL";
+      const spacing = vertical && primaryAlign === "SPACE_BETWEEN" ? 0 : gap;
       const stack: { index: number; box: FigmaBoundingBox }[] = [];
       let cursorY = innerY;
       for (const [index, child] of children.entries()) {
@@ -1031,6 +1028,9 @@ export class FigmaCanvasParser {
             }
           }
 
+          if (vertical && child.layoutSizingVertical === "FIXED" && child.size &&
+              Number.isFinite(child.size.y) && child.size.y > 0) ch = child.size.y;
+
           let childX = innerX;
           if (counterAlign === "CENTER") {
             childX = innerX + Math.max(0, (innerW - cw) / 2);
@@ -1046,15 +1046,20 @@ export class FigmaCanvasParser {
           };
         }
         cursorY = Math.max(cursorY, cb.y + cb.height + spacing);
-        if (alignStack) stack.push({ index, box: cb });
+        if (vertical) stack.push({ index, box: cb });
         else place(index, cb);
       }
       if (stack.length) {
-        const free = Math.max(0, innerY + innerH - (cursorY - spacing));
-        const offset = primaryAlign === "CENTER" ? free / 2 : primaryAlign === "MAX" ? free : 0;
-        const step = distribute && stack.length > 1 ? free / (stack.length - 1) : 0;
+        const rows = layoutAxis(stack.map(({ index, box }) => {
+          const child = children[index];
+          return {
+            start: child.absoluteBoundingBox?.y, size: box.height,
+            fill: !child.absoluteBoundingBox && (child.layoutSizingVertical === "FILL" ||
+              (child.layoutSizingVertical === undefined && child.layoutGrow === 1)),
+          };
+        }), innerY, innerH, gap, primaryAlign);
         stack.forEach(({ index, box }, i) => {
-          place(index, { ...box, y: box.y + offset + i * step });
+          place(index, { ...box, y: rows[i].start, height: rows[i].size });
         });
       }
     }
