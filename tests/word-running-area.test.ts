@@ -763,3 +763,25 @@ it("does not start a tall row under an ordinary row with a single orphan line", 
   const items = await longRunningRow(lines, 60, 100, false, true);
   expect(items.map(row => row.length)).toEqual([0, 4, 4]);
 });
+
+it.each([
+  { bands: [2, 5, 2], first: 1, expected: [1, 5] },
+  { bands: [4, 2, 4], first: 3, expected: [4, 2] },
+  { bands: [4, 2, 5], first: 5, expected: [4, 1, 5] },
+  { bands: [4, 4, 2], first: 7, expected: [4, 4, 2] },
+  { bands: [2, 2, 5], first: 1, expected: [0, 1, 5] },
+  { bands: [4, 4, 2], first: 3, expected: [0, 4, 2] },
+])("fits keepNext under the following page's running area ($expected)", async ({ bands, first, expected }) => {
+  const refs = reference("headerFirst", "first") + reference("headerEven", "even") + reference("header") + "<w:titlePg/>";
+  const lines = Array.from({ length: expected.reduce((a, b) => a + b, 0) }, (_, i) => "Line" + i);
+  const content = lines.map((s, i) => i === first || i === first + 1
+    ? paragraph(s).replace("<w:pPr>", "<w:pPr><w:keepNext/>") : paragraph(s)).join("");
+  const prior = expected[0] ? "" : paragraph("Prior", 20 * (bands[0] + 1));
+  const table = "<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>" + paragraph("Head") +
+    "</w:tc></w:tr><w:tr><w:tc>" + content + "</w:tc></w:tr></w:tbl>";
+  const [headerFirst, headerEven, header] = bands.map(n => paragraph("Band", 150 - 20 * n));
+  const { pages, xml } = await convert(prior + table + section(refs), { headerFirst, headerEven, header }, true);
+  expect(xml.match(/Line\d+/g)).toEqual(lines);
+  const rows = pages.map(page => bodyOf(page).flatMap(e => e.tableData?.rowHeightsPt ?? []));
+  expect(rows).toEqual(expected.map(n => n ? [20, 20 * n] : []));
+});

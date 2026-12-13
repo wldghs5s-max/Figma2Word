@@ -2407,7 +2407,8 @@ export class DocxCanvasParser {
           const space = bodyArea().bottom - flowCursorY;
           return Math.abs(space - minimum) < 1e-6 ? minimum : space;
         };
-        for (const part of wordTableFragments(table, remaining, next => next ? nextHeight() : bodyArea().height)) {
+        const tableHeight = (offset: number) => offset ? areaFor(continuation(pageStart, offset)).height : bodyArea().height;
+        for (const part of wordTableFragments(table, remaining, tableHeight)) {
           if (part.newPage && pageOccupied()) flushPage();
           if (part.extent > bodyArea().height + 1e-6) {
             warnings.push(`Table ${bIdx}, rows ${part.start + 1}–${part.end} exceed the page height as an indivisible row group.`);
@@ -3845,6 +3846,7 @@ export class DocxCanvasParser {
   ) {
     const parts: MeasuredCellParagraph[] = [];
     let previous: PartialParagraphStyle | undefined;
+    let kept: MeasuredCellParagraph | undefined;
 
     for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
       const pXml = tcParaXmls[pIdx];
@@ -4016,6 +4018,10 @@ export class DocxCanvasParser {
           return fragment;
         });
       }
+      // Attach the measured total to the first paragraph only. The final
+      // paragraph contributes its height even though it releases the chain.
+      if (kept) kept.keepHeightPt = (kept.keepHeightPt ?? kept.heightPt) + part.heightPt;
+      kept = pStyle.keepNext ? kept ?? part : undefined;
       parts.push(part);
     }
     return { content: wordCellContent(parts), height: parts.reduce((sum, p) => sum + p.heightPt, 0), parts };

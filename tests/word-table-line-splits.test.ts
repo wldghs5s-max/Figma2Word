@@ -150,3 +150,30 @@ it("does not leave a lone first line below preceding paragraphs when widow contr
     expect(words).toEqual([[], lines.slice(0, 6), lines.slice(6)]);
   }
 });
+
+it.each([
+  { first: 5, length: 2, expected: [5, 5] },
+  { first: 4, length: 3, expected: [4, 6] },
+  { first: 3, length: 3, expected: [6, 4] },
+  { first: 1, length: 8, expected: [6, 4] },
+])("respects a keepNext group starting at paragraph $first with $length paragraphs", async ({ first, length, expected }) => {
+  const items = labels(10);
+  const content = items.map((s, i) => paragraph(run(s), i >= first && i < first + length - 1 ?
+    "<w:keepNext/>" : '<w:keepNext w:val="0"/>')).join("");
+  for (const { cells, words } of await bothPaths(content)) {
+    expect(words.map(row => row.length)).toEqual(expected);
+    expect(words.flat()).toEqual(items);
+    expect(cells.map(c => c.paragraphLayouts?.length)).toEqual(expected);
+  }
+});
+
+it.each([0, 1])("counts the collapsed space inside a kept cell group at +%i twip", async delta => {
+  const items = labels(8);
+  const content = items.map((s, i) => paragraph(run(s), i === 4 ? "<w:keepNext/>" : "",
+    i === 5 ? 10 + delta / 20 : 0, i === 4 ? 7 : 0)).join("");
+  for (const { cells, words } of await bothPaths(content)) {
+    expect(words.map(row => row.length)).toEqual(delta ? [4, 4] : [6, 2]);
+    expect(words.flat()).toEqual(items);
+    expect(cells[delta].paragraphLayouts?.[delta ? 1 : 5].spaceBeforePt).toBeCloseTo(10 + delta / 20);
+  }
+});
