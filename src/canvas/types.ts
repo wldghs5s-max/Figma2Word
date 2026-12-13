@@ -220,6 +220,8 @@ export interface CanvasTextRun {
   listTabWidthPt?: number;
   /** Explicit left tab position relative to the start of following lines, in points. */
   tabStopPt?: number;
+  /** Distance from Word's default tab ruler to the following line's start. */
+  wordTabLeftPt?: number;
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'

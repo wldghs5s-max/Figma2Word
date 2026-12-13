@@ -996,7 +996,18 @@ export class DocxCanvasRenderer {
         elem.paragraphAlign === "center" ? 2 * Math.min(left, right) : right;
       buffer = Math.max(0, Math.min(buffer, room));
     }
-    const effectiveWidth = width + buffer;
+    // Body layout absorbs the left indent into the box. Restore it inside
+    // the paragraph so the default Word grid still starts at the margin.
+    // Reimported boxes and table cells already have a paragraph inset.
+    let boxIndent = elem.paragraphIndent;
+    const tabLeft = !isTableCell && elem.type === "text"
+      ? elem.textRuns?.find(r => r.listTabWidthPt && r.wordTabLeftPt)?.wordTabLeftPt : undefined;
+    const restore = tabLeft && !boxIndent?.leftPt && tabLeft <= x ? tabLeft : 0;
+    if (restore) {
+      boxIndent = { leftPt: restore, rightPt: boxIndent?.rightPt ?? 0, firstLinePt: boxIndent?.firstLinePt ?? 0 };
+      adjustedX -= restore;
+    }
+    const effectiveWidth = width + buffer + restore;
     if (buffer > 0) {
       if (elem.paragraphAlign === "center") {
         adjustedX -= buffer / 2;
@@ -1644,7 +1655,7 @@ export class DocxCanvasRenderer {
         const wordWrapXml = isSingleLine || elem.unfittedWordWrap === false || layout?.breakHangulWords || elem.breakHangulWords
           ? '<w:wordWrap w:val="0"/>\n              ' : "";
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
-        const indent = paragraphIndentXml(layout?.paragraphIndent ?? elem.paragraphIndent, runs);
+        const indent = paragraphIndentXml(layout?.paragraphIndent ?? boxIndent, runs);
         const endMark = paragraphMarkXml(runs) || (layout?.fontSizePt ? `<w:rPr><w:sz w:val="${Math.round(layout.fontSizePt * 2)}"/></w:rPr>` : "");
         return `<w:p>
             <w:pPr>

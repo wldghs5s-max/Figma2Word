@@ -2247,22 +2247,24 @@ export class DocxCanvasParser {
       const pXml = parasToProcess[pIdx];
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap);
       if (wordBoxWrap && !savedParagraph) unfittedWordWrap = pStyle.wordWrap ?? true;
-      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, width, relsMap);
+      const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
+      const indent = wordIndent(pStyle, undefined, innerWidth);
+      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet,
+        wordTextBox(0, innerWidth, indent).followingWidth, relsMap);
       finishShapeParagraph(pXml, pRuns, pStyle, styleSheet, pIdx === parasToProcess.length - 1);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
       // A real paragraph indent survives even if the box was resized and
       // the measured height can no longer establish the first baseline.
       if (parasToProcess.length === 1 && (pRuns.some(r => r.listTabWidthPt) || (wordBoxWrap && /<w:ind\b/.test(pXml)))) {
-        paragraphIndent = wordIndent(pStyle, undefined, width);
+        paragraphIndent = indent;
       }
       const plainLineBox = plainBox && (pStyle.lineHeightRule === "exact" || pStyle.lineHeightRule === "auto" ||
         (wordBoxWrap && pStyle.lineHeightRule === "atLeast"));
       if (parasToProcess.length === 1 && (hasPicture || plainLineBox)) {
         // Restore leading on plain text boxes only if their height matches
         // the measured paragraph. Keep arbitrary shape geometry intact.
-        const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
-        const layout = measurePictureParagraph(pRuns, pStyle, innerWidth, wordIndent(pStyle, undefined, innerWidth), "flow");
+        const layout = measurePictureParagraph(pRuns, pStyle, innerWidth, indent, "flow");
         if (hasPicture || Math.abs(layout.height - height) < 0.05) {
           paragraphIndent = layout.paragraphIndent;
           // Word export uses wordWrap=0 for fitted one-line shapes too.
