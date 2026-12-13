@@ -1681,6 +1681,53 @@ function fixedGridWidths(grid: NonNullable<ReturnType<typeof wordTableGrid>>) {
   if (widths.every(w => w > 0)) return widths;
 }
 
+type WordGridCell = NonNullable<ReturnType<typeof wordTableGrid>>["rows"][number]["cells"][number];
+type LogicalWordCell = WordGridCell & { continuations?: WordGridCell[] };
+
+function emptyMergeContinuation(cell: WordGridCell) {
+  // Only drop a single empty paragraph. Spaces in text nodes, fields, breaks,
+  // nested tables, drawings and unknown markup may all carry visible content.
+  const body = cell.xml.replace(cell.tcPr, "");
+  if (/<w:(?:numPr|sectPr|framePr)\b|<w:t\b(?![^>]*\/>)[^>]*>[^<]/.test(body)) return false;
+  if (body.match(/<w:p\b/g)?.length !== 1) return false;
+  return !body.replace(/<w:(pPr|rPr)\b(?:[^>]*?\/>|[^>]*>[\s\S]*?<\/w:\1>)/g, "")
+    .replace(/<\/?w:(?:tc|p|r|t)\b[^>]*>/g, "").trim();
+}
+
+/** Legacy hMerge uses separate physical cells, each with its own preferred
+ * width. Combine them only for style resolution and content layout, after
+ * fixedGridWidths has seen every original track. */
+function logicalWordCells(cells: WordGridCell[]): LogicalWordCell[] {
+  if (!cells.some(c => c.tcPr.includes("<w:hMerge"))) return cells;
+  const merge = (cell: WordGridCell, tag: RegExp) => {
+    const element = cell.tcPr.split(/<w:tcPrChange\b/, 1)[0].match(tag)?.[0];
+    return element ? parseXmlAttributes(element)["w:val"] ?? "continue" : undefined;
+  };
+  const horizontal = cells.map(cell => merge(cell, /<w:hMerge\b[^>]*>/));
+  const vertical = (cell: WordGridCell) => merge(cell, /<w:vMerge\b[^>]*>/);
+  const result: LogicalWordCell[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    const first = cells[i];
+    if (horizontal[i] === "restart" && horizontal[i + 1] === "continue") {
+      const v = vertical(first);
+      let valid = first.span === 1 && (v === undefined || v === "restart" ||
+        (v === "continue" && emptyMergeContinuation(first)));
+      let end = i;
+      while (horizontal[end + 1] === "continue") {
+        const next = cells[++end];
+        valid = valid && next.span === 1 && vertical(next) === v && emptyMergeContinuation(next);
+      }
+      if (valid) {
+        result.push({ ...first, span: end - i + 1, continuations: cells.slice(i + 1, end + 1) });
+        i = end;
+        continue;
+      }
+    }
+    result.push(first);
+  }
+  return result;
+}
+
 /** Resolve each table independently before text boxes and nested tables
  * are flattened. Offsets refer to the story after tracked deletions. */
 function wordCellVisibility(xml: string, styles: WordStyleSheet) {
@@ -1699,7 +1746,7 @@ function wordCellVisibility(xml: string, styles: WordStyleSheet) {
     const styleAt = styles.tables.forTable(grid.tblPrXml, grid.rows.length, grid.colCount);
     for (const [r, row] of grid.rows.entries()) {
       let col = row.before;
-      for (const cell of row.cells) {
+      for (const cell of logicalWordCells(row.cells)) {
         const hidden = styleAt(r, col, cell.span).vanish;
         if (hidden !== undefined) cells.set(start + cell.start, hidden);
         col += cell.span;
@@ -3929,9 +3976,13 @@ export class DocxCanvasParser {
       let rowHeight = explicitRowHPt;
       const vertical = { top: 0, bottom: 0 };
 
-      for (const {xml: tcXml, tcPr: tcPrXml, span: colSpan} of row.cells) {
+      for (const { xml: tcXml, tcPr: tcPrXml, span: colSpan, continuations } of logicalWordCells(row.cells)) {
         const inherited = cellStyleAt(r, colCursor, colSpan);
         const edges = borders.forCell(r, colCursor, colSpan, inherited, readWordBorders(tcPrXml, "tcBorders", styleSheet.theme));
+        if (continuations) {
+          const last = readWordBorders(continuations.at(-1)!.tcPr, "tcBorders", styleSheet.theme);
+          edges.right = borders.forCell(r, colCursor, colSpan, inherited, last).right;
+        }
         const vMergeMatch = tcPrXml.match(/<w:vMerge\b([^>]*)\/?>/);
         const vMergeVal = vMergeMatch ? parseXmlAttributes(`<w:vMerge ${vMergeMatch[1]}>`)["w:val"] : undefined;
         const isVMergeContinue = Boolean(vMergeMatch && vMergeVal !== "restart");
@@ -3940,7 +3991,19 @@ export class DocxCanvasParser {
         // a row, including the otherwise empty cells of a vertical merge.
         const insets = { left: 5.4, right: 5.4, top: 0, bottom: 0 };
         for (const rule of inherited.marginRules ?? []) Object.assign(insets, rtl ? rule.rtl : rule.ltr);
-        Object.assign(insets, tableMargins, rowMargins, wordCellMargins(tcPrXml, "tcMar", rtl));
+        Object.assign(insets, tableMargins, rowMargins);
+        const local = wordCellMargins(tcPrXml, "tcMar", rtl);
+        if (continuations) {
+          // Inner left/right margins disappear at the join. Each physical
+          // cell can still contribute to the row's vertical margins.
+          for (const cell of continuations) {
+            const margin = wordCellMargins(cell.tcPr, "tcMar", rtl);
+            vertical.top = Math.max(vertical.top, margin.top ?? insets.top);
+            vertical.bottom = Math.max(vertical.bottom, margin.bottom ?? insets.bottom);
+            local.right = margin.right ?? insets.right;
+          }
+        }
+        Object.assign(insets, local);
         vertical.top = Math.max(vertical.top, insets.top);
         vertical.bottom = Math.max(vertical.bottom, insets.bottom);
 

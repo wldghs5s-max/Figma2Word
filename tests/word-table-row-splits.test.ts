@@ -506,3 +506,86 @@ it("leaves conflicting, non-absolute, historical and auto-layout widths out of f
     expect(doc.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt).toEqual([50, 100, 150]);
   }
 });
+
+function horizontalCell(width: number, merge: string, text = "", props = "") {
+  const marker = merge ? '<w:hMerge w:val="' + merge + '"/>' : "<w:hMerge/>";
+  return sizedCell(width, text).replace("</w:tcPr>", marker + props + "</w:tcPr>");
+}
+
+it.each([true, false])("wraps a legacy horizontal merge as one cell before paginating (grid %s)", async explicit => {
+  const widths = [900, 1120, 2070, 1320];
+  const body = Array.from({ length: 9 }, (_, i) => {
+    const text = i ? "한글 표 가로로 묶인 셀의 줄바꿈 검사와 폭 기준 값" : "H";
+    return "<w:tr><w:trPr><w:cantSplit/>" + (i ? "" : "<w:tblHeader/>") + "</w:trPr>" +
+      sizedCell(900, "R" + i) + horizontalCell(1120, "restart", text) + horizontalCell(2070, i % 2 ? "" : "continue") +
+      sizedCell(1320, "C" + i) + "</w:tr>";
+  }).join("");
+  const result = await measuredGrid(explicit ? widths : [], body);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  for (const route of [result, await new CanvasPipeline().convertDocxToHwpx(docx)]) {
+    expect(route.canvasDocument.pages).toHaveLength(2);
+    const second = route.canvasDocument.pages[1].elements.find(e => e.tableData)!.tableData!;
+    expect(second.cells.map(row => row[0].textRuns[0].text)).toEqual(["R0", "R6", "R7", "R8"]);
+    expect(second.rowHeightsPt).toEqual([12, 24, 24, 24]);
+    expect(second.cells[1].map(c => [c.col, c.colSpan ?? 1, c.widthPt])).toEqual([[0, 1, 45], [1, 2, 159.5], [3, 1, 66]]);
+    const hwpx = await JSZip.loadAsync(route.hwpxBuffer!);
+    const xml = await hwpx.file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/<hp:cellSpan colSpan="2" rowSpan="1"/g)).toHaveLength(10);
+  }
+});
+
+it("joins horizontal and vertical continuations while keeping the outside rules and omitted column", async () => {
+  const start = '<w:tcBorders><w:left w:val="dashed" w:color="965214" w:sz="8"/></w:tcBorders>';
+  const end = '<w:tcBorders><w:right w:val="dotted" w:color="2389AD" w:sz="10"/></w:tcBorders>';
+  const rows = [0, 1].map(i => {
+    const v = i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>';
+    return '<w:tr><w:trPr><w:gridBefore w:val="1"/><w:trHeight w:hRule="exact" w:val="600"/></w:trPr>' +
+      horizontalCell(1000, "restart", i ? "" : "Group", v + start) + horizontalCell(1500, "", "", v) +
+      horizontalCell(2000, "continue", "", v + end) + "</w:tr>";
+  });
+  const direct = await measuredGrid([750, 1000, 1500, 2000], rows.join(""));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  for (const result of [direct, await new CanvasPipeline().convertDocxToHwpx(docx)]) {
+    const table = result.canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+    expect(table.cells.flat()).toHaveLength(1);
+    const cell = table.cells[0][0];
+    expect(cell).toMatchObject({ col: 1, colSpan: 3, rowSpan: 2, widthPt: 225 });
+    expect(cell.borders?.left).toMatchObject({ style: "DASH", color: "#965214" });
+    expect(cell.borders?.right).toMatchObject({ style: "DOT", color: "#2389AD" });
+  }
+});
+
+it("keeps an entire legacy merge chain separate if a continuation is unsafe to discard", async () => {
+  const first = horizontalCell(1000, "restart", "Anchor");
+  const blank = horizontalCell(1200, "");
+  for (const last of [
+    horizontalCell(1400, "continue", "Keep"),
+    horizontalCell(1400, "continue", " "),
+    blank.replace("<w:t></w:t>", "<w:tab/>"),
+    blank.replace("<w:t></w:t>", "<w:drawing/>"),
+    blank.replace("<w:t></w:t>", '<w:fldChar w:fldCharType="begin"/><w:instrText> PAGE </w:instrText>' +
+      '<w:fldChar w:fldCharType="separate"/><w:fldChar w:fldCharType="end"/>'),
+    blank.replace("<w:hMerge/>", '<w:hMerge/><w:vMerge w:val="restart"/>'),
+  ]) {
+    const result = await measuredGrid([1000, 1200, 1400], "<w:tr>" + first + blank + last + "</w:tr>");
+    const cells = result.canvasDocument.pages[0].elements[0].tableData!.cells[0];
+    expect(cells.map(c => c.col), last).toEqual([0, 1, 2]);
+    if (last.includes("Keep")) expect(cells[2].textRuns[0].text).toBe("Keep");
+  }
+});
+
+it("preserves the outer margins and maximum vertical insets of a legacy horizontal merge", async () => {
+  const start = '<w:tcMar><w:left w:w="80"/><w:right w:w="720"/></w:tcMar>';
+  const center = '<w:tcMar><w:top w:w="120"/><w:right w:w="480"/></w:tcMar>';
+  const end = '<w:tcMar><w:bottom w:w="60"/><w:right w:w="160"/></w:tcMar>';
+  const legacy = horizontalCell(1000, "restart", "Label", start) +
+    horizontalCell(1200, "continue", "", center) + horizontalCell(1400, "", "", end);
+  const merged = sizedCell(3600, "Label", 3).replace("</w:tcPr>", '<w:tcMar><w:left w:w="80"/>' +
+    '<w:top w:w="120"/><w:bottom w:w="60"/><w:right w:w="160"/></w:tcMar></w:tcPr>');
+  for (const cell of [merged, legacy]) {
+    const result = await measuredGrid([1000, 1200, 1400], "<w:tr>" + cell + "</w:tr>");
+    const table = result.canvasDocument.pages[0].elements[0].tableData!;
+    expect(table.rowHeightsPt).toEqual([21]);
+    expect(table.cells[0][0].innerPaddingPt).toMatchObject({ left: 4, top: 6, bottom: 3, right: 8 });
+  }
+});

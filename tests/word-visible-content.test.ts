@@ -297,3 +297,20 @@ it("keeps the visible run after a deletion marker in paragraph properties", asyn
   const content = '<w:moveFromRangeStart w:id="4"/>' + text("Live") + '<w:moveFromRangeEnd w:id="4"/>';
   expect((await read(paragraph(content, marker) + paragraph(text("Next")))).text).toBe("LiveNext");
 });
+
+it.each(["body", "running"])("applies last-column visibility to a legacy merge in the %s story", async where => {
+  const custom = styles.replace("</w:styles>", '<w:style w:type="table" w:styleId="Grid">' +
+    '<w:tblStylePr w:type="lastCol"><w:rPr><w:vanish/></w:rPr></w:tblStylePr></w:style></w:styles>');
+  const sample = (legacy: boolean) => {
+    const label = paragraph(text("Discard") + text("Keep", '<w:vanish w:val="0"/>'));
+    const grid = '<w:tbl><w:tblPr><w:tblStyle w:val="Grid"/><w:tblLook w:lastColumn="1"/></w:tblPr>' +
+      '<w:tblGrid><w:gridCol w:w="1800"/><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:tcPr>' +
+      (legacy ? '<w:hMerge w:val="restart"/>' : '<w:gridSpan w:val="2"/>') + '</w:tcPr>' + label + '</w:tc>' +
+      (legacy ? '<w:tc><w:tcPr><w:hMerge/></w:tcPr><w:p/></w:tc>' : "") + "</w:tr></w:tbl>";
+    return read((where === "body" ? grid : "") + paragraph(text("End")), where === "running" ? grid : "", custom);
+  };
+  const control = await sample(false);
+  expect(control.text).toContain("Keep");
+  expect(control.text).not.toContain("Discard");
+  expect(await sample(true)).toEqual(control);
+});
