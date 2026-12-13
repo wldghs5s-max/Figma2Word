@@ -4,7 +4,7 @@ import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
-import { inlineParagraphs, textFontSize } from "./inlineParagraphs.js";
+import { inlineParagraphs, renderPageRuns, textFontSize } from "./inlineParagraphs.js";
 import {
   CanvasDocument,
   CanvasPage,
@@ -755,7 +755,7 @@ export class DocxCanvasRenderer {
       // 2. Render all page elements
       let eIdx = 0;
       const shapeId = pageShapeIds(pIdx, page.elements.length);
-      for (const elem of inlineParagraphs(page.elements)) {
+      const elements = renderPageRuns(page.elements, elem => {
         const elemXml = this.renderElement(
           shapeId,
           eIdx++,
@@ -765,10 +765,8 @@ export class DocxCanvasRenderer {
           nextDrawingId,
           doc.resources
         );
-        if (elemXml) {
-          runsXml.push(elemXml);
-        }
-      }
+        return elemXml ? [elemXml] : [];
+      });
 
       const curWidthTwips = ptToTwip(Math.min(1584, pageWidthPt));
       const curHeightTwips = ptToTwip(Math.min(1584, pageHeightPt));
@@ -804,7 +802,7 @@ export class DocxCanvasRenderer {
 
       pageParagraphs.push(`<w:p>
   ${pPrXml}
-  ${runsXml.join("\n  ")}
+  ${runsXml.concat(elements).join("\n  ")}
 </w:p>`);
     }
 
@@ -937,7 +935,7 @@ export class DocxCanvasRenderer {
     // A finished Word column still needs an editable, fixed-size textbox on
     // the next sheet. Its inset and vertical anchor belong to the empty cell.
     const blankWordCell = isTableCell && !layouts?.length && elem.textRuns?.length === 0 &&
-      !!elem.innerPaddingPt && wordTableId.test(elem.id.replace(/_c_\d+_\d+$/, ""));
+      !!elem.innerPaddingPt && (!!elem.wordStory || wordTableId.test(elem.id.replace(/_c_\d+_\d+$/, "")));
     const hasText = !!elem.textRuns?.length || !!layouts?.length || blankWordCell;
     const inline = !!elem.inlineRow || !!elem.textRuns?.some(run => run.inlinePicture);
     const flowParagraph = !inline && elem.type === "text" && !elem.sourceNodeId &&
@@ -1043,7 +1041,7 @@ export class DocxCanvasRenderer {
       }
 
       const occupied: boolean[][] = Array.from({ length: rowCount }, () => Array(colCount).fill(false));
-      const grid = td.headerRowCount !== undefined && wordTableId.test(elem.id)
+      const grid = td.headerRowCount !== undefined && (elem.wordStory || wordTableId.test(elem.id))
         ? tableGridSuffix(td.cells, rowYOffsets, colXOffsets) : "";
       const renderedCells: string[] = [];
       const separateBorders = td.cells.some(row => row.some(needsBorderLines));
@@ -1098,6 +1096,7 @@ export class DocxCanvasRenderer {
           const borders = separateBorders ? cell.borders : undefined;
           const cellElem: CanvasElement = {
             id: `${elem.id}_c_${r}_${c}`,
+            wordStory: elem.wordStory,
             name: `${elem.name || "Table"}_Cell_${r}_${c}`,
             type: "card",
             bounds: { x: cellX, y: cellY, width: cellW, height: cellH },

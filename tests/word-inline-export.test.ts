@@ -46,8 +46,10 @@ it("keeps a shared paragraph for text and pictures through both exports, includi
   const { via, word, section } = await roundtrip(await makeInlineAlignmentReport());
   const boxes = word.match(/<w:txbxContent>[\s\S]*?<\/w:txbxContent>/g)!;
   expect(boxes).toHaveLength(11);
-  expect(boxes.map(b => b.match(/<wp:inline\b/g)?.length)).toEqual([2, 2, 2, 2, 2, 2, 3, 1, 1, 2, 2]);
-  expect(boxes[0]).toMatch(/Invoice [\s\S]*?<wp:inline\b[\s\S]*? Status [\s\S]*?<wp:inline\b[\s\S]*? End/);
+  expect(boxes.map(b => b.match(/<wp:inline\b/g)?.length)).toEqual([2, 2, 2, 2, 2, 2, 2, 3, 1, 1, 2]);
+  expect(boxes[0]).toMatch(/<wp:inline\b[\s\S]*? Header [\s\S]*?<wp:inline\b/);
+  expect(boxes[1]).toMatch(/Invoice [\s\S]*?<wp:inline\b[\s\S]*? Status [\s\S]*?<wp:inline\b[\s\S]*? End/);
+  expect(boxes[10]).toMatch(/Footer [\s\S]*?<wp:inline\b[\s\S]*? Rev\.[\s\S]*?<wp:inline\b/);
   expect(word).not.toContain("<v:imagedata");
   expect(new Set([...word.matchAll(/<wp:docPr id="(\d+)"/g)].map(m => m[1])).size).toBe(21);
   const elements = [...via.pages[0].elements].sort((a, b) => a.bounds.y - b.bounds.y);

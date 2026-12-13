@@ -76,6 +76,14 @@ function parsePt(valStr?: string): number {
 }
 
 const cellIdPattern = /^(.+)_c_(\d+)_(\d+)$/;
+
+function runningStory(id: string | undefined, page: number): CanvasElement["wordStory"] {
+  const match = id?.match(/^(header|footer)_(\d+)_(\d+)$/);
+  if (!match || Number(match[2]) !== page) return;
+  const index = Number(match[3]);
+  if (Number.isSafeInteger(index)) return { kind: match[1] === "header" ? "header" : "footer", index };
+}
+
 type WordCellContent = Pick<CanvasTableCell, "textRuns" | "paragraphs" | "paragraphLayouts" | "align" | "firstLineLeadingPt">;
 type VmlElement = CanvasElement & {
   cellContent?: WordCellContent;
@@ -1851,13 +1859,17 @@ export class DocxCanvasParser {
     // Word keeps the exported shape id and alt text but drops o:title on save.
     // A cell-like suffix alone isn't enough to promote an isolated label.
     const savedRect = tag === "rect" && !!attrs["o:spid"];
-    const cellAddress = tag === "rect" && altText?.match(cellIdPattern);
+    const cellAddress = tag === "rect" ? altText?.match(cellIdPattern) : undefined;
     const cellShape = cellAddress
       ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+)(?:_grid_(.*))?)?$/) : undefined;
     const savedCell = savedRect && cellShape && cellAddress;
+    const exportedShapeId = /^s_\d+_\d+$/.test(attrs.id ?? "");
+    // Use the story position in alt only for exported shapes, including
+    // Word's saved form with o:spid in place of the title.
+    const wordStory = (cellShape || exportedShapeId) && (titleText || attrs["o:spid"])
+      ? runningStory(cellAddress?.[1] ?? altText, pageIdx) : undefined;
     // Word omits single spacing in both the paragraph and document defaults
     // on save. Restore native flow defaults only for our exported text.
-    const exportedShapeId = /^s_\d+_\d+$/.test(attrs.id ?? "");
     const savedExport = savedRect && exportedShapeId;
     const paragraphTitle = wordParagraphTitle(altText);
     const inlineLabel = paragraphTitle !== undefined && paragraphTitle === altText;
@@ -1892,6 +1904,7 @@ export class DocxCanvasParser {
 
       return {
         id: elementId,
+        wordStory,
         name: elementName || "Line",
         type: "line",
         gridBorder: gridLine ? readGridBorder(shapeXml, strokeColor!, strokeWidth) : undefined,
@@ -1922,7 +1935,7 @@ export class DocxCanvasParser {
     // A uniform Word grid uses the rectangle's own outline instead of
     // separate lines. Read the current VML, including edits made in Word.
     // Older exports have no header marker. Leave generic canvas cells alone.
-    const wordCell = cellShape && cellAddress && wordTableId.test(cellAddress[1]) &&
+    const wordCell = cellShape && cellAddress && (wordStory || wordTableId.test(cellAddress[1])) &&
       (savedRect || cellShape[2] !== undefined || /_Cell_\d+_\d+$/.test(titleText ?? ""));
     const cellInfo: Pick<VmlElement, "tableHeaderRows" | "tableGrid" | "cellOutline"> = {};
     if (cellShape?.[2] !== undefined) cellInfo.tableHeaderRows = Number(cellShape[2]);
@@ -2044,6 +2057,7 @@ export class DocxCanvasParser {
 
         return {
           id: elementId,
+          wordStory,
           name: elementName || imgAttrs["o:title"] || "image",
           type: "image",
           bounds: { x, y, width, height },
@@ -2106,7 +2120,7 @@ export class DocxCanvasParser {
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
       const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap);
       return {
-        id: elementId, name: elementName, type: "text", bounds: { x, y, width, height }, zIndex,
+        id: elementId, wordStory, name: elementName, type: "text", bounds: { x, y, width, height }, zIndex,
         rotation, style, innerPaddingPt, verticalAlign, textRuns: content.textRuns,
         paragraphAlign: content.align, cellContent: content, ...cellInfo,
       };
@@ -2231,6 +2245,7 @@ export class DocxCanvasParser {
 
     return {
       id: elementId,
+      wordStory,
       name: elementName,
       ...cellInfo,
       type,
@@ -2515,6 +2530,7 @@ export class DocxCanvasParser {
     const offset = kind === "header" ? running.headerPt : size.height - running.footerPt - height;
     for (const [index, element] of elements.entries()) {
       element.id = kind + "_" + pageNumber + "_" + index;
+      element.wordStory = { kind, index };
       if (!fixed.has(element)) element.bounds.y += offset;
     }
     const inset = kind === "header" ? running.headerPt : running.footerPt;
@@ -3101,6 +3117,7 @@ export class DocxCanvasParser {
 
       tableElements.push({
         id: tableId,
+        wordStory: marker?.wordStory,
         name: fallbackName,
         type: "table",
         bounds: {

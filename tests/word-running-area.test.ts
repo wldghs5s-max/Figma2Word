@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import type { CanvasPage } from "../src/canvas/types.js";
 
 function paragraph(text: string, height = 20) {
@@ -32,7 +33,7 @@ async function convert(body: string, stories: Record<string, string>, evenOdd = 
   zip.file("word/_rels/document.xml.rels", "<Relationships>" + links.join("") + "</Relationships>");
   const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
   const out = await JSZip.loadAsync(result.hwpxBuffer!);
-  return { pages: result.canvasDocument.pages, xml: await out.file("Contents/section0.xml")!.async("string") };
+  return { doc: result.canvasDocument, pages: result.canvasDocument.pages, xml: await out.file("Contents/section0.xml")!.async("string") };
 }
 
 function bodyOf(page: CanvasPage) {
@@ -168,4 +169,101 @@ it.each([false, true])("reconsiders a merged group on the destination sheet, inc
   expect(tables.map(t => t.bounds.height)).toEqual(framed ? [42, 21] : [40, 20]);
   expect(xml.match(/Line\d/g)).toEqual(labels);
   expect(xml.match(/Side\d/g)).toEqual(["Side1", "Side2", "Side3"]);
+});
+
+function labels(xml: string) {
+  return [...xml.matchAll(/<(?:w|hp):t\b[^>]*>([^<]+)</g)].map(m => m[1]);
+}
+
+it.each(["direct", "docx", "via"])("emits the header, body and footer in reading order in %s XML", async route => {
+  const lines = Array.from({ length: 11 }, (_, i) => "Line" + i);
+  const grid = (word: string) => '<w:tbl><w:tblGrid><w:gridCol w:w="2200"/></w:tblGrid>' +
+    '<w:tr><w:tc>' + paragraph(word, 9) + '</w:tc></w:tr></w:tbl>';
+  const { doc, xml } = await convert(paragraph("Body") + section(both), {
+    header: lines.map(line => paragraph(line, 7)).join("") + grid("HeadCell") + paragraph("Last", 7),
+    footer: paragraph("Note", 10) + grid("FootCell") + paragraph("End", 10),
+  });
+  const expected = [...lines, "HeadCell", "Last", "Body", "Note", "FootCell", "End"];
+  if (route === "direct") return expect(labels(xml)).toEqual(expected);
+  const order = () => doc.pages[0].elements.map(e => [e.id, e.zIndex]);
+  const original = order();
+  const file = await new DocxCanvasRenderer().renderToBuffer(doc);
+  expect(order()).toEqual(original);
+  if (route === "docx") {
+    const word = await (await JSZip.loadAsync(file)).file("word/document.xml")!.async("string");
+    expect(labels(word)).toEqual(expected);
+  } else {
+    const result = await new CanvasPipeline().convertDocxToHwpx(file);
+    const out = await JSZip.loadAsync(result.hwpxBuffer!);
+    expect(labels(await out.file("Contents/section0.xml")!.async("string"))).toEqual(expected);
+  }
+});
+
+it("keeps the body character style as Normal when a differently sized header is first in XML", async () => {
+  const sized = (word: string, size: number) =>
+    paragraph(word).replace("<w:r>", '<w:r><w:rPr><w:sz w:val="' + size + '"/></w:rPr>');
+  const { doc } = await convert(sized("Body", 24) + section(reference("header")), { header: sized("Title", 32) });
+  const file = await new DocxCanvasRenderer().renderToBuffer(doc);
+  const via = await new CanvasPipeline().convertDocxToHwpx(file);
+  const out = await JSZip.loadAsync(via.hwpxBuffer!);
+  expect(await out.file("Contents/header.xml")!.async("string")).toContain('<hh:charPr id="0" height="1200"');
+});
+
+it.each(["header", "footer"])("preserves an invisible grid and borderless outline in the %s after DOCX export", async kind => {
+  // A single visible rectangle hides both boundaries of this 2 × 2 table.
+  const rows = [340, 150].map((height, index) =>
+    '<w:tr><w:trPr><w:trHeight w:val="' + height + '" w:hRule="exact"/></w:trPr>' +
+    '<w:tc><w:tcPr><w:gridSpan w:val="2"/>' + (index ? '<w:vMerge/>' : '<w:vMerge w:val="restart"/>') +
+    '</w:tcPr>' + (index ? '<w:p/>' : paragraph("Merged", 12)) + '</w:tc></w:tr>').join("");
+  const table = '<w:tbl><w:tblGrid><w:gridCol w:w="1760"/><w:gridCol w:w="155"/></w:tblGrid>' + rows + '</w:tbl>';
+  const { doc } = await convert(paragraph("Body") + section(reference(kind)), { [kind]: table });
+  const file = await new DocxCanvasRenderer().renderToBuffer(doc);
+  const via = await new CanvasPipeline().convertDocxToHwpx(file);
+  for (const page of [doc.pages[0], via.canvasDocument.pages[0]]) {
+    const tables = page.elements.filter(e => e.tableData);
+    expect(tables).toHaveLength(1);
+    const data = tables[0].tableData!;
+    expect(data.colWidthsPt).toEqual([88, 7.75]);
+    expect(data.rowHeightsPt).toEqual([17, 7.5]);
+    expect(data.cells.flat()).toHaveLength(1);
+    expect(data.cells[0][0]).toMatchObject({ colSpan: 2, rowSpan: 2, textRuns: [{ text: "Merged" }] });
+  }
+  const out = await JSZip.loadAsync(via.hwpxBuffer!);
+  const xml = await out.file("Contents/section0.xml")!.async("string");
+  const header = await out.file("Contents/header.xml")!.async("string");
+  expect(xml).toContain('<hp:cellSpan colSpan="2" rowSpan="2"');
+  const id = xml.match(/<hp:tbl\b[^>]*\bborderFillIDRef="(\d+)"/)![1];
+  const fill = header.split('<hh:borderFill id="' + id + '"')[1].split('</hh:borderFill>')[0];
+  expect(fill.match(/<hh:(?:left|right|top|bottom)Border type="NONE"/g)).toHaveLength(4);
+});
+
+it.each(["header", "footer"])("does not widen the last column or raise the last row to 10 pt in the %s", async kind => {
+  const rows = [340, 150].map((height, r) =>
+    '<w:tr><w:trPr><w:trHeight w:val="' + height + '" w:hRule="exact"/></w:trPr>' +
+    '<w:tc>' + paragraph("Row " + r, 6) + '</w:tc><w:tc><w:p/></w:tc></w:tr>').join("");
+  const table = '<w:tbl><w:tblGrid><w:gridCol w:w="1760"/><w:gridCol w:w="155"/></w:tblGrid>' + rows + '</w:tbl>';
+  const { doc } = await convert(paragraph("Body") + section(reference(kind)), { [kind]: table });
+  const file = await new DocxCanvasRenderer().renderToBuffer(doc);
+  const via = await new CanvasPipeline().convertDocxToHwpx(file);
+  for (const page of [doc.pages[0], via.canvasDocument.pages[0]]) {
+    const grid = page.elements.find(e => e.tableData)!;
+    expect(grid.bounds).toMatchObject({ x: 20, y: kind === "header" ? 10 : 165.5, width: 95.75, height: 24.5 });
+    expect(grid.tableData!.colWidthsPt).toEqual([88, 7.75]);
+    expect(grid.tableData!.rowHeightsPt).toEqual([17, 7.5]);
+  }
+});
+
+it("recognizes only exported story labels for the current page, including a Word save without titles", async () => {
+  const shape = (attributes: string, label: string) =>
+    '<w:r><w:pict><v:rect ' + attributes + ' style="width:120pt;height:25pt;z-index:1">' +
+    '<v:textbox><w:txbxContent>' + paragraph(label) + '</w:txbxContent></v:textbox></v:rect></w:pict></w:r>';
+  const input = '<w:p>' +
+    shape('id="s_0_2" alt="footer_1_0" o:spid="_x0000_s1025"', "Last") +
+    shape('id="caption" alt="header_1_0" o:title="Caption"', "Caption") +
+    shape('id="s_0_3" alt="header_2_1" o:title="Other"', "Other") +
+    shape('id="s_0_4" alt="header_1_2"', "Untitled") +
+    shape('id="s_0_0" alt="header_1_3" o:spid="_x0000_s1026"', "First") + '</w:p>';
+  const { xml, pages } = await convert(input + section(""), {});
+  expect(pages[0].elements.map(e => e.wordStory?.kind)).toEqual(["footer", undefined, undefined, undefined, "header"]);
+  expect(labels(xml)).toEqual(["First", "Caption", "Other", "Untitled", "Last"]);
 });

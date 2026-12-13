@@ -55,3 +55,22 @@ export function* inlineParagraphs(elements: CanvasElement[]): Generator<CanvasEl
     };
   }
 }
+
+/** Register the body styles and shape IDs first, as in native Word layout.
+ * A VML import has already sorted by depth and reconstructed tables separately.
+ * Emit complete paragraphs and tables in source order without changing zIndex. */
+export function renderPageRuns(elements: CanvasElement[], render: (element: CanvasElement) => string[]): string[] {
+  const body: string[] = [];
+  const header: CanvasElement[] = [];
+  const footer: CanvasElement[] = [];
+  for (const element of inlineParagraphs(elements)) {
+    if (element.wordStory?.kind === "header") header.push(element);
+    else if (element.wordStory?.kind === "footer") footer.push(element);
+    else for (const run of render(element)) body.push(run);
+  }
+  if (!header.length && !footer.length) return body;
+  const byIndex = (a: CanvasElement, b: CanvasElement) => a.wordStory!.index - b.wordStory!.index;
+  const first = header.sort(byIndex).flatMap(render);
+  const last = footer.sort(byIndex).flatMap(render);
+  return first.concat(body, last);
+}

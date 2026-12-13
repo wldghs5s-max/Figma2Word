@@ -23,7 +23,7 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { multiStopTexture } from "./gradientTexture.js";
 import { CalibriFallback } from "./calibriFallback.js";
-import { inlineParagraphs, textFontSize } from "./inlineParagraphs.js";
+import { renderPageRuns, textFontSize } from "./inlineParagraphs.js";
 
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
@@ -1058,7 +1058,7 @@ ${paraPrEntries}
       }
 
       // 2. Render all elements
-      for (const elem of inlineParagraphs(page.elements)) {
+      const elements = renderPageRuns(page.elements, elem => {
         const rendered = this.renderElement(
           nextId,
           elem,
@@ -1069,10 +1069,8 @@ ${paraPrEntries}
           getBorderFillId,
           doc.resources
         );
-        for (const shapeXml of rendered) {
-          shapesXml.push(`<hp:run>${shapeXml}</hp:run>`);
-        }
-      }
+        return rendered.map(shape => `<hp:run>${shape}</hp:run>`);
+      });
 
       // Section properties in hp:run inside the first hp:p (or on page orientation/dimension change)
       const prevPage = pIdx > 0 ? doc.pages[pIdx - 1] : undefined;
@@ -1117,7 +1115,7 @@ ${paraPrEntries}
     </hp:run>`
           : "";
 
-      const allRuns = [secPrRunXml, ...shapesXml].filter(Boolean);
+      const allRuns = [secPrRunXml, ...shapesXml, ...elements].filter(Boolean);
       pageParas.push(`<hp:p id="${pIdx}" paraPrIDRef="0" styleIDRef="0"${pageBreakAttr} columnBreak="0" merged="0">
   ${allRuns.join("\n  ")}
 </hp:p>`);

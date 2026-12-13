@@ -371,6 +371,9 @@ export interface CanvasElement {
   opacity?: number; // 0.0 ~ 1.0
   style: CanvasStyle;
   
+  /** Source order within a Word header or footer, independent of paint order. */
+  wordStory?: { kind: "header" | "footer"; index: number };
+
   // Text details
   /** Word text and pictures that can reflow together in a page's editable paragraph. */
   inlineRow?: {
