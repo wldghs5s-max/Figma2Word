@@ -446,16 +446,31 @@ function fitsInlineLines(xml: string, style: PartialParagraphStyle): boolean {
   return true;
 }
 
-/** Oversized pictures stay separate, but paragraph indents and tab stops
- * still apply across the whole line in the body, header and footer. */
+const manualLineBreak = /<w:(?:br|cr)\b|<w:t\b[^>]*>[^<]*[\r\n]/;
+
+/** A standalone multiline run is already an editable text box. A break
+ * inside a run shared with a picture needs physical line layout instead. */
+function hasSeparateMultilineText(xml: string) {
+  for (const [run] of xml.matchAll(/<w:r[\s>][\s\S]*?<\/w:r>/g)) {
+    if (run.includes("<w:drawing") || !manualLineBreak.test(run)) continue;
+    const tokens = run.matchAll(/<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr)\b[^>]*>/g);
+    const text = Array.from(tokens, m => m[1] ?? "\n").join("");
+    if (text.split(/[\r\n]+/).filter(Boolean).length > 1) return true;
+  }
+  return false;
+}
+
+/** Oversized pictures stay separate, but text and pictures still share
+ * the measured width, alignment and advance of their physical line. */
 function inlineParagraphLayout(xml: string, style: PartialParagraphStyle, inline: boolean, label?: WordListLabel) {
   const anchored = /<wp:anchor\b|<w:pict\b/.test(xml);
   const fits = inline && fitsInlineLines(xml, style);
   const indented = !!(style.leftTwips || style.rightTwips || style.firstLineTwips);
+  const manual = manualLineBreak.test(xml);
   const separatePictures = inline && !fits && !anchored && !label &&
-    (/<w:tab\s*\/?>/.test(xml) ? !!leftTabStops(style) : indented);
+    (/<w:tab\s*\/?>/.test(xml) ? !!leftTabStops(style) : indented || !manual || !hasSeparateMultilineText(xml));
   const reflow = fits || separatePictures;
-  const splitLines = reflow && /<w:(?:br|cr)\b|<w:t\b[^>]*>[^<]*[\r\n]/.test(xml);
+  const splitLines = reflow && manual;
   return { anchored, reflow, separatePictures, splitLines };
 }
 

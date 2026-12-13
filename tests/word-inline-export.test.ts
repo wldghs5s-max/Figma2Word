@@ -1845,6 +1845,37 @@ it.each([
   }
 });
 
+it.each([
+  ["body", "single", 198, 80], ["body", "middle", 201, 100],
+  ["header", "before", 198, 40], ["header", "middle", 201, 40],
+  ["footer", "after", 198, 418], ["footer", "middle", 201, 428],
+] as const)("centers an oversized %s picture on its own physical line (%s)", async (kind, mode, x, y) => {
+  const zip = await JSZip.loadAsync(await makeInlineStoryReport());
+  const name = kind === "body" ? "word/document.xml" : "word/" + kind + "1.xml";
+  const original = await zip.file(name)!.async("string");
+  const icon = original.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="228600"').replaceAll('cy="152400"', 'cy="279400"');
+  const mixed = "<w:t>AB</w:t>" + icon + "<w:t>XYZ</w:t>";
+  const content = mode === "middle" ? "<w:t>OK</w:t><w:br/>" + icon + "<w:cr/><w:t>END</w:t>" :
+    mode === "before" ? "<w:t>OK</w:t><w:br/>" + mixed :
+    mode === "after" ? mixed + "<w:cr/><w:t>OK</w:t>" : mixed;
+  const p = '<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>' + content + '</w:r></w:p>';
+  zip.file(name, kind === "body" ? original.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + p + "<w:sectPr>") :
+    original.replace(/<w:p>[\s\S]*?<\/w:p>/, p));
+  const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  for (const doc of [direct, via]) {
+    const picture = doc.pages[0].elements.find(e => e.type === "image" && e.bounds.height === 22)!;
+    // A mixed line is 48pt wide with 12pt preceding the image. An image alone occupies 18pt.
+    expect(picture.bounds).toEqual({ x, y, width: 18, height: 22 });
+    expect(picture.inlineRow).toBeUndefined();
+    if (mode !== "middle") {
+      const prefix = doc.pages[0].elements.find(e => e.textRuns?.some(r => r.text === "AB"))!;
+      expect(prefix.bounds.x).toBe(x - 12);
+    }
+  }
+});
+
 it.each(["header", "footer"])("keeps each fixed tab ruler with its own manual break in the %s", async kind => {
   const zip = await JSZip.loadAsync(await makeInlineStoryReport());
   const name = "word/" + kind + "1.xml";
