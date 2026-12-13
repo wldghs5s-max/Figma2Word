@@ -222,6 +222,8 @@ export interface CanvasTextRun {
   tabStopPt?: number;
   /** Distance from Word's default tab ruler to the following line's start. */
   wordTabLeftPt?: number;
+  /** Custom stops relative to the following line, including those skipped by the current text. */
+  wordTabStopsPt?: readonly number[];
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'

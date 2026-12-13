@@ -625,6 +625,24 @@ it("uses a custom stop first and resumes the document grid after it", async () =
   expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([2900, 700]);
 });
 
+it.each(["body", "table"])("restores a skipped custom stop after shortening text in the %s", async where => {
+  const props = '<w:tabs><w:tab w:val="left" w:pos="600"/></w:tabs><w:ind w:left="160"/>';
+  const p = paragraph("가나다라마" + tabToken + "한" + tabToken + "끝", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const result = await convert(body, "", "", '<w:defaultTabStop w:val="960"/>');
+  const gaps = (s: string) => Array.from(s.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+  expect(gaps(result.xml)).toEqual([2800, 3600]);
+  const pkg = await JSZip.loadAsync(await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument));
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  pkg.file("word/document.xml", xml.replace("가나다라마", "가"));
+  const edited = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const section = await (await JSZip.loadAsync(edited.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(gaps(section)).toEqual([1000, 600]);
+  expect(xml.match(/<w:tab w:val="left"[^>]*\/>/g)).toEqual(['<w:tab w:val="left" w:pos="600"/>']);
+});
+
 it.each(["0", "-1", "NaN"])("does not infer a tab grid from an invalid interval of %s", async interval => {
   const { xml } = await convert(paragraph("A" + tabToken + "B"), "", "", '<w:defaultTabStop w:val="' + interval + '"/>');
   expect(xml).not.toContain("<hp:tab ");

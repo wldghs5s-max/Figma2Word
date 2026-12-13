@@ -73,7 +73,8 @@ export function measureLeftTabs(
         const last = wordTextLines(prefix, width, firstWidth, splitHangul).at(-1)!;
         cursor = (last.start ? 0 : stops.firstLinePt) + wordTextWidth(wordRunSlicer(prefix)(last.start, last.end));
       }
-      let next = stops.positions.find(pt => pt > cursor + 1e-6);
+      const explicit = stops.positions.find(pt => pt > cursor + 1e-6);
+      let next = explicit;
       if (next === undefined && stops.intervalPt) {
         // Default stops are multiples from the margin, not from the last
         // custom stop. An exact hit advances to the following multiple.
@@ -82,10 +83,13 @@ export function measureLeftTabs(
       }
       if (next !== undefined) {
         run.text = " ";
-        // A plain document grid follows edited text. Pinning its measured
-        // stop in DOCX would skip earlier grid lines after a shorter edit.
-        run.tabStopPt = stops.positions.length ? next : undefined;
-        if (!stops.positions.length && stops.leftPt) run.wordTabLeftPt = stops.leftPt;
+        // Editing can reveal a skipped stop. Keep the custom ruler separate
+        // from a default grid line used only by the current text.
+        run.tabStopPt = explicit;
+        if (stops.intervalPt) {
+          if (stops.leftPt) run.wordTabLeftPt = stops.leftPt;
+          if (stops.positions.length) run.wordTabStopsPt = stops.positions;
+        }
         run.listTabWidthPt = next - cursor;
         cursor = next;
         continue;
