@@ -27,6 +27,48 @@ import { DocxCanvasParser } from "../src/canvas/parser/docxCanvasParser.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { createBusinessDataTableFixture } from "./fixtures/generalization/figmaFixtures.js";
 
+it.each([false, true])("keeps a Word core title through both exports (custom part=%s)", async custom => {
+  const zip = new JSZip().file("word/document.xml", "<w:document><w:body><w:p/></w:body></w:document>");
+  const core = '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" ' +
+    'xmlns:x="http://purl.org/dc/elements/1.1/"><x:creator>omit-name</x:creator>' +
+    '<!--<x:title>old</x:title>--><x:title>  &#xAC00; &amp; &amp;lt; <![CDATA[<D>]]>  </x:title></cp:coreProperties>';
+  zip.file(custom ? "metadata/title.xml" : "docProps/core.xml", core);
+  if (custom) {
+    zip.file("docProps/core.xml", core.replace("&#xAC00;", "obsolete"));
+    zip.file("_rels/.rels", '<p:Relationships xmlns:p="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<p:Relationship Target="/metadata/title.xml" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Id="r1"/></p:Relationships>');
+  }
+  const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  expect(result.canvasDocument.title).toBe("가 & &lt; <D>");
+  const word = await new DocxCanvasRenderer().buildZip(result.canvasDocument);
+  const hwpx = await JSZip.loadAsync(result.hwpxBuffer!);
+  for (const xml of [await word.file("docProps/core.xml")!.async("string"), await hwpx.file("Contents/content.hpf")!.async("string")]) {
+    expect(xml).toContain("가 &amp; &amp;lt; &lt;D&gt;");
+    expect(xml).not.toContain("omit-name");
+  }
+});
+
+it("ignores external or missing properties, invalid titles and unrelated namesakes", async () => {
+  const core = '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" ' +
+    'xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>stale</dc:title></cp:coreProperties>';
+  for (const [rel, props] of [
+    ['TargetMode="External" Target="docProps/core.xml"', core],
+    ['Target="missing.xml"', core],
+    ['Target="../docProps/core.xml"', core],
+    ["", core.replace("stale", "   ")],
+    ["", core.replace("http://purl.org/dc/elements/1.1/", "urn:other")],
+    ["", core.replace("<dc:title>stale</dc:title>", "<cp:extra><dc:title>nested</dc:title></cp:extra>")],
+    ["", "<!--"],
+  ]) {
+    const zip = new JSZip().file("word/document.xml", "<w:document><w:body><w:p/></w:body></w:document>");
+    zip.file("docProps/core.xml", props);
+    if (rel) zip.file("_rels/.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      '<Relationship Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Id="r1" ' + rel + '/></Relationships>');
+    const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+    expect(result.canvasDocument.title).toBe("Extracted Canvas Document");
+  }
+});
+
 function createTestPng(width = 80, height = 40): Buffer {
   const rowStride = 1 + width * 4;
   const raw = Buffer.alloc(rowStride * height);

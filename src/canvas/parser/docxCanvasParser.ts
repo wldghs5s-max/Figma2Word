@@ -28,6 +28,7 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMarkup } from "./wordXml.js";
+import { wordDocumentTitle } from "./wordDocumentTitle.js";
 import { currentWordProperties, visibleWordContent } from "./wordVisibleContent.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
@@ -1969,7 +1970,7 @@ export class DocxCanvasParser {
     const docOrientation = docWidthPt > docHeightPt ? "landscape" : "portrait";
 
     return {
-      title: "Extracted Canvas Document",
+      title: (await wordDocumentTitle(zip)) ?? "Extracted Canvas Document",
       defaultLanguages,
       wordDefaultTabPt,
       pageSize: {
