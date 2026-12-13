@@ -26,6 +26,28 @@ function textBox(paragraphs: string, cell = false) {
     '<v:textbox inset="0,0,0,0"><w:txbxContent>' + paragraphs + '</w:txbxContent></v:textbox></v:rect></w:pict>';
 }
 
+it.each(["left", "center", "right"])("keeps an imported label's actual width across %s aligned exports", async align => {
+  const p = '<w:p><w:pPr><w:jc w:val="' + align + '"/></w:pPr><w:r><w:t>결재 상태</w:t></w:r></w:p>';
+  const shape = textBox(p).replace("height:160pt", "height:14pt;mso-wrap-style:none");
+  let result = await convert(shape);
+  for (let pass = 0; pass < 3; pass++) {
+    const bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+    result = await new CanvasPipeline().convertDocxToHwpx(bytes);
+    const [label] = result.canvasDocument.pages[0].elements;
+    expect(label.bounds).toEqual({ x: 20, y: 80, width: 270, height: 14 });
+    expect(label.paragraphAlign).toBe(align);
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(section).toContain('lastWidth="27000"');
+  }
+});
+
+it("does not enlarge the painted background of a one-line DrawingML shape", async () => {
+  const doc = await convert(picture("rect").replace('cy="762000"', 'cy="177800"'));
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(doc.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  expect(via.canvasDocument.pages[0].elements[0].bounds).toEqual({ x: 30, y: 50, width: 140, height: 14 });
+});
+
 it.each(["VML", "DrawingML"])("preserves blank paragraphs and distinct manual breaks in %s text", async kind => {
   const body = '<w:p/><w:p><w:r><w:t>One</w:t><w:br/></w:r></w:p><w:p></w:p><w:p w:rsidR="12345678"/>' +
     '<w:p><w:r><w:t>Two</w:t></w:r></w:p><w:p/>';

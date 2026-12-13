@@ -988,7 +988,11 @@ export class DocxCanvasRenderer {
     let buffer = 0;
     if (!elem.wordBoxWrap && elem.type === "text" && elem.textAutoResize === "WIDTH_AND_HEIGHT") {
       buffer = Math.max(3, width * 0.03);
-    } else if (hasText && !elem.wordBoxWrap && wrapStyle === "mso-wrap-style:none") {
+    } else if (hasText && !elem.wordBoxWrap && wrapStyle === "mso-wrap-style:none" &&
+        (elem.sourceNodeId || elem.sourceNodeType || elem.textAutoResize || flowParagraph)) {
+      // Only a new label or flow paragraph needs the allowance. A VML or
+      // DrawingML shape already has its painted width, including any room
+      // added on the previous export. Widening it again moves its edges.
       buffer = Math.max(2, Math.min(8, width * 0.025));
     }
 
