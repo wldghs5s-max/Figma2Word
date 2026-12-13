@@ -440,6 +440,10 @@ it.each([
 });
 
 it.each([
+  { rows: 7, spare: 1, group: 3, room: 100, rule: "<w:keepLines/>", expected: [4, 3] },
+  { rows: 8, spare: 2, group: 3, room: 100, rule: "<w:keepLines/>", expected: [5, 3] },
+  { rows: 17, spare: 1, group: 4, room: 220, rule: "<w:keepLines/>", expected: [9, 8] },
+  { rows: 65, spare: 1, group: 4, room: 697.9, rule: "<w:keepLines/>", expected: [33, 32] },
   { rows: 72, group: 3, room: 697.9, rule: "<w:keepLines/>", expected: [33, 33, 6] },
   { rows: 6, group: 3, room: 100, rule: "<w:widowControl/>", expected: [3, 3] },
   { rows: 6, group: 3, room: 100, rule: '<w:widowControl w:val="0"/>', expected: [5, 1] },
@@ -447,13 +451,13 @@ it.each([
   { rows: 16, group: 2, room: 140, rule: "<w:keepLines/>", expected: [6, 6, 4] },
   { rows: 20, group: 4, room: 180, rule: "<w:keepLines/>", expected: [8, 8, 4] },
   { rows: 72, group: 3, room: 697.9, rule: '<w:widowControl w:val="0"/>', expected: [34, 34, 4] },
-])("aligns the fixed rows of $rows labels to $group-line paragraphs with $rule", async ({
-  rows, group, room, rule, expected,
+])("aligns $rows fixed rows to $group-line paragraphs with $rule", async ({
+  rows, group, room, rule, expected, spare = 0,
 }) => {
-  const labels = Array.from({ length: rows }, (_, i) => "Label" + i);
-  const content = Array.from({ length: rows / group }, (_, i) =>
+  const labels = Array.from({ length: rows - spare }, (_, i) => "Label" + i);
+  const content = Array.from({ length: labels.length / group }, (_, i) =>
     paragraph(run(labels.slice(i * group, (i + 1) * group).join("</w:t><w:br/><w:t>")), rule)).join("");
-  const sides = labels.map((_, i) => "Right" + i);
+  const sides = Array.from({ length: rows }, (_, i) => "Right" + i);
   const body = sides.map((s, i) =>
     '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
     (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') + "</w:tcPr>" + (i ? "<w:p/>" : content) +
@@ -462,11 +466,11 @@ it.each([
     expect(tables.map(t => t.rowCount)).toEqual(expected);
     expect(xml.match(/Label\d+/g)).toEqual(labels);
     expect(xml.match(/Right\d+/g)).toEqual(sides);
-    for (const t of tables) {
+    for (const [page, t] of tables.entries()) {
       const cell = t.cells[0][0];
       expect(cell.rowSpan ?? 1).toBe(t.rowCount);
       expect(cell.heightPt).toBe(t.rowCount * 20);
-      expect(cell.textRuns.map(r => r.text).join("").split("\n")).toHaveLength(t.rowCount);
+      expect(cell.textRuns.map(r => r.text).join("").split("\n")).toHaveLength(t.rowCount - (page ? 0 : spare));
     }
   }
 });

@@ -471,9 +471,9 @@ interface BufferedPage {
   headingRows?: RepeatedHeader;
 }
 
-/** A protected paragraph can prevent line-level recovery. When the text
- * fills exactly the fixed rows it spans, intersect the allowed boundaries
- * across columns. Verify a complete replacement on the original sheets. */
+/** A protected paragraph can prevent line-level recovery. Intersect the
+ * allowed row boundaries across fixed columns, then verify a complete
+ * replacement on the original sheets. */
 function alignFixedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
   tracked: ReadonlySet<CanvasTableCell>
@@ -487,6 +487,7 @@ function alignFixedRows(
   for (const { part } of frames) for (const { source, room } of part.pieces ?? []) {
     largest.set(source, Math.max(largest.get(source) ?? 0, room));
   }
+  const spare = new Map<CanvasTableCell, number>();
   const blocked = new Set<number>();
   for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
     if (!table.fixedRows.has(r)) return;
@@ -494,13 +495,20 @@ function alignFixedRows(
       if (!cell.rowSpan) continue;
       const parts = table.splitParagraphs.get(cell);
       if (!parts || parts.some(p => p.keepHeightPt)) return;
+      let height = 0;
+      for (let j = r; j < r + cell.rowSpan; j++) height += table.rowHeightsPt[j];
+      const slack = height - parts.reduce((sum, p) => sum + p.heightPt, 0);
+      if (slack < -fitTolerancePt) return;
+      spare.set(cell, Math.max(0, slack));
       let i = 0;
       let text = 0;
       let rows = 0;
       for (let end = r + 1; end <= r + cell.rowSpan; end++) {
         rows += table.rowHeightsPt[end - 1];
-        while (i < parts.length && text < rows - fitTolerancePt) text += parts[i++].heightPt;
-        if (Math.abs(rows - text) <= fitTolerancePt) continue;
+        // Any extra space can sit before or after a cut. Find the first
+        // paragraph boundary whose suffix still fits below this row.
+        while (i < parts.length && text + slack < rows - fitTolerancePt) text += parts[i++].heightPt;
+        if (text <= rows + fitTolerancePt) continue;
         // A paragraph taller than every original slot already needs line
         // cuts. Let measure check just the selected cut with its real cursor
         // and widow rules, without laying out every possible row prefix.
@@ -508,7 +516,6 @@ function alignFixedRows(
         if (!part?.takeLines || part.keepLines ||
             part.heightPt <= (largest.get(cell) ?? Infinity) + fitTolerancePt) blocked.add(end);
       }
-      if (i !== parts.length || Math.abs(rows - text) > fitTolerancePt) return;
     }
   }
   const replacement: BufferedPage["part"][] = [];
@@ -526,7 +533,8 @@ function alignFixedRows(
     const next = measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
       undefined, headingRows, tracked);
     if (next.extent > space + fitTolerancePt || next.carryLastRow ||
-        next.pieces?.some(p => p.widow || Math.abs(p.room - p.used) > fitTolerancePt)) return;
+        next.pieces?.some(p => p.widow || p.overfull ||
+          p.room - p.used > (spare.get(p.source) ?? 0) + fitTolerancePt)) return;
     replacement.push({ ...next, newPage: part.newPage, continuation: 0 });
     cursors = next.nextMerged;
     start = end;
