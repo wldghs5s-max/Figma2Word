@@ -1,5 +1,16 @@
 import type { FigmaNode } from "../../parser/types.js";
 
+export function fixedSize(child: FigmaNode, axis: "x" | "y") {
+  const mode = axis === "x" ? child.layoutSizingHorizontal : child.layoutSizingVertical;
+  const value = child.size?.[axis];
+  if (mode === "FIXED" && value !== undefined && Number.isFinite(value) && value > 0) return value;
+}
+
+export function crossAxisStart(origin: number, length: number, size: number, align: FigmaNode["counterAxisAlignItems"]) {
+  const free = Math.max(0, length - size);
+  return origin + (align === "CENTER" ? free / 2 : align === "MAX" ? free : 0);
+}
+
 interface AxisItem {
   /** An explicit coordinate is authoritative, even if the stack is off-centre. */
   start?: number;

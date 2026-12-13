@@ -24,7 +24,7 @@ import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
 import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
-import { layoutAxis } from "./figmaAutoLayout.js";
+import { crossAxisStart, fixedSize, layoutAxis } from "./figmaAutoLayout.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
 function lineDimensions(width: number, height: number, rotation = 0) {
@@ -936,15 +936,17 @@ export class FigmaCanvasParser {
       // hints. Only a positive FIXED size is authoritative without a box.
       const columns = layoutAxis(visChildren.map(child => {
         const box = child.absoluteBoundingBox;
-        const width = child.layoutSizingHorizontal === "FIXED" ? child.size?.x : undefined;
-        const size = box?.width ?? (width && Number.isFinite(width) && width > 0 ? width : 0);
+        const size = box?.width ?? fixedSize(child, "x") ?? 0;
         return { start: box?.x, size, fill: !box && !size };
       }), innerX, innerW, gap, primaryAlign);
       let column = 0;
       for (const [index, child] of children.entries()) {
         if (child.visible === false) continue;
         const { start, size } = columns[column++];
-        place(index, child.absoluteBoundingBox ?? { x: start, y: innerY, width: size, height: innerH });
+        const height = fixedSize(child, "y") ?? innerH;
+        place(index, child.absoluteBoundingBox ?? {
+          x: start, y: crossAxisStart(innerY, innerH, height, counterAlign), width: size, height,
+        });
       }
     } else {
       const vertical = layoutMode === "VERTICAL";
@@ -955,7 +957,8 @@ export class FigmaCanvasParser {
         if (child.visible === false) continue;
         let cb = child.absoluteBoundingBox;
         if (!cb) {
-          let cw = innerW;
+          const fixedWidth = vertical ? fixedSize(child, "x") : undefined;
+          let cw = fixedWidth ?? innerW;
           let ch = 32;
 
           if (child.type === "TEXT") {
@@ -980,9 +983,8 @@ export class FigmaCanvasParser {
                   lineW += fs * 0.55;
                 }
               }
-              return sum + Math.max(1, Math.ceil(lineW / innerW));
+              return sum + Math.max(1, Math.ceil(lineW / cw));
             }, 0);
-            cw = innerW;
             ch = Math.max(lh + 4, totalLines * lh + 4);
           } else if (
             child.type === "FRAME" ||
@@ -1003,13 +1005,12 @@ export class FigmaCanvasParser {
               const fs = tNode.style?.fontSize || 12;
               const lh = tNode.style?.lineHeightPx || Math.round(fs * 1.35);
               const tLen = (tNode.characters || "").length;
-              cw = Math.min(
+              cw = fixedWidth ?? Math.min(
                 innerW,
                 Math.max(60, Math.round(tLen * fs * 0.8 + cpl + cpr + 12)),
               );
               ch = lh + cpt + cpb + 4;
             } else {
-              cw = innerW;
               ch = Math.max(
                 48,
                 Math.min(200, innerH - Math.max(0, cursorY - innerY)),
@@ -1017,18 +1018,10 @@ export class FigmaCanvasParser {
             }
           }
 
-          if (vertical && child.layoutSizingVertical === "FIXED" && child.size &&
-              Number.isFinite(child.size.y) && child.size.y > 0) ch = child.size.y;
-
-          let childX = innerX;
-          if (counterAlign === "CENTER") {
-            childX = innerX + Math.max(0, (innerW - cw) / 2);
-          } else if (counterAlign === "MAX") {
-            childX = innerX + Math.max(0, innerW - cw);
-          }
+          if (vertical) ch = fixedSize(child, "y") ?? ch;
 
           cb = {
-            x: childX,
+            x: crossAxisStart(innerX, innerW, cw, counterAlign),
             y: cursorY,
             width: cw,
             height: ch,

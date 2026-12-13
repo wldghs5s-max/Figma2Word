@@ -116,6 +116,28 @@ it("reserves fixed widths in each interval and disregards stale widths of growin
   expect(row.map(b => [b.x, b.width])).toEqual([[8, 40], [52, 72], [128, 28], [160, 64]]);
 });
 
+it.each([
+  ["MIN", 8, 6], ["CENTER", 76, 78], ["MAX", 144, 150],
+] as const)("aligns fixed cross-axis sizes at %s without moving anchored children", (counterAxisAlignItems, x, y) => {
+  const child: FigmaNode = { ...labels[0], size: { x: 80, y: 48 },
+    layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED" };
+  const anchor = { ...child, id: "anchor", characters: "K",
+    absoluteBoundingBox: { x: 42, y: 86, width: 86, height: 50 } };
+  for (const layoutMode of ["VERTICAL", "HORIZONTAL"]) {
+    const [inferred, fixed] = boxes({ layoutMode, counterAxisAlignItems, children: [child, anchor] });
+    expect(inferred).toEqual({ x: layoutMode === "VERTICAL" ? x : 8, y: layoutMode === "HORIZONTAL" ? y : 6,
+      width: 80, height: 48 });
+    expect(fixed).toEqual({ x: 92, y: 71, width: 86, height: 50 });
+  }
+});
+
+it("measures vertical text wrapping at the fixed width before positioning the next label", () => {
+  const narrow: FigmaNode = { ...labels[0], characters: "가나다라마바사아자", size: { x: 56, y: 1 },
+    layoutSizingHorizontal: "FIXED", layoutSizingVertical: "HUG" };
+  const column = boxes({ layoutMode: "VERTICAL", itemSpacing: 5, children: [narrow, labels[1]] });
+  expect(column.map(b => [b.width, b.height, b.y])).toEqual([[56, 64, 6], [216, 24, 75]]);
+});
+
 it("ignores hidden anchors and divides only the interval up to the next fixed item", () => {
   const fixed = (id: string, x: number) => ({ ...labels[0], id, name: id, characters: id,
     absoluteBoundingBox: { x: x - 50, y: 21, width: 20, height: 192 } });
