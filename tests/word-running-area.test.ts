@@ -656,3 +656,41 @@ it.each([
   expect(xml.match(/pageBreak="1"/g)).toHaveLength(1);
   expect(xml.match(/<hp:t>Row<\/hp:t>/g)).toHaveLength(1);
 });
+
+it.each([
+  [1, 0, "Caption", 100, true],
+  [1, -1, "Caption", 99.95, false],
+  [1, 0, "", 100, true],
+  [2, 0, "Caption", 120, true],
+  [2, 1, "Caption", 120, true],
+  [2, -1, "Caption", 119.95, false],
+] as const)("starts %s heading rows with the first body row across a %s twip change (%s, %spt)",
+  async (heads, gap, label, next, move) => {
+    const refs = reference("headerFirst", "first") + reference("header") + "<w:titlePg/>";
+    const row = (name: string, h: number) => "<w:tr><w:trPr><w:cantSplit/>" + (h === 20 ? "<w:tblHeader/>" : "") +
+      "</w:trPr><w:tc>" + paragraph(name, h) + "</w:tc></w:tr>";
+    const table = '<w:tbl><w:tblGrid><w:gridCol w:w="5600"/></w:tblGrid>' + row("Head", 20) +
+      (heads === 2 ? row("Subhead", 20) : "") + row("Row", 60) + "</w:tbl>";
+    const intro = paragraph("Prior", 20 + gap / 20) + paragraph(label).replace("<w:pPr>", "<w:pPr><w:keepNext/>");
+    const { pages, xml } = await convert(intro + table + section(refs), {
+      headerFirst: paragraph("First", 130 - 20 * heads), header: paragraph("Default", 170 - next),
+    });
+    expect(pages).toHaveLength(2);
+    expect(bodyOf(pages[0]).map(e => e.textRuns?.[0]?.text ?? e.type)).toEqual(move ? ["Prior"] : ["Prior", "Caption"]);
+    const last = bodyOf(pages[1]).at(-1)!;
+    expect(last.bounds.y).toBeCloseTo(180 - next + (move ? 20 : 0));
+    expect(last.tableData!.rowHeightsPt).toEqual(heads === 1 ? [20, 60] : [20, 20, 60]);
+    expect(xml.match(/<hp:t>Head<\/hp:t>/g)).toHaveLength(1);
+  });
+
+it("avoids a heading-only start without moving a table off an empty first page", async () => {
+  const props = section(reference("headerFirst", "first") + reference("header") + "<w:titlePg/>");
+  const table = "<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>" + paragraph("Head") +
+    "</w:tc></w:tr><w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>" + paragraph("Row", 40) + "</w:tc></w:tr></w:tbl>";
+  const stories = { headerFirst: paragraph("First", 130), header: paragraph("Later", 110) };
+  const rows = async (prefix: string, header = stories.header) => (await convert(prefix + table + props, { ...stories, header }))
+    .pages.map(p => bodyOf(p).flatMap(e => e.tableData?.rowHeightsPt ?? []));
+  expect(await rows("")).toEqual([[20], [20, 40]]);
+  expect(await rows(paragraph("Prior"), paragraph("Later", 110.05))).toEqual([[20], [40]]);
+  expect(await rows(paragraph("Prior"))).toEqual([[], [20, 40]]);
+});

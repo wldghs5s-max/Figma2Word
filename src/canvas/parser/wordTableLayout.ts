@@ -444,9 +444,23 @@ export function* wordTableFragments(
         }
         return part.best.extent;
       };
-      space = typeof remaining === "number" ? remaining : remaining(part.best.extent, () => minimumFor(height(true)));
+      // A short first sheet can only hold part of the heading. If the
+      // next one fits a body group too, avoid printing the heading twice.
+      // On a fresh page the normal full-page fallback still takes priority.
+      const initial = page;
+      let minimum = part.best.extent;
+      if (body > 0 && part.best.end <= header) {
+        const next = height(true);
+        if (next > initial + fitTolerancePt) {
+          const together = minimumFor(next);
+          if (part.best.end > header && together <= next + fitTolerancePt) minimum = together;
+          minimumFor(initial);
+        }
+      }
+      space = typeof remaining === "number" ? remaining : remaining(minimum, () => minimumFor(height(true)));
       const current = height(false);
-      if (minimumFor(current) > space + fitTolerancePt && space < current - fitTolerancePt) {
+      const required = current === initial ? minimum : minimumFor(current);
+      if (required > space + fitTolerancePt && space < current - fitTolerancePt) {
         newPage = true;
         space = height(true);
         minimumFor(space);
