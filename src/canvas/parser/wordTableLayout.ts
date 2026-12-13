@@ -577,7 +577,11 @@ function alignFixedRows(
   const paddedCells = new Set<CanvasTableCell>();
   const limits = new Map<number, { cell: CanvasTableCell; maxSpent: number }[]>();
   const blocked = new Set<number>();
-  for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
+  // Whole rows before the first merge stay on the first sheet. Their
+  // measured heights consume space, but they never supply merge room.
+  let firstMerge = Math.max(table.headerRowCount, begin);
+  while (firstMerge < limit && !table.cells[firstMerge].some(cell => cell.rowSpan)) firstMerge++;
+  for (let r = firstMerge; r < limit; r++) {
     if (!table.fixedRows.has(r)) return;
     for (const cell of table.cells[r]) {
       if (!cell.rowSpan) continue;

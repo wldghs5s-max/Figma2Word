@@ -688,15 +688,17 @@ it("does not introduce a new broken link in another merged column just to fit it
   ], [[5, 4], [6, 3]]);
 });
 
-it.each([
+const leadingRowCases = [
   { prefix: 1, group: [1, 4], capacity: 5, header: false, keep: true, expected: [4, 5] },
   { prefix: 1, group: [1, 4], capacity: 5, header: true, keep: true, expected: [4, 5] },
   { prefix: 2, group: [2, 2, 3], capacity: 7, header: true, keep: true, expected: [5, 7] },
   { prefix: 3, group: [2, 5], capacity: 8, header: false, keep: true, expected: [6, 7] },
   { prefix: 1, group: [1, 4], capacity: 5, header: false, keep: false, expected: [5, 4] },
   { prefix: 1, group: [1, 5], capacity: 5, header: true, keep: true, expected: [5, 5] },
-])("uses the next sheet below its heading for a $group group after $prefix rows ($header, $keep)", async ({
-  prefix, group, capacity, header, keep, expected,
+].flatMap(test => ["exact", "atLeast", "auto"].map(rule => ({ ...test, rule })));
+
+it.each(leadingRowCases)("fits $group after $prefix $rule rows (header $header, keep $keep)", async ({
+  prefix, group, capacity, header, keep, expected, rule,
 }) => {
   const heading = header ? 1 : 0;
   let n = 0;
@@ -708,8 +710,10 @@ it.each([
     const i = index - heading;
     const props = i < prefix ? "" : i === prefix ? '<w:vMerge w:val="restart"/>' : "<w:vMerge/>";
     const left = i < prefix ? paragraph(run(i < 0 ? "Head" : "Lead" + i)) : i === prefix ? content : "<w:p/>";
+    const heightRule = i >= 0 && i < prefix ? rule : "exact";
+    const height = heightRule === "auto" ? "" : '<w:trHeight w:val="400" w:hRule="' + heightRule + '"/>';
     return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") +
-      '<w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' + props + "</w:tcPr>" + left +
+      height + "</w:trPr><w:tc><w:tcPr>" + props + "</w:tcPr>" + left +
       "</w:tc><w:tc>" + paragraph(run(i < 0 ? "Side" : "Row" + i)) + "</w:tc></w:tr>";
   }).join("");
   for (const { tables, xml } of await mergedTablePaths(rows, 2, (capacity + heading) * 20)) {
@@ -717,6 +721,7 @@ it.each([
     expect(xml.match(/Item\d+/g)).toEqual(labels);
     expect(xml.match(/Row\d+/g)).toEqual(Array.from({ length: prefix + n }, (_, i) => "Row" + i));
     expect(xml.match(/Lead\d+/g)).toEqual(Array.from({ length: prefix }, (_, i) => "Lead" + i));
+    expect(tables[0].rowHeightsPt?.slice(heading, heading + prefix)).toEqual(Array(prefix).fill(20));
     const last = tables[1].cells[heading][0];
     expect(last.rowSpan).toBe(expected[1]);
     expect(last.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels.slice(-expected[1]));
