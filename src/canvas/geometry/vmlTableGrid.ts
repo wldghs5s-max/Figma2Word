@@ -49,6 +49,50 @@ function omittedColumns(rows: CanvasTableCell[][], width: number) {
   if (before.some(Boolean) || after.some(Boolean)) return before.flatMap((n, i) => [n, after[i]]);
 }
 
+// Two indices in 0..5 fit in one base-36 digit. Pad an odd row count with zero.
+function packPairs(values: number[]) {
+  let pairs = "";
+  for (let i = 0; i < values.length; i += 2) pairs += (values[i] * 6 + (values[i + 1] ?? 0)).toString(36);
+  return pairs;
+}
+
+function unpackPairs(text: string) {
+  return Array.from(text, ch => parseInt(ch, 36)).flatMap(n => [Math.floor(n / 6), n % 6]);
+}
+
+// A vertical merge may hide only one boundary in a long table. When even
+// runs are too long, store distinct heights once and two row indices per digit.
+function packedRows(edges: number[]) {
+  const heights: number[] = [];
+  const indices: number[] = [];
+  for (let r = 1; r < edges.length; r++) {
+    const height = edges[r] - edges[r - 1];
+    if (height < 100 || height >= 36 ** 3) return;
+    let index = heights.indexOf(height);
+    if (index === -1) {
+      if (heights.length === 6) return;
+      index = heights.push(height) - 1;
+    }
+    indices.push(index);
+  }
+  const values = heights.map(h => h.toString(36).padStart(3, "0")).join("");
+  return "h" + indices.length + "_" + values + "_" + packPairs(indices);
+}
+
+function expandRows(grid: string) {
+  const match = grid.match(/^h(\d{1,4})_((?:[0-9a-z]{3}){1,6})_([0-9a-z]+)(?=_|$)/);
+  if (!match) return;
+  const count = Number(match[1]);
+  if (!count || count > maxExpandedRows || match[3].length !== Math.ceil(count / 2)) return;
+  const heights = match[2].match(/.../g)!.map(n => parseInt(n, 36));
+  const indices = unpackPairs(match[3]);
+  if (count % 2 && indices.pop() !== 0) return;
+  if (indices.some(n => n >= heights.length) || heights.some(h => h < 100)) return;
+  let y = 0;
+  const offsets = indices.map(i => y += heights[i]);
+  return "r" + offsets.join("_") + grid.slice(match[0].length);
+}
+
 // A normal "p" field has a three-digit width in hundredths of a point
 // per track and two digits per row. If it cannot fit, "q" stores a pair
 // of small omissions as 6 * before + after. "t" additionally uses two
@@ -64,8 +108,7 @@ function packedColumns(x: number[], gaps: number[] | undefined, room: number) {
   let pairs = "";
   if (gaps) {
     if (!gaps.every(n => n >= 0 && n < 6)) return "";
-    pairs = "_";
-    for (let i = 0; i < gaps.length; i += 2) pairs += (6 * gaps[i] + gaps[i + 1]).toString(36);
+    pairs = "_" + packPairs(gaps);
   }
   if (widths.every(w => w % 5 === 0 && w / 5 < 36 ** 2)) {
     return "t" + widths.map(w => (w / 5).toString(36).padStart(2, "0")).join("") + pairs;
@@ -102,6 +145,13 @@ export function tableGridSuffix(rows: CanvasTableCell[][], y: number[], x: numbe
     const shorter = "r" + runs.join("_");
     if (shorter.length < rowData.length) rowData = shorter;
     grid = join(rowData, columns, omissions);
+    if (grid.length > maxGridLength) {
+      const indexed = packedRows(edges);
+      if (indexed && indexed.length < rowData.length) {
+        rowData = indexed;
+        grid = join(rowData, columns, omissions);
+      }
+    }
   }
   if (grid.length > maxGridLength && columns) {
     const packed = packedColumns(x, gaps, maxGridLength - (rowData ? rowData.length + 1 : 0));
@@ -120,6 +170,11 @@ interface GridCell {
  * Reject the entire hint if a resize, insertion or deletion no longer fits. */
 export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[], cols: number[], firstCol: number) {
   if (grid.length > maxGridLength) return;
+  if (grid.startsWith("h")) {
+    const expanded = expandRows(grid);
+    if (!expanded) return;
+    grid = expanded;
+  }
   // Expand only the bounded column segment. The same geometry and coverage
   // checks below apply to either encoding, including moved or deleted cells.
   const packed = grid.match(/^(r[\dx_]+_)?([pqt])([0-9a-z]+)(?:_([0-9a-z]+))?$/);
@@ -135,8 +190,7 @@ export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[]
     }
     grid = (prefix ?? "") + "c" + offsets.join("_");
     if (pairs) {
-      const raw = Array.from(pairs, ch => parseInt(ch, 36));
-      const counts = format === "p" ? raw : raw.flatMap(n => [Math.floor(n / 6), n % 6]);
+      const counts = format === "p" ? Array.from(pairs, ch => parseInt(ch, 36)) : unpackPairs(pairs);
       if (counts.some(n => n >= offsets.length)) return;
       grid += "_" + decimalGaps(counts, offsets.length);
     }

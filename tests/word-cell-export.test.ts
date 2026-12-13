@@ -991,3 +991,43 @@ it.each(["q", "t"])("checks packed %s widths, sparse edge counts and moved ancho
     expect(await parse(bad)).toBeUndefined();
   }
 });
+
+it.each([[1, 57], [12, 58], [36, 57]])(
+  "recovers hidden mixed-height rows of a %i-column table across %i rows", async (columns, count) => {
+    const widths = Array.from({ length: columns }, (_, i) => 150 + 3 * i);
+    const grid = widths.map(w => '<w:gridCol w:w="' + w + '"/>').join("");
+    const omitted = columns > 1 ? 1 : 0;
+    const span = columns - 2 * omitted;
+    const heights = Array.from({ length: count }, (_, i) => [161, 199, 221, 273, 161, 221][i % 6]);
+    const rows = heights.map((height, r) => {
+      const first = columns === 36 ? !r : r % 3 === 0;
+      return '<w:tr><w:trPr><w:gridBefore w:val="' + omitted + '"/><w:gridAfter w:val="' + omitted +
+        '"/><w:trHeight w:hRule="exact" w:val="' + height + '"/></w:trPr><w:tc><w:tcPr>' +
+        '<w:gridSpan w:val="' + span + '"/><w:vMerge w:val="' + (first ? "restart" : "continue") +
+        '"/></w:tcPr><w:p><w:r><w:t>' + (first ? "R" : "") + '</w:t></w:r></w:p></w:tc></w:tr>';
+    });
+    const xml = "<w:document><w:body><w:tbl><w:tblGrid>" + grid + "</w:tblGrid>" + rows.join("") +
+      "</w:tbl></w:body></w:document>";
+    const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+    const { source, target, word, section } = await tableRoundtrip(input);
+    expect(source.rowHeightsPt).toEqual(heights.map(h => h / 20));
+    expect(target.rowHeightsPt).toEqual(source.rowHeightsPt);
+    expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+    expect(target.cells.map(r => r[0]?.rowSpan)).toEqual(source.cells.map(r => r[0]?.rowSpan));
+    expect(section).toContain('rowCnt="' + count + '" colCnt="' + columns + '"');
+    expect(word.match(/_grid_(\w+)"/)?.[1].length).toBeLessThanOrEqual(190);
+  });
+
+it("rejects invalid height indices, nonzero padding and stale height totals on saved Word cells", async () => {
+  const values = [2500, 3000, 3500].map(h => h.toString(36).padStart(3, "0")).join("");
+  const read = async (hint: string) => {
+    const { source } = await tableRoundtrip(await savedBoxes(savedGrid(0, "_hdr0_grid_" + hint)));
+    return source.rowHeightsPt;
+  };
+  const heights = "h3_" + values + "_";
+  expect(await read(heights + "1c")).toEqual([25, 30, 35]);
+  for (const bad of ["h1025_" + values + "_1c", "h2_" + values + "_1c", heights + "1", heights + "1d",
+    heights + "1z", heights + "10", "h3_000" + values.slice(3) + "_1c"]) {
+    expect(await read(bad)).toEqual([90]);
+  }
+});
