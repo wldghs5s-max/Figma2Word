@@ -1,6 +1,7 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 
 const picture = (kind: string) => '<w:drawing><wp:anchor relativeHeight="15"><wp:positionH relativeFrom="page"><wp:posOffset>381000</wp:posOffset></wp:positionH>' +
   '<wp:positionV relativeFrom="page"><wp:posOffset>635000</wp:posOffset></wp:positionV><wp:extent cx="1778000" cy="762000"/>' +
@@ -18,6 +19,40 @@ async function convert(xml: string) {
   const pkg = new JSZip().file("word/document.xml", '<w:document><w:body><w:p><w:r>' + xml + '</w:r></w:p></w:body></w:document>');
   return new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
 }
+
+function textBox(paragraphs: string, cell = false) {
+  return '<w:pict><v:rect id="s_0_0" o:spid="_x0000_s1200" alt="' + (cell ? "flow_tbl_0_c_0_0" : "Label") +
+    '" style="position:absolute;margin-left:20pt;margin-top:80pt;width:270pt;height:160pt" filled="f" stroked="f">' +
+    '<v:textbox inset="0,0,0,0"><w:txbxContent>' + paragraphs + '</w:txbxContent></v:textbox></v:rect></w:pict>';
+}
+
+it.each(["VML", "DrawingML"])("preserves blank paragraphs and distinct manual breaks in %s text", async kind => {
+  const body = '<w:p/><w:p><w:r><w:t>One</w:t><w:br/></w:r></w:p><w:p></w:p><w:p w:rsidR="12345678"/>' +
+    '<w:p><w:r><w:t>Two</w:t></w:r></w:p><w:p/>';
+  const input = kind === "VML" ? textBox(body) : picture("rect").replace(
+    /<w:txbxContent>[\s\S]*?<\/w:txbxContent>/, "<w:txbxContent>" + body + "</w:txbxContent>");
+  const direct = await convert(input);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  for (const result of [direct, via]) {
+    expect(result.canvasDocument.pages[0].elements[0].textRuns?.map(r => r.text).join("")).toBe("\nOne\n\n\n\nTwo\n");
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    const lines = section.match(/<hp:subList\b[\s\S]*?<\/hp:subList>/)?.[0];
+    expect(lines?.match(/<hp:p\b/g)).toHaveLength(7);
+  }
+});
+
+it("retains self-closing paragraphs at both edges and inside a saved Word cell", async () => {
+  const input = textBox('<w:p/><w:p><w:r><w:t>A</w:t></w:r></w:p><w:p w:rsidR="12345678"/>' +
+    '<w:p/><w:p><w:r><w:t>B</w:t></w:r></w:p><w:p/>', true);
+  const direct = await convert(input);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  for (const result of [direct, via]) {
+    const cell = result.canvasDocument.pages[0].elements[0].tableData!.cells[0][0];
+    expect(cell.paragraphs?.map(p => p.map(r => r.text).join(""))).toEqual(["", "A", "", "", "B", ""]);
+  }
+});
 
 it.each([false, true])("renders a Word shape once with its editable label (compatibility copy: %s)", async withFallback => {
   const src = picture("roundRect");

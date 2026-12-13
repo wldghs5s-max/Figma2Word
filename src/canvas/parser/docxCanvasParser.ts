@@ -460,6 +460,20 @@ function endMarkRun(xml: string, runs: CanvasTextRun[], style: PartialParagraphS
   return run;
 }
 
+/** Text boxes use one editable stream. Every paragraph boundary contributes
+ * a line break, even beside an empty paragraph or an explicit w:br. */
+function finishShapeParagraph(
+  xml: string, runs: CanvasTextRun[], style: PartialParagraphStyle, sheet: WordStyleSheet, last: boolean
+) {
+  if (last) {
+    if (runs.length) endMarkRun(xml, runs, style, sheet);
+    return;
+  }
+  const tail = runs.at(-1);
+  if (tail && !tail.inlinePicture && !tail.listTabWidthPt) tail.text += "\n";
+  else runs.push({ ...wordRunStyle(paragraphMark(xml).mark ?? "", style, sheet), text: "\n" });
+}
+
 function breakHangulWords(style: PartialParagraphStyle, runs: CanvasTextRun[]) {
   if (style.wordWrap === false && runs.some(r => /[가-힣]/u.test(r.text))) return true;
   return undefined;
@@ -2183,8 +2197,7 @@ export class DocxCanvasParser {
 
     const align: "left" | "center" | "right" | "justify" = resolveWordAlign(shapeXml) || "left";
 
-    const pRegex = /<w:p[\s>][\s\S]*?<\/w:p>/g;
-    const paragraphs = Array.from(shapeXml.matchAll(pRegex)).map((m) => m[0]);
+    const paragraphs = outerWordElements(shapeXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
     // Measure the actual Word layout first. Only restore a matching, single
     // Figma paragraph for downstream renderers, never inherited spacing.
     const authored = heightHint && (cellShape || exportedShapeId) && paragraphs.length === 1
@@ -2231,7 +2244,7 @@ export class DocxCanvasParser {
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap);
       if (wordBoxWrap && !savedParagraph) unfittedWordWrap = pStyle.wordWrap ?? true;
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, width, relsMap);
-      if (pRuns.length && pIdx === parasToProcess.length - 1) endMarkRun(pXml, pRuns, pStyle, styleSheet);
+      finishShapeParagraph(pXml, pRuns, pStyle, styleSheet, pIdx === parasToProcess.length - 1);
       if (pRuns.length === 0) continue;
       const hasPicture = pRuns.some(r => r.inlinePicture);
       // A real paragraph indent survives even if the box was resized and
@@ -2272,12 +2285,6 @@ export class DocxCanvasParser {
               wrap === "none" && isWordToggleEnabled(pXml, "w:wordWrap") === false) {
             singleLine = true;
           }
-        }
-      }
-      if (textRuns.length > 0) {
-        const lastRun = textRuns[textRuns.length - 1];
-        if (!lastRun.text.endsWith("\n")) {
-          lastRun.text += "\n";
         }
       }
       textRuns.push(...pRuns);
@@ -2791,11 +2798,13 @@ export class DocxCanvasParser {
         const content = dXml.match(/<w:txbxContent\b[^>]*>([\s\S]*?)<\/w:txbxContent>/)?.[1] ?? "";
         const runs: CanvasTextRun[] = [];
         let paragraphAlign: CanvasElement["paragraphAlign"];
-        for (const [i, paragraph] of outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).entries()) {
+        const paragraphs = outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g);
+        for (const [i, paragraph] of paragraphs.entries()) {
           const paragraphStyle = this.resolveParagraphStyle(paragraph.xml, sheet, false);
           if (!i) paragraphAlign = paragraphStyle.align;
-          if (i && runs.length) runs[runs.length - 1].text += "\n";
-          runs.push(...this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet));
+          const pRuns = this.extractRunsFromParagraphXml(paragraph.xml, paragraphStyle, sheet);
+          finishShapeParagraph(paragraph.xml, pRuns, paragraphStyle, sheet, i === paragraphs.length - 1);
+          runs.push(...pRuns);
         }
         const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
         elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx),
