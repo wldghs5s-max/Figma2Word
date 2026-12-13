@@ -25,7 +25,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
-import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
+import { cellLineFragments, wordCellContent, wordGridSizes, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThemeFonts.js";
 import { WordThemeColors } from "./wordThemeColors.js";
@@ -1122,7 +1122,12 @@ function wordTableElement(table: WordTableSource, part: WordTableFragment,
       (part.continuation ? `_part_${part.continuation}` : ""),
     name: `Table ${block}`,
     type: "table",
-    bounds: { x: table.x, y: y + part.above, width: table.width, height: part.height },
+    bounds: {
+      x: Math.round(table.x * 100) / 100,
+      y: Math.round((y + part.above) * 100) / 100,
+      width: table.width,
+      height: part.height,
+    },
     zIndex,
     style: { strokeColor: first?.borderColor, strokeWidth: first?.borderWidth },
     tableData: part.data,
@@ -2780,14 +2785,9 @@ export class DocxCanvasParser {
     if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
     const knownWidths = rawColWidthsPt.filter(w => Number.isFinite(w) && w > 0);
     const typicalWidth = knownWidths.length ? knownWidths.reduce((a, b) => a + b, 0) / knownWidths.length : maxWidthPt / colCount;
-    const colWidthsPt = Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
-    const totalRawW = colWidthsPt.reduce((a, b) => a + b, 0);
-    if (totalRawW > maxWidthPt && totalRawW > 0) {
-      const ratio = maxWidthPt / totalRawW;
-      for (let i = 0; i < colWidthsPt.length; i++) {
-        colWidthsPt[i] = Math.round(colWidthsPt[i] * ratio * 100) / 100;
-      }
-    }
+    const widths = Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
+    const totalRawW = widths.reduce((a, b) => a + b, 0);
+    const colWidthsPt = wordGridSizes(widths, totalRawW > maxWidthPt ? maxWidthPt / totalRawW : 1);
 
     const activeVMerge: Array<CanvasTableCell | null> = Array(colCount).fill(null);
     const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();

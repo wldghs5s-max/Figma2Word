@@ -2,6 +2,22 @@ import type { CanvasCellBorders, CanvasCellParagraph, CanvasTableCell, CanvasTab
 import { needsBorderLines } from "../geometry/tableEdges.js";
 import type { wordBorderGrid } from "./wordTableBorders.js";
 
+/** Quantize shared edges, not the individual sizes. Rounding only after
+ * accumulation keeps the last edge at the actual fragment extent, including
+ * when multiple rows share a fractional border or a column is scaled to fit. */
+export function wordGridSizes(sizes: number[], scale = 1): number[] {
+  let sum = 0;
+  let previous = 0;
+  return sizes.map(size => {
+    sum += size;
+    // Allow for binary error at an exact half of a hundredth of a point.
+    const edge = Math.round(sum * scale * 100 + 1e-8);
+    const width = edge - previous;
+    previous = edge;
+    return width / 100;
+  });
+}
+
 export interface MeasuredCellParagraph {
   runs: CanvasTextRun[];
   layout: CanvasCellParagraph;
@@ -311,10 +327,13 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     while (stop > cell.row && fixed(stop - 1)) stop--;
     if (stop > cell.row) heights[stop - 1] += cell.heightPt - available;
   }
+  // Keep the full precision for measuring, including page fitting above.
+  // Both renderers use the same final dimensions for ordinary and merged cells.
+  const rowHeightsPt = wordGridSizes(heights);
   for (const row of cells) for (const cell of row) {
     const total = cell.rowSpan
-      ? heights.slice(cell.row, cell.row + cell.rowSpan).reduce((a, b) => a + b, 0)
-      : heights[cell.row];
+      ? rowHeightsPt.slice(cell.row, cell.row + cell.rowSpan).reduce((a, b) => a + b, 0)
+      : rowHeightsPt[cell.row];
     cell.heightPt = Math.round(total * 100) / 100;
   }
   const data: CanvasTableData = {
@@ -322,10 +341,10 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     headerRowCount: repeat || Math.max(0, Math.min(end, table.headerRowCount) - start),
     colCount: table.colWidthsPt.length,
     colWidthsPt: table.colWidthsPt,
-    rowHeightsPt: heights,
+    rowHeightsPt,
     cells,
   };
-  const height = Math.round(heights.reduce((a, b) => a + b, 0) * 100) / 100;
+  const height = Math.round(rowHeightsPt.reduce((a, b) => a + b, 0) * 100) / 100;
   const above = tops[0];
   const below = bottoms[bottoms.length - 1];
   return { data, start, end, above, height, extent: above + height + below, nextMerged, carryLastRow };

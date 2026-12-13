@@ -261,3 +261,67 @@ it("reserves a merged cell's top and bottom strokes on the rows they actually to
     }
   }
 });
+
+async function fractionalGrid(widths: number[], columns: number, count: number, merged = false) {
+  const rules = ["top", "bottom", "left", "right", "insideH", "insideV"]
+    .map(side => edge(side, "123456", "single", 5)).join("");
+  const cols = widths.map(width => '<w:gridCol w:w="' + width + '"/>').join("");
+  const rows = Array.from({ length: count }, (_, r) => row(
+    r === 0 ? "<w:trPr><w:tblHeader/></w:trPr>" : "",
+    ...Array.from({ length: columns }, (_, c) => {
+      const merge = merged && c === 0 && r % 3 !== 2 ? (r % 3 ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') : "";
+      return cell(merge).replace("<w:p>", '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="400"/></w:pPr>')
+        .replace(">A<", ">" + r + "-" + c + "<");
+    }))).join("");
+  const xml = '<w:document><w:body><w:tbl><w:tblPr>' + grid(rules) +
+    '</w:tblPr><w:tblGrid>' + cols + '</w:tblGrid>' + rows + '</w:tbl><w:sectPr>' +
+    '<w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/>' +
+    '</w:sectPr></w:body></w:document>';
+  const pipeline = new CanvasPipeline();
+  const direct = await pipeline.convertDocxToHwpx(await new JSZip().file("word/document.xml", xml)
+    .generateAsync({ type: "nodebuffer" }));
+  const via = await pipeline.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  return Promise.all([direct, via].map(async output => {
+    const zip = await JSZip.loadAsync(output.hwpxBuffer!);
+    const section = await zip.file("Contents/section0.xml")!.async("string");
+    const tables = output.canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData));
+    return tables.map((t, i) => ({
+      bounds: t.bounds, data: t.tableData!, xml: section.match(/<hp:tbl\b[\s\S]*?<\/hp:tbl>/g)![i],
+    }));
+  }));
+}
+
+it.each([false, true])("rounds shared row edges once through each page of a fine grid (merged %s)", async merged => {
+  const [direct, via] = await fractionalGrid([3600, 3600], 2, 42, merged);
+  expect(direct.length).toBeGreaterThan(1);
+  expect(via).toHaveLength(direct.length);
+  for (const pages of [direct, via]) {
+    for (const { bounds, data, xml } of pages) {
+      const edges = Array.from({ length: data.rowCount + 1 }, (_, r) => Math.round(2062.5 * r));
+      const cellSizes = [...xml.matchAll(/<hp:cellSz width="(\d+)" height="(\d+)"/g)];
+      const cells = data.cells.flat();
+      expect(cellSizes).toHaveLength(cells.length);
+      expect(Math.round(bounds.height * 100)).toBe(edges.at(-1));
+      expect(xml).toContain('<hp:sz width="36000" height="' + edges.at(-1) + '"');
+      for (const [i, c] of cells.entries()) {
+        const height = edges[c.row + (c.rowSpan ?? 1)] - edges[c.row];
+        expect(+cellSizes[i][2]).toBe(height);
+        expect(c.heightPt).toBe(height / 100);
+      }
+      expect(data.rowHeightsPt).toEqual(edges.slice(1).map((v, i) => (v - edges[i]) / 100));
+    }
+  }
+});
+
+it.each([7, 11, 13])("distributes a 360pt width over %i columns without moving the last edge", async n => {
+  const edges = Array.from({ length: n + 1 }, (_, c) => Math.round(36000 * c / n));
+  const widths = edges.slice(1).map((v, i) => v - edges[i]);
+  for (const gridWidths of [Array(n).fill(2400), []]) {
+    for (const [table] of await fractionalGrid(gridWidths, n, 2)) {
+      expect(table.bounds.width).toBe(360);
+      expect(table.data.colWidthsPt).toEqual(widths.map(v => v / 100));
+      expect(table.data.cells[0].map(c => c.widthPt)).toEqual(table.data.colWidthsPt);
+      expect([...table.xml.matchAll(/<hp:cellSz width="(\d+)"/g)].map(m => +m[1])).toEqual([...widths, ...widths]);
+    }
+  }
+});
