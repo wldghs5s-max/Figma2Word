@@ -64,8 +64,12 @@ function cellSpacing(cell: CanvasTableCell, offsets: (number | undefined)[], ind
   const offset = offsets[index];
   const before = layout?.spaceBeforePt ?? 0;
   const height = layout?.lineHeightPt;
-  if (offset === undefined) return { before, height };
-  const boundary = before + offset - (offsets[index - 1] ?? offset);
+  const previous = offsets[index - 1];
+  const carry = previous === undefined ? undefined : layouts?.[index - 1]?.autoLines?.metrics?.nextBeforePt;
+  // A measured picture group ends at the line box boundary even if the
+  // next paragraph has no font metrics. Retain the fallback for clipped rows.
+  if (offset === undefined) return { before: layout?.autoLines?.metrics ? before : before + (carry ?? 0), height };
+  const boundary = before + offset + (carry ?? -(previous ?? offset));
   const next = offsets[index + 1];
   const gap = next === undefined ? 0 : (layouts?.[index + 1]?.spaceBeforePt ?? 0) + next - offset;
   const keepHeight = (i: number) => layouts?.[i]?.wrappedLines || layouts?.[i]?.autoLines ||
@@ -2205,15 +2209,15 @@ ${paraPrEntries}
           const layout = cell.paragraphLayouts?.[index];
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
           const adjusted = cellSpacing(cell, offsets, index);
-          const percentages = offsets[index] === undefined ? undefined : layout?.autoLines?.metrics?.spacingPct;
+          const metrics = offsets[index] === undefined ? undefined : layout?.autoLines?.metrics;
           const maxFs = para.reduce((max, run) => Math.max(max, textFontSize(run)), 10);
           const paraId = (line: number, count: number) => p.getParaPrId(
             layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt, spacing?.lineHeightRule,
-            percentages?.[line] ?? spacing?.lineHeightPct,
-            para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : 0,
+            metrics?.spacingPct[line] ?? spacing?.lineHeightPct,
+            para.length ? maxFs : layout?.fontSizePt, line === 0 ? adjusted.before : metrics?.beforePt?.[line],
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0,
-            { gapPt: percentages ? layout?.autoLines?.metrics?.gapPt : undefined,
-              breakBeforePicture: percentages ? layout?.autoLines?.metrics?.breakBeforePicture : undefined,
+            { gapPt: metrics?.wrappedGapsPt?.[line] ?? metrics?.gapPt,
+              breakBeforePicture: metrics?.breakBeforePicture,
               breakHangulWords: layout?.breakHangulWords });
           p.characters.calibri.observe(para, innerWidth, layout?.paragraphIndent);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.characters, p.renderPicture,

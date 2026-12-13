@@ -734,3 +734,105 @@ it("remaps double-digit IDs without treating escaped text as HWPX markup", async
     for (const [i, match] of runs.entries()) expect(resolve(match[1])).toContain('textColor="#' + color(i) + '"');
   }
 });
+
+function wrappedPictures(sequence: string, kind: string) {
+  const icon = (height: number) => kind === "drawing"
+    ? asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="1143000" cy="' + height * 12700 + '"'))
+    : inlineVmlImage.replace("12pt;height:8pt", "90pt;height:" + height + "pt");
+  const content = Array.from(sequence, c => c === "|" ? "<w:br/>" : icon(c === "s" ? 5 : 24)).join("");
+  return paragraph("").replace("<w:t></w:t>", content)
+    .replace('w:line="400" w:lineRule="exact"', 'w:line="240" w:lineRule="auto"');
+}
+
+async function cellPictureSpacing(buffer: Uint8Array) {
+  const pkg = await JSZip.loadAsync(buffer);
+  const section = await pkg.file("Contents/section0.xml")!.async("string");
+  const header = await pkg.file("Contents/header.xml")!.async("string");
+  const cell = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+  return Array.from(cell.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"[^>]*>([\s\S]*?)<\/hp:p>/g), m => {
+    const style = header.match(new RegExp('<hh:paraPr id="' + m[1] + '"[^>]*>[\\s\\S]*?</hh:paraPr>'))![0];
+    const [, type, value] = style.match(/<hh:lineSpacing type="(\w+)" value="(\d+)"/)!;
+    const before = Number(style.match(/<hc:prev value="(-?\d+)"/)![1]) / 200;
+    return { pictures: m[2].match(/<hp:pic\b/g)?.length ?? 0, type, value: Number(value), before };
+  });
+}
+
+it.each(["drawing", "vml"])("keeps %s wraps editable and positions the picture after a manual break", async kind => {
+  // The two picture tops are 7pt apart. The next hard line needs 31pt
+  // instead of 24 + 2, so only that boundary gets an extra 5pt.
+  const row = wrappedPictures("st|s", kind);
+  for (const { hwpxBuffer } of await paths("body", row, true, row)) {
+    const [first, second, ...rest] = await cellPictureSpacing(hwpxBuffer!);
+    expect(first).toMatchObject({ pictures: 2, type: "BETWEEN_LINES", value: 400 });
+    expect(second).toMatchObject({ pictures: 1, before: 5 });
+    expect(rest).toEqual([]);
+  }
+});
+
+it.each(["st", "ts"])("corrects the next paragraph after a wrapped %s picture pair", async pair => {
+  const row = wrappedPictures(pair, "vml") + wrappedPictures("s", "vml");
+  for (const { hwpxBuffer } of await paths("body", row, true, row)) {
+    const [first, second] = await cellPictureSpacing(hwpxBuffer!);
+    // The first paragraph occupies 12 + 26pt. Its top inset is 5pt for
+    // the short first picture, zero for the tall one. The next inset is 5pt.
+    const advance = first.type === "PERCENT" ? 29 * first.value / 100 : 29 + first.value / 100;
+    expect(advance + second.before).toBeCloseTo(pair === "st" ? 38 : 43, 2);
+  }
+});
+
+it("fits all three wrapped picture tops instead of stretching the final interval", async () => {
+  const row = wrappedPictures("sts", "drawing");
+  for (const { hwpxBuffer } of await paths("body", row, true, row)) {
+    // Desired top offsets 0, 7, 38pt. A 132% pitch gives 0, 6.6, 38.28pt.
+    expect(await cellPictureSpacing(hwpxBuffer!)).toEqual([
+      { pictures: 3, type: "PERCENT", value: 132, before: 0 },
+    ]);
+  }
+});
+
+it("keeps separate gaps for consecutive wrapped lines and only adjusts the final break", async () => {
+  const row = wrappedPictures("st|ts|t", "vml");
+  for (const { hwpxBuffer } of await paths("body", row, true, row)) {
+    const [first, second, last] = await cellPictureSpacing(hwpxBuffer!);
+    expect(first).toMatchObject({ pictures: 2, type: "BETWEEN_LINES", value: 400 });
+    expect(second).toMatchObject({ pictures: 2, type: "BETWEEN_LINES", value: 1400, before: 0 });
+    expect(last).toMatchObject({ pictures: 1, before: -5 });
+  }
+});
+
+it("limits the worst adjacent gap when fitting four automatic picture lines", async () => {
+  const row = wrappedPictures("stts", "drawing").replace("</w:pPr>",
+    '<w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="20"/></w:rPr></w:pPr>');
+  for (const { hwpxBuffer } of await paths("body", row, true, row)) {
+    // At 123% the largest cumulative error is smaller, but the middle
+    // interval misses by 2.84pt, worse than the original maximum of 2.41pt.
+    expect(await cellPictureSpacing(hwpxBuffer!)).toEqual([
+      { pictures: 4, type: "PERCENT", value: 121, before: 0 },
+    ]);
+  }
+});
+
+it.each(["s|t", "st|t"])("carries the final hard line's inset into a new paragraph after %s", async sequence => {
+  const row = wrappedPictures(sequence, "vml") + wrappedPictures("s", "vml");
+  for (const { hwpxBuffer } of await paths("body", row, true, row)) {
+    const [, tall, next] = await cellPictureSpacing(hwpxBuffer!);
+    // A 24pt picture uses a 26pt line. The next 5pt picture starts
+    // another 5pt below its line top, including percentage rounding.
+    expect(tall.type).toBe("PERCENT");
+    expect(24 * tall.value / 100 + next.before).toBeCloseTo(31, 2);
+  }
+});
+
+it.each(["ts", "st", "ss"])("ends a wrapped %s group at the start of the following unmeasured text", async pair => {
+  const row = wrappedPictures(pair, "vml").replace("height:24pt", "height:40pt") +
+    paragraph("Next").replace('w:line="400" w:lineRule="exact"', 'w:line="240" w:lineRule="auto"');
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", row, true, row)) {
+    const cell = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!.cells[0][0];
+    expect(cell.paragraphLayouts?.[1].autoLines?.metrics).toBeUndefined();
+    const [first, next] = await cellPictureSpacing(hwpxBuffer!);
+    const height = pair === "ss" ? 10 : 45;
+    const pitch = first.type === "PERCENT" ? height * first.value / 100 : height + first.value / 100;
+    const inset = pair.startsWith("s") ? 5 : 0;
+    expect(inset + pitch + next.before).toBeCloseTo(pair === "ss" ? 24 : 54, 2);
+  }
+});

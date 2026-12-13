@@ -619,6 +619,53 @@ export function wordBarePictureLine(mark: CanvasTextRun, picturePt: number) {
   return { height, baseline };
 }
 
+/** Fit a single editable paragraph to the measured picture tops. A gap
+ * adds the same distance after every line. A percentage scales each image.
+ * Compare cumulative offsets so that small errors do not stack up. */
+function wrappedPictureSpacing(rows: ManualLine[], start: number, end: number, originalPct: number) {
+  const steps: { em: number; extra: number }[] = [];
+  const extraPct = Math.round(originalPct) - 100;
+  let limit = 0;
+  for (let i = start; i < end - 1; i++) {
+    const { height, leading, em } = rows[i];
+    // Work in hundredths of a point above the height of the picture.
+    const extra = (height - em + rows[i + 1].leading - leading) * 100;
+    steps.push({ em, extra });
+    limit = Math.max(limit, Math.abs(extraPct * em - extra));
+  }
+
+  function fit(rule: "gap" | "percent") {
+    // Keep the worst adjacent interval at least as accurate as the
+    // original percentage. Intersect the allowed integer ranges.
+    let lo = 0, hi = Number.MAX_SAFE_INTEGER;
+    for (const { em, extra } of steps) {
+      const unit = rule === "gap" ? 1 : em;
+      lo = Math.max(lo, Math.ceil((extra - limit) / unit - 1e-8));
+      hi = Math.min(hi, Math.floor((extra + limit) / unit + 1e-8));
+    }
+    if (lo > hi) return { value: 0, error: Infinity };
+    function error(value: number) {
+      let offset = 0, peak = 0;
+      for (const { em, extra } of steps) {
+        offset += value * (rule === "gap" ? 1 : em) - extra;
+        peak = Math.max(peak, Math.abs(offset));
+      }
+      return peak;
+    }
+    // The maximum absolute cumulative error is convex in either rule.
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (error(mid) <= error(mid + 1)) hi = mid;
+      else lo = mid + 1;
+    }
+    return { value: lo, error: error(lo) };
+  }
+  const gap = fit("gap"), percent = fit("percent");
+  return gap.error <= percent.error
+    ? { gapPt: gap.value / 100, pct: 100 }
+    : { gapPt: 0, pct: 100 + percent.value };
+}
+
 /** Each hard break becomes a new HWPX paragraph. Use the actual picture
  * height as its em and put the first baseline offset in the cell margin. */
 export function wordBarePictureLines(
@@ -646,20 +693,38 @@ export function wordBarePictureLines(
     rows.push({ height, leading: baseline - em, em });
   }
   if (!rows.length || rows.length !== lines.length) return;
-  // Each soft-wrapped group shares one style. Retain its original
-  // percentage and still apply the measured offsets at the cell edges.
   const spacing = manualLineSpacing(rows).spacingPct;
-  const spacingPct: number[] = [];
+  const spacingPct: number[] = [], gaps: number[] = [], before: number[] = [];
+  let residual = 0;
   for (let i = 0; i < lines.length;) {
     let end = i + 1;
     while (end < lines.length && lines[end].start === lines[end - 1].end) end++;
-    spacingPct.push(end === i + 1 ? spacing[i] : mark.lineHeightPct ?? 120);
+    const wrap = end > i + 1 ? wrappedPictureSpacing(rows, i, end, mark.lineHeightPct ?? 120) : undefined;
+    before.push(residual);
+    const pct = wrap?.pct ?? spacing[i];
+    const gap = wrap?.gapPt ?? 0;
+    spacingPct.push(pct);
+    gaps.push(gap);
+
+    // At a manual break include the next line's inset. At a real
+    // paragraph boundary stop at the line box edge; the next paragraph
+    // supplies its own inset, if known.
+    residual = 0;
+    if (wrap || (i > 0 && end === rows.length)) {
+      residual = (rows[end]?.leading ?? 0) - rows[i].leading;
+      for (let j = i; j < end; j++) {
+        residual += rows[j].height - rows[j].em * pct / 100 - gap;
+      }
+    }
     i = end;
   }
   const last = rows.at(-1)!;
   return {
     count: lines.length, heightPt: last.height, metrics: {
       spacingPct, totalHeightPt: wordTextHeight(lines),
+      wrappedGapsPt: gaps.some(Boolean) ? gaps : undefined,
+      beforePt: before.some(Boolean) ? before : undefined,
+      nextBeforePt: rows.length > 1 ? residual : undefined,
       firstLeadingPt: rows[0].leading, lastTrailingPt: last.height - last.leading - last.em,
     },
   };

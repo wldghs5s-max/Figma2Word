@@ -311,6 +311,10 @@ export interface CanvasCellParagraph {
       beforePt?: number[];
       /** Constant gap between variable-height lines in an editable picture paragraph. */
       gapPt?: number;
+      /** Picture-only soft wraps. Zero selects the corresponding percentage instead. */
+      wrappedGapsPt?: number[];
+      /** Signed distance to the next paragraph start after the final picture line, including zero. */
+      nextBeforePt?: number;
       /** A Korean word ends the line immediately before an inline picture. */
       breakBeforePicture?: boolean;
     };
