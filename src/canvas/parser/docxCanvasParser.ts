@@ -1642,8 +1642,6 @@ function fixedGridWidths(grid: WordGrid, availablePt: number) {
   const { colCount, rows, rawColWidthsPt } = grid;
   if (rawColWidthsPt.length === colCount && rawColWidthsPt.every(w => w > 0 && Number.isFinite(w))) return;
   const properties = grid.tblPrXml.split(/<w:tblPrChange\b/, 1)[0];
-  const layout = properties.match(/<w:tblLayout\b[^>]*>/)?.[0] ?? "";
-  if (parseXmlAttributes(layout)["w:type"] !== "fixed") return;
 
   const declared = tableWidthHint(properties, "tblW");
   const total = declared && declared["w:type"] === "dxa" ? absoluteTwips(declared["w:w"]) : 0;
@@ -1817,7 +1815,7 @@ function wordCellVisibility(xml: string, styles: WordStyleSheet) {
     if (start === undefined) continue;
     const grid = wordTableGrid(xml.slice(start, match.index + match[0].length));
     if (!grid) continue;
-    const styleAt = styles.tables.forTable(grid.tblPrXml, grid.rows.length, grid.colCount);
+    const { cellStyleAt: styleAt } = styles.tables.forTable(grid.tblPrXml, grid.rows.length, grid.colCount);
     for (const [r, row] of grid.rows.entries()) {
       let col = row.before;
       for (const cell of row.cells) {
@@ -4037,12 +4035,12 @@ export class DocxCanvasParser {
     const tableMargins = wordCellMargins(tblPrXml, "tblCellMar", rtl);
 
     const borders = wordBorderGrid(readWordBorders(tblPrXml, "tblBorders", styleSheet.theme), rows.length, colCount, rtl);
-    const cellStyleAt = styleSheet.tables.forTable(tblPrXml, rows.length, colCount);
+    const { cellStyleAt, fixed } = styleSheet.tables.forTable(tblPrXml, rows.length, colCount);
     // Reject an unrepresentable grid before allocating rectangular occupancy arrays in the renderers.
     if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
     const knownWidths = rawColWidthsPt.filter(w => Number.isFinite(w) && w > 0);
     const typicalWidth = knownWidths.length ? knownWidths.reduce((a, b) => a + b, 0) / knownWidths.length : maxWidthPt / colCount;
-    const widths = fixedGridWidths(grid, maxWidthPt) ??
+    const widths = (fixed ? fixedGridWidths(grid, maxWidthPt) : undefined) ??
       Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
     const totalRawW = widths.reduce((a, b) => a + b, 0);
     const colWidthsPt = gridTrackSizes(widths, totalRawW > maxWidthPt ? maxWidthPt / totalRawW : 1);

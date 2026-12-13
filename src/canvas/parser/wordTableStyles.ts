@@ -61,7 +61,14 @@ function bandSizes(xml: string): BandSizes {
   return sizes;
 }
 
+// An explicit autofit cancels a fixed layout inherited from an ancestor.
+function fixedLayout(xml: string) {
+  const tag = xml.match(/<w:tblLayout\b[^>]*>/)?.[0];
+  if (tag) return parseXmlAttributes(tag)["w:type"] === "fixed";
+}
+
 interface Definition<T> {
+  fixed?: boolean;
   basedOn?: string;
   bands: BandSizes;
   rules: Map<string, T>;
@@ -86,7 +93,7 @@ export class WordTableStyles<T extends WordBorderProperties & WordCellLayout> {
       return "";
     });
     rules.set("wholeTable", merge(read(base), rules.get("wholeTable")));
-    this.definitions.set(id, { basedOn: value(base, "basedOn"), bands: bandSizes(base), rules });
+    this.definitions.set(id, { basedOn: value(base, "basedOn"), fixed: fixedLayout(base), bands: bandSizes(base), rules });
     if (isDefault) this.defaultId = id;
   }
 
@@ -103,7 +110,9 @@ export class WordTableStyles<T extends WordBorderProperties & WordCellLayout> {
     }
     const rules = new Map<string, T>();
     const sizes: BandSizes = {};
+    let fixed = false;
     for (const definition of chain) {
+      fixed = definition.fixed ?? fixed;
       Object.assign(sizes, definition.bands);
       for (const [name, props] of definition.rules) {
         const inherited = rules.get(name);
@@ -119,7 +128,7 @@ export class WordTableStyles<T extends WordBorderProperties & WordCellLayout> {
     const firstCol = flag("firstColumn", 0x80), lastCol = flag("lastColumn", 0x100);
     const rowBand = flag("noHBand", 0x200) ? 0 : sizes.row ?? 0;
     const colBand = flag("noVBand", 0x400) ? 0 : sizes.column ?? 0;
-    return (row: number, col: number, span: number): Partial<T> => {
+    const cellStyleAt = (row: number, col: number, span: number): Partial<T> => {
       let result: Partial<T> = rules.get("wholeTable") ?? {};
       const apply = (name: string) => { result = merge<Partial<T>>(result, rules.get(name)); };
       const top = firstRow && row === 0, bottom = lastRow && row === rows - 1;
@@ -136,5 +145,6 @@ export class WordTableStyles<T extends WordBorderProperties & WordCellLayout> {
       if (bottom && right) apply("seCell");
       return result;
     };
+    return { cellStyleAt, fixed: fixedLayout(tblPr) ?? fixed };
   }
 }

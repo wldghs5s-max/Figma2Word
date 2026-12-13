@@ -64,3 +64,44 @@ it("respects explicitly disabled Word header and banding flags", async () => {
   expect(cells.map(c => c.backgroundColor)).toEqual(cells.map((_, i) => i === 7 ? "#FFD17A" : "#F8F4EC"));
   expect(cells[0].textRuns[0].fontWeight).toBe(400);
 });
+
+const fixedLayout = '<w:tblLayout w:type="fixed"/>';
+const autoLayout = '<w:tblLayout w:type="autofit"/>';
+
+async function inheritedWidths(parent: string, child: string, direct: string, options: {
+  defaultStyle?: boolean; conditional?: string; percentage?: boolean;
+} = {}) {
+  const { defaultStyle, conditional = "", percentage } = options;
+  const base = '<w:style w:type="table" w:styleId="Base"><w:tblPr>' + parent + "</w:tblPr>" + conditional + "</w:style>";
+  const derived = '<w:style w:type="table" w:styleId="Child"' + (defaultStyle ? ' w:default="1"' : "") +
+    '><w:basedOn w:val="Base"/><w:tblPr>' + child + "</w:tblPr></w:style>";
+  const props = (defaultStyle ? "" : '<w:tblStyle w:val="Child"/>') + direct +
+    (percentage ? '<w:tblW w:type="pct" w:w="75%"/>' : "");
+  const cells = (percentage ? [1000, 1250, 2750] : [1080, 1350, 2970]).map((w, i) =>
+    '<w:tc><w:tcPr><w:tcW w:type="' + (percentage ? "pct" : "dxa") + '" w:w="' + w + '"/></w:tcPr>' +
+    '<w:p><w:r><w:t>R' + i + "</w:t></w:r></w:p></w:tc>").join("");
+  const xml = "<w:document><w:body><w:tbl><w:tblPr>" + props + "</w:tblPr><w:tr>" + cells +
+    '</w:tr></w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:left="600" w:right="600"/>' +
+    "</w:sectPr></w:body></w:document>";
+  const pkg = new JSZip().file("word/document.xml", xml).file("word/styles.xml", "<w:styles>" + base + derived + "</w:styles>");
+  const result = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  return result.canvasDocument.pages[0].elements[0].tableData!.colWidthsPt;
+}
+
+it.each([false, true])("inherits the base table layout without a grid (default style %s)", async defaultStyle => {
+  for (const percentage of [false, true]) {
+    expect(await inheritedWidths(fixedLayout, "", "", { defaultStyle, percentage })).toEqual([54, 67.5, 148.5]);
+  }
+});
+
+it("lets child and direct layouts override the parent independently", async () => {
+  expect(await inheritedWidths(autoLayout, fixedLayout, "")).toEqual([54, 67.5, 148.5]);
+  expect(await inheritedWidths(fixedLayout, autoLayout, "")).toEqual([120, 120, 120]);
+  expect(await inheritedWidths(fixedLayout, "", autoLayout)).toEqual([120, 120, 120]);
+  expect(await inheritedWidths("", autoLayout, fixedLayout)).toEqual([54, 67.5, 148.5]);
+});
+
+it("does not promote conditional row formatting to a table layout", async () => {
+  const conditional = '<w:tblStylePr w:type="firstRow"><w:tblPr>' + fixedLayout + "</w:tblPr></w:tblStylePr>";
+  expect(await inheritedWidths("", "", '<w:tblLook w:firstRow="1"/>', { conditional })).toEqual([120, 120, 120]);
+});
