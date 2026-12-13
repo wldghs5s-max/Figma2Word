@@ -191,10 +191,15 @@ function resolveWordAlign(pXml: string): "left" | "center" | "right" | "justify"
 }
 
 /** A paragraph contributes its own side of the gap unless it suppresses that side for a like style. */
-function paragraphGap(previous: PartialParagraphStyle | undefined, current: PartialParagraphStyle): number {
+function paragraphSpacing(previous: PartialParagraphStyle | undefined, current: PartialParagraphStyle) {
   const same = previous && previous.paragraphStyleId === current.paragraphStyleId;
   const after = same && previous.contextualSpacing ? 0 : previous?.spaceAfterPt ?? 0;
   const before = same && current.contextualSpacing ? 0 : current.spaceBeforePt ?? 0;
+  return { before, after };
+}
+
+function paragraphGap(previous: PartialParagraphStyle | undefined, current: PartialParagraphStyle): number {
+  const { before, after } = paragraphSpacing(previous, current);
   return Math.max(0, before, after);
 }
 
@@ -2526,9 +2531,10 @@ export class DocxCanvasParser {
     let singleLine: boolean | undefined;
     let unfittedWordWrap: boolean | undefined;
 
+    const shapeStyles = this.shapeParagraphStyles(parasToProcess, styleSheet, savedInline || !!wordBoxWrap);
     for (let pIdx = 0; pIdx < parasToProcess.length; pIdx++) {
       const pXml = parasToProcess[pIdx];
-      const pStyle = this.resolveParagraphStyle(pXml, styleSheet, savedInline || !!wordBoxWrap || parasToProcess.length > 1);
+      const pStyle = shapeStyles[pIdx];
       if (vmlTextBox && parasToProcess.length === 1) vmlTextBox.wordWrap = pStyle.wordWrap;
       if (wordBoxWrap && !savedParagraph) unfittedWordWrap = pStyle.wordWrap ?? true;
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
@@ -2831,6 +2837,18 @@ export class DocxCanvasParser {
     return out;
   }
 
+  /** Apply contextual spacing while the original style ids are available.
+   * Shape paragraphs retain both sides of a gap for editing and export. */
+  private shapeParagraphStyles(paragraphs: string[], sheet: WordStyleSheet, nativeFlow = false) {
+    const styles = paragraphs.map(xml => this.resolveParagraphStyle(xml, sheet, nativeFlow || paragraphs.length > 1));
+    for (let i = 1; i < styles.length; i++) {
+      const { after, before } = paragraphSpacing(styles[i - 1], styles[i]);
+      styles[i - 1].spaceAfterPt = after;
+      styles[i].spaceBeforePt = before;
+    }
+    return styles;
+  }
+
   private resolveParagraphStyle(
     pXml: string,
     styleSheet: WordStyleSheet,
@@ -3110,9 +3128,10 @@ export class DocxCanvasParser {
         let paragraphIndent: CanvasParagraphIndent | undefined;
         let vmlTextBox: CanvasElement["vmlTextBox"];
         const paragraphs = outerWordElements(content, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g);
+        const shapeStyles = this.shapeParagraphStyles(paragraphs.map(p => p.xml), sheet);
         const inner = widthPt - (shape.innerPaddingPt?.left ?? 0) - (shape.innerPaddingPt?.right ?? 0);
         for (const [i, paragraph] of paragraphs.entries()) {
-          const paragraphStyle = this.resolveParagraphStyle(paragraph.xml, sheet, paragraphs.length > 1);
+          const paragraphStyle = shapeStyles[i];
           if (!i) paragraphAlign = paragraphStyle.align;
           const indent = wordIndent(paragraphStyle, undefined, inner);
           if (paragraphs.length === 1) {

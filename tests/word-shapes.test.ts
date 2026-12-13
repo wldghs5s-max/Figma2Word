@@ -209,6 +209,39 @@ it.each(["exact", "atLeast"])("keeps a DrawingML text box's %s spacing when the 
   expect(content).toContain('<w:wordWrap w:val="1"/>');
 });
 
+it.each(["VML", "DrawingML"])("suppresses each side of a contextual gap separately inside a %s shape", async kind => {
+  const same = '<w:pStyle w:val="Entry"/>';
+  const reset = '<w:contextualSpacing w:val="0"/>';
+  const other = '<w:pStyle w:val="Other"/>';
+  const p = (text: string, props: string) => '<w:p><w:pPr>' + props +
+    '<w:spacing w:before="240" w:after="160" w:line="400" w:lineRule="exact"/></w:pPr>' +
+    '<w:r><w:t>' + text + '</w:t></w:r></w:p>';
+  const body = p("First", same) + p("Second", same) + p("Third", same + reset) + p("Fourth", same) + p("Last", other);
+  const shape = kind === "VML" ? textBox(body) : picture("rect").replace(
+    /<w:txbxContent>[\s\S]*?<\/w:txbxContent>/, "<w:txbxContent>" + body + "</w:txbxContent>");
+  const styles = '<w:styles><w:style w:type="paragraph" w:styleId="Entry"><w:pPr><w:contextualSpacing/>' +
+    '</w:pPr></w:style><w:style w:type="paragraph" w:styleId="Other"><w:basedOn w:val="Entry"/></w:style></w:styles>';
+  const pkg = new JSZip().file("word/styles.xml", styles).file("word/document.xml",
+    "<w:document><w:body><w:p><w:r>" + shape + "</w:r></w:p></w:body></w:document>");
+  let source = await pkg.generateAsync({ type: "nodebuffer" });
+  for (let pass = 0; pass < 2; pass++) {
+    const result = await new CanvasPipeline().convertDocxToHwpx(source);
+    const runs = result.canvasDocument.pages[0].elements[0].textRuns!;
+    const margins = runs.flatMap(({ shapeParagraphEnd: m }) => m ? [[m.spaceBeforePt, m.spaceAfterPt]] : []);
+    expect(margins).toEqual([[12, 0], [0, 0], [12, 8], [0, 8], [12, 8]]);
+    const hp = await JSZip.loadAsync(result.hwpxBuffer!);
+    const header = await hp.file("Contents/header.xml")!.async("string");
+    const section = await hp.file("Contents/section0.xml")!.async("string");
+    const box = section.match(/<hp:drawText\b[\s\S]*?<\/hp:drawText>/)![0];
+    const formats = [...box.matchAll(/<hp:p\b[^>]*paraPrIDRef="(\d+)"/g)].map(([, id]) =>
+      header.match(new RegExp('<hh:paraPr id="' + id + '"[^>]*>[\\s\\S]*?</hh:paraPr>'))![0]);
+    // Different styles retain both source settings, with only the larger gap applied.
+    expect(formats.map(f => Number(f.match(/prev value="(\d+)"/)![1]))).toEqual([2400, 0, 2400, 0, 800]);
+    expect(formats.map(f => Number(f.match(/next value="(\d+)"/)![1]))).toEqual([0, 0, 1600, 1600, 1600]);
+    if (!pass) source = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  }
+});
+
 it.each(["VML", "DrawingML"])("retains editable paragraphs and their separate line rules in a %s shape", async kind => {
   const body = '<w:p><w:pPr><w:jc w:val="right"/><w:wordWrap w:val="1"/><w:ind w:left="120" w:firstLine="80"/>' +
     '<w:spacing w:line="300" w:lineRule="exact" w:after="80"/></w:pPr><w:r><w:t>First</w:t><w:br/><w:t>Next</w:t></w:r></w:p>' +
