@@ -1,4 +1,4 @@
-import { resolveEastAsiaFont } from "../utils/scriptFonts.js";
+import { resolveEastAsiaFont, wordHangulProjection } from "../utils/scriptFonts.js";
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
@@ -268,7 +268,7 @@ export function estimateWordMalgunLineWidthPt(
   runs: Array<{ text: string; fontSizeHalfPt: number; fontWeight?: number; letterSpacingPt?: number }>
 ): number {
   let widthPt = 0;
-  for (const run of runs) {
+  for (const run of wordHangulProjection(runs)?.runs ?? runs) {
     if (!run.text) continue;
     const fsPt = run.fontSizeHalfPt / 2;
     const isBold = (run.fontWeight || 400) >= 600;
@@ -973,7 +973,8 @@ export class DocxCanvasRenderer {
           elem.textRuns!.find((r) => r.lineHeightPt)?.lineHeightPt || maxFontSize * 1.25;
         const evalHeight = elem.contentHeightPt || elem.bounds.height;
         const estimatedLines = evalHeight / firstLineHeight;
-        const totalChars = elem.textRuns!.reduce((sum, r) => sum + (r.text?.length || 0), 0);
+        const measured = wordHangulProjection(elem.textRuns!)?.runs ?? elem.textRuns!;
+        const totalChars = measured.reduce((sum, r) => sum + (r.text?.length || 0), 0);
 
         const isMultiLineBox =
           (elem.singleLine === false && elem.textRuns!.some(run => run.lineHeightRule === "auto")) ||

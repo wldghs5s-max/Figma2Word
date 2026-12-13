@@ -1,5 +1,5 @@
 import type { CanvasCellParagraph, CanvasTextRun } from "../types.js";
-import { hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontMetrics } from "../utils/scriptFonts.js";
+import { composeModernHangul, hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontMetrics, wordHangulProjection } from "../utils/scriptFonts.js";
 
 interface PageLine {
   height: number;
@@ -166,38 +166,6 @@ function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof run
   return Math.max(0, (run.fontSizePt || 10) * em * scale + (run.letterSpacingPt ?? 0));
 }
 
-// A modern Hangul syllable can be stored as L + V [+ T] or LV + T.
-// Compose only the measuring copy. A syllable spanning run boundaries
-// takes its advance from its first run. Breaks still index the source text.
-const modernSyllable = /[\u1100-\u1112][\u1161-\u1175][\u11a8-\u11c2]?|[가-힣][\u11a8-\u11c2]/gu;
-const modernHangul = /[가-힣\u1100-\u1112\u1161-\u1175\u11a8-\u11c2]/u;
-
-export function wordHangulProjection(source: CanvasTextRun[]) {
-  if (!source.some(r => /[\u1161-\u1175\u11a8-\u11c2]/u.test(r.text))) return;
-  const text = source.map(r => r.text).join("");
-  const offsets: number[] = [];
-  let next = 0;
-  const composed = text.replace(modernSyllable, (group: string, index: number) => {
-    const syllable = group.normalize("NFC");
-    if (syllable.length !== 1) return group;
-    while (next < index) offsets.push(next++);
-    offsets.push(index);
-    next = index + group.length;
-    return syllable;
-  });
-  if (!next) return;
-  while (next <= text.length) offsets.push(next++);
-  let end = 0, index = 0;
-  const runs = source.map(run => {
-    end += run.text.length;
-    const start = index;
-    while (offsets[index] < end) index++;
-    const part = composed.slice(start, index);
-    return part === run.text ? run : { ...run, text: part };
-  });
-  return { runs, offsets };
-}
-
 /** Trailing spaces stay in the text but do not consume the right edge of a wrapped line. */
 export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
   let width = 0, visible = 0;
@@ -315,8 +283,11 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
   return { size, natural, leading, measured: pitch > 0, ascent, descent, unmeasured };
 }
 
+const modernHangul = /[가-힣\u1100-\u1112\u1161-\u1175\u11a8-\u11c2]/u;
+
 function hangulRatio(text: string, includeSpaces: boolean) {
-  text = text.replace(modernSyllable, group => group.normalize("NFC"));
+  // Count syllables and inter-word spaces without changing the stored runs.
+  text = composeModernHangul(text);
   const count = text.match(/[가-힣]/gu)?.length;
   if (!count) return;
   // Viewer loses about 0.05em per space between Korean words.

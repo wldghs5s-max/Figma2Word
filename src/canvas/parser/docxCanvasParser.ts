@@ -4,6 +4,7 @@ import { lineFromEndpoints } from "../geometry/lineGeometry.js";
 import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
 import { readLineHeightHint } from "../geometry/vmlLineHeight.js";
 import { tableEdges } from "../geometry/tableEdges.js";
+import { wordHangulProjection } from "../utils/scriptFonts.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import { readWordFontSize, readWordScale } from "../utils/wordFontSize.js";
 import {
@@ -39,7 +40,7 @@ import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordList
 import { defaultTabStopPt, leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
-  clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading, wordHangulProjection,
+  clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
   wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordPictureLine, wordRunSlicer,
   wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";

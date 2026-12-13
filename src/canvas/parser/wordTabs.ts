@@ -1,6 +1,7 @@
 import type { CanvasTextRun } from "../types.js";
 import type { WordIndent } from "./wordIndent.js";
-import { wordHangulProjection, wordRunSlicer, wordTextLines, wordTextWidth } from "./wordTextLayout.js";
+import { wordHangulProjection } from "../utils/scriptFonts.js";
+import { wordRunSlicer, wordTextLines, wordTextWidth } from "./wordTextLayout.js";
 import { parseXmlAttributes } from "./wordXml.js";
 
 /** Word inherits individual stops by position. Keep clears until all style levels are known. */

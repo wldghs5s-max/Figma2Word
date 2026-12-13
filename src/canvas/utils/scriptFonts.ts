@@ -23,6 +23,43 @@ export function hangulFont(name?: string) {
   return name ? hangulFonts.get(name.trim().toLowerCase()) : undefined;
 }
 
+// A modern Hangul syllable can be stored as L + V [+ T] or LV + T.
+const modernSyllable = /[\u1100-\u1112][\u1161-\u1175][\u11a8-\u11c2]?|[가-힣][\u11a8-\u11c2]/gu;
+
+/** Compose modern syllables for measuring only. Compatibility and historic jamo are left intact. */
+export function composeModernHangul(text: string, offsets?: number[]) {
+  let next = 0;
+  const composed = text.replace(modernSyllable, (group: string, index: number) => {
+    const syllable = group.normalize("NFC");
+    if (!offsets || syllable.length !== 1) return syllable;
+    while (next < index) offsets.push(next++);
+    offsets.push(index);
+    next = index + group.length;
+    return syllable;
+  });
+  if (offsets && next) while (next <= text.length) offsets.push(next++);
+  return composed;
+}
+
+// A syllable spanning run boundaries takes its advance from its first run.
+// Line breaks still index the original UTF-16 text.
+export function wordHangulProjection<T extends { text: string }>(source: T[]) {
+  if (!source.some(r => /[\u1161-\u1175\u11a8-\u11c2]/u.test(r.text))) return;
+  const text = source.map(r => r.text).join("");
+  const offsets: number[] = [];
+  const composed = composeModernHangul(text, offsets);
+  if (!offsets.length) return;
+  let end = 0, index = 0;
+  const runs = source.map(run => {
+    end += run.text.length;
+    const start = index;
+    while (offsets[index] < end) index++;
+    const part = composed.slice(start, index);
+    return part === run.text ? run : { ...run, text: part };
+  });
+  return { runs, offsets };
+}
+
 /** Materialize HWPX character styles before splitting runs by script or hard break. */
 export function expandHangulRatios(runs: CanvasTextRun[]): CanvasTextRun[] {
   if (!runs.some(r => r.hwpxHangulRatioChanges?.length)) return runs;

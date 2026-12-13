@@ -4,7 +4,7 @@ import type { CanvasTextRun } from "../src/canvas/types.js";
 import { measureWordAutoLines, wordRunSlicer, wordTextLines, wordTextPages, wordTextWidth } from "../src/canvas/parser/wordTextLayout.js";
 import { expandHangulRatios } from "../src/canvas/utils/scriptFonts.js";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
-import { DocxCanvasRenderer, doesRunNeedEastAsiaScale } from "../src/canvas/renderer/docxCanvasRenderer.js";
+import { computeEastAsiaTextScalePct, DocxCanvasRenderer, doesRunNeedEastAsiaScale } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { makeHangulWidthReport, makeScriptFontsReport, makeScriptWrapReport, makeThemeFontsReport } from "./fixtures/generalization/wordFlowReport.js";
 
 async function convert(docx: Buffer) {
@@ -1052,4 +1052,26 @@ it.each(["body", "table"])("keeps the original Korean jamo and tab geometry in a
     expect(section).toContain('<hp:tab width="1200"');
     expect(section.replace(/<[^>]*>|\s/g, "")).toContain(source + "등록");
   }
+});
+
+it("preserves the Word wrapping choice when a single-line label exceeds 80 code units in decomposed Korean", async () => {
+  const input = await JSZip.loadAsync(await makeScriptWrapReport());
+  const writer = new DocxCanvasRenderer();
+  const exported = async () => {
+    const { doc } = await convert(await input.generateAsync({ type: "nodebuffer" }));
+    return (await writer.buildZip(doc)).file("word/document.xml")!.async("string");
+  };
+  const control = await exported();
+  const source = await input.file("word/document.xml")!.async("string");
+  input.file("word/document.xml", source.replaceAll("문서 검토", "문서 검토".normalize("NFD")));
+  expect(await exported()).toEqual(control.replaceAll("문서 검토", "문서 검토".normalize("NFD")));
+});
+
+it("uses one substituted em for each decomposed Korean syllable in a Figma label", () => {
+  const runs = Array.from("출발".normalize("NFD"), text => ({ text, fontFamily: "Inter", fontSizePt: 12 }));
+  expect(computeEastAsiaTextScalePct({
+    id: "label", type: "text", zIndex: 1, style: {}, textRuns: runs,
+    bounds: { x: 0, y: 0, width: 22, height: 16 }, sourceNodeType: "TEXT",
+  }, true, false, false, false)).toBe(91);
+  expect(runs.map(r => r.text).join("")).toBe("출발".normalize("NFD"));
 });

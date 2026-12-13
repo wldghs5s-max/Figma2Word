@@ -2593,3 +2593,19 @@ Mac Word에서 원본 36종과 재출력을 비교했다. 빈 줄 하나를 추�
 | 실제 Word·한컴뷰어와 편집 저장 | 미측정 | 미측정 | Mac 화면 잠금. Canvas 편집과 재출력만 확인 | NOT_VERIFIED |
 
 - 기존 Word 940건과 합성 Figma 13종은 앞선 상자 설정 추가 외 변화 없음. ZIP 6,658개와 XML 57,500개 검사 통과. 관련 896건과 격리 전체 1,578건 통과. 기존 실패 10건과 건너뜀 2건 유지. 엔진·웹 빌드 및 타입 검사 통과.
+
+## 2026-12-13 · Figma 자동 배치와 Word 재출력의 한글 폭 기준 통일
+
+기준 `5d9606c`. 앞선 한글 문단 수정 뒤에도 재출력 시 글자 수 기준과 대체 글꼴 폭 계산에서 분해된 자모를 각각 셌다. Figma의 고정 폭 줄 수, 가로 행과 단일 문구를 담는 자동 크기 프레임에서도 같은 결함이 나타났다.
+
+- `scriptFonts.composeModernHangul`과 `wordHangulProjection`으로 측정용 문자열을 공유한다. `textHeightAtWidth`와 `synthesizeMissingChildBounds`의 자동 크기, `renderElement`의 긴 문구 판정, `estimateWordMalgunLineWidthPt`의 장평 계산에 적용한다.
+- `word-script-fonts.test.ts`와 `canvas-figma-auto-layout.test.ts`의 신규 5건 모두 수정 전에 실패했다. 분리된 받침과 자모 전체, 호환 자모 및 옛한글 대조군을 포함한다. 원본 문자의 저장 형태는 그대로 둔다.
+
+| 검사 | 이전 | 이후 | 방법 | 판정 |
+|---|---|---|---|---|
+| 기존 한글 문서의 분해형 513쌍 | 1쌍에서 80자 경계 판정이 달라 DOCX와 경유 HWPX 폭 변화 | 0쌍 | 문구 7,173곳의 한글을 분해한 사본과 대조. ZIP 4,104개와 XML 39,630개 | VERIFIED |
+| Figma 합성 192쌍 | 128쌍 오류, 뒤 문구 16개 누락. 폭 최대 144pt 및 Y 최대 36pt 차이 | 모두 0 | 두 배율의 일반·열·자동 폭 배치. ZIP 864개와 XML 6,336개 | VERIFIED |
+| 한글 대체 글꼴 한 줄 맞춤 | 22pt 상자에서 장평 100% | 91% | 12pt 두 음절과 분해한 글자 구간 대조 | VERIFIED |
+| 실제 앱 화면·원본 대표 프레임 | 미측정 | 미측정 | Mac 화면 잠금, 원본 부재 | NOT_VERIFIED / ASSET_MISSING |
+
+- Word 940건과 합성 Figma 13종은 앞선 상자 설정 추가 외 변화 없음. ZIP 6,658개와 XML 57,500개 검사 및 관련 901건, 격리 전체 1,583건 통과. 기존 실패 10건과 건너뜀 2건 유지. 엔진·웹 빌드와 타입 검사 통과.

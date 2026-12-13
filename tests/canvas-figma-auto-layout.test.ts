@@ -300,3 +300,27 @@ it("ignores hidden anchors and divides only the interval up to the next fixed it
   ] });
   expect(row.map(b => [b.x, b.width])).toEqual([[8, 20], [32, 40], [76, 40], [120, 20], [144, 80]]);
 });
+
+it.each(["신청등록".normalize("NFD"), "시\u11AB처\u11BC드\u11BC로\u11A8"])(
+  "measures four Korean syllables at an exact edge without changing %s", characters => {
+    const text: FigmaNode = { ...labels[0], characters, layoutSizingHorizontal: "FIXED",
+      layoutSizingVertical: "HUG", size: { x: 56, y: 1 } };
+    const frame: FigmaNode = { type: "FRAME", name: "Stack", id: "sheet", layoutMode: "VERTICAL",
+      absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 55 }, itemSpacing: 4, children: [text, labels[1]] };
+    const elements = new FigmaCanvasParser({ scalePolicy: "1:1" }).parse(frame).pages[0].elements;
+    expect(elements.map(e => [e.bounds.y, e.bounds.height])).toEqual([[0, 24], [28, 24]]);
+    expect(elements[0].textRuns!.map(r => r.text).join("")).toBe(characters);
+  },
+);
+
+it("estimates an AUTO frame's width by syllables and leaves standalone jamo alone", () => {
+  const width = (characters: string) => {
+    const frame: FigmaNode = { id: "box", name: "Box", type: "FRAME", layoutMode: "VERTICAL",
+      primaryAxisSizingMode: "AUTO", children: [{ ...labels[0], characters, layoutSizingHorizontal: "FILL" }] };
+    return boxes({ layoutMode: "VERTICAL", children: [frame] })[0].width;
+  };
+  expect(width("신청등록결과확인".normalize("NFD"))).toBe(102);
+  for (const text of ["ㄱㅏㄴㄷㅏㄹㅏㅁ", "\u1113\u119E\u11EB".repeat(3), "\u11A8".repeat(8)]) {
+    expect(width(text)).toBe(Math.round(text.length * 14 * .8 + 12));
+  }
+});
