@@ -74,7 +74,7 @@ export function wordCellContent(parts: MeasuredCellParagraph[]) {
 type RepeatedHeader = { cells: CanvasTableCell[][]; rowHeightsPt: number[] };
 
 export interface WordTableSource {
-  repeatHeader?: () => RepeatedHeader;
+  repeatHeader?: (count: number) => RepeatedHeader;
   x: number;
   width: number;
   cells: CanvasTableCell[][];
@@ -362,9 +362,17 @@ export function* wordTableFragments(
   capacity: number | ((next: boolean) => number) = Infinity
 ) {
   const height = (next: boolean) => typeof capacity === "number" ? capacity : capacity(next);
+  // A heading merged into the body cannot be copied on its own. Work
+  // backwards so an overlapping merge can shorten the repeatable prefix
+  // again. This affects repetition only, not which rows are headings.
+  const marked = table.headerRowCount;
+  let header = marked;
+  for (let r = marked - 1; r >= 0; r--) {
+    if (table.cells[r].some(cell => r + (cell.rowSpan ?? 1) > header)) header = r;
+  }
+  if (header < marked) table = { ...table, headerRowCount: header };
   const plan = rowGroups(table);
   let groups = plan.groups;
-  const header = table.headerRowCount;
   const initialHeaderHeight = table.rowHeightsPt.slice(0, header).reduce((a, b) => a + b, 0);
   const body = groups.findIndex(group => group.start === header);
   let first = 0;
@@ -375,7 +383,7 @@ export function* wordTableFragments(
     const start = groups[first].start;
     let newPage = first > 0 || continuation > 0;
     // Measure the next heading once before trying row cuts on that sheet.
-    const headingRows = body > 0 && first >= body ? table.repeatHeader?.() : undefined;
+    const headingRows = body > 0 && first >= body ? table.repeatHeader?.(header) : undefined;
     const headerMinimum = headingRows?.rowHeightsPt.reduce((a, b) => a + b, 0) ?? initialHeaderHeight;
     const trialGroup = (page: number, low: number, repeat: number) => {
       let slice: RowSlice | undefined;
@@ -402,6 +410,15 @@ export function* wordTableFragments(
         if (alone.carryLastRow || alone.extent > page + fitTolerancePt) {
           const rows = Array.from({ length: group.end - group.start }, (_, i) => plan.singleRow(group.start + i));
           groups = groups.slice(0, index).concat(rows, groups.slice(index + 1));
+        }
+      }
+      // Try the whole original heading once. The first body row may need
+      // to split beside a merge that began in one of those leading rows.
+      if (header < marked && !first && !cursors) {
+        const firstBody = groups.findIndex(group => group.start === marked);
+        if (firstBody > 0) {
+          const initial = trialGroup(page, firstBody, 0);
+          if (initial.best.extent <= page + fitTolerancePt) return initial;
         }
       }
       // Try the first body group with its header. On a shorter continuation
@@ -447,6 +464,11 @@ export function* wordTableFragments(
         best = trial;
       } else high = mid - 1;
       mid = Math.ceil((low + high) / 2);
+    }
+    // Count both repeated rows and original heading rows visible here.
+    // A long heading can itself continue onto the next sheet.
+    if (header < marked && start < marked) {
+      best.data.headerRowCount = repeat + Math.min(marked, best.end) - start;
     }
     // Commit each merged cell's paragraph and line only for the selected page.
     consumed = best.nextMerged;

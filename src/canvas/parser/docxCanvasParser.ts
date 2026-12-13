@@ -3951,9 +3951,9 @@ export class DocxCanvasParser {
     return {
       x: tableX, width: tableTotalW, boxes, inline,
       headerRowCount,
-      repeatHeader: !dynamicCells.size ? undefined : () => {
-        const heights = rowHeightsPt.slice(0, headerRowCount);
-        const rows = cells.slice(0, headerRowCount).map((row, r) => {
+      repeatHeader: !dynamicCells.size ? undefined : count => {
+        const heights = rowHeightsPt.slice(0, count);
+        const rows = cells.slice(0, count).map((row, r) => {
           const updated = row.map(cell => {
             const original = dynamicCells.get(cell);
             if (!original) return cell;

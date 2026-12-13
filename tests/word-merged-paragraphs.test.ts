@@ -276,3 +276,66 @@ it("keeps the repeated heading beside a long merge even when another label start
     expect(xml.match(/Line(?=<\/hp:t>)/g)).toHaveLength(34);
   }
 });
+
+it.each([false, true])("splits a tall row across a header merge and repeats only complete heading rows (prefix %s)", async prefix => {
+  const cell = (s: string, merge = "") => "<w:tc><w:tcPr>" + merge + "</w:tcPr>" +
+    (s ? paragraph(run(s), '<w:widowControl w:val="0"/>') : "<w:p/>") + "</w:tc>";
+  const head = (a: string, b: string) => "<w:tr><w:trPr><w:tblHeader/></w:trPr>" + a + b + "</w:tr>";
+  const labels = Array.from({ length: 12 }, (_, i) => "Entry" + i);
+  const field = '<w:fldSimple w:instr="PAGE">' + run("88") + '</w:fldSimple>';
+  const rows = (prefix ? head("<w:tc>" + paragraph(field) + "</w:tc>", cell("Column")) : "") +
+    head(cell("Label", '<w:vMerge w:val="restart"/>'), cell("Title")) +
+    "<w:tr>" + cell("", "<w:vMerge/>") + cell(labels.join("</w:t><w:br/><w:t>")) + "</w:tr>";
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, 2, 120)) {
+    expect(frames.every(e => e.bounds.height <= 120)).toBe(true);
+    expect(frames.map(e => e.bounds.height)).toEqual(prefix ? [120, 120, 80] : [120, 120, 20]);
+    expect(xml.match(/Entry\d+/g)).toEqual(labels);
+    expect(xml.match(/(?:Label|Title)(?=<\/hp:t>)/g)).toEqual(["Label", "Title"]);
+    expect(tables.map(t => t.headerRowCount)).toEqual(prefix ? [2, 1, 1] : [1, 0, 0]);
+    expect(tables.slice(1).every(t => !t.cells.at(-1)![0].textRuns.length)).toBe(true);
+    if (prefix) expect(tables.map(t => t.cells[0][0].textRuns[0].text)).toEqual(["1", "2", "3"]);
+  }
+});
+
+it("continues a long label merged down from the heading without duplicating its neighbors", async () => {
+  const items = Array.from({ length: 15 }, (_, i) => "Key" + i);
+  const label = paragraph(run(items.join("</w:t><w:br/><w:t>")), '<w:widowControl w:val="0"/>');
+  const rows = '<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' +
+    label + "</w:tc><w:tc>" + paragraph(run("Title")) + "</w:tc></w:tr>" +
+    "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc>" + paragraph(run("Value")) + "</w:tc></w:tr>";
+  for (const { frames, xml } of await mergedTablePaths(rows, 2, 120)) {
+    expect(frames.map(e => e.bounds.height)).toEqual([120, 120, 60]);
+    expect(xml.match(/Key\d+/g)).toEqual(items);
+    expect(xml.match(/(?:Title|Value)(?=<\/hp:t>)/g)).toEqual(["Title", "Value"]);
+  }
+});
+
+it("keeps the empty column of a heading merge when a later merged label continues", async () => {
+  const first = '<w:tcPr><w:vMerge w:val="restart"/></w:tcPr>';
+  const empty = '<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>';
+  const cell = (text: string) => "<w:tc>" + paragraph(run(text)) + "</w:tc>";
+  const items = Array.from({ length: 15 }, (_, i) => "Code" + i);
+  const rows = "<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc>" + first + paragraph(run("Group")) +
+    "</w:tc>" + cell("Heading") + cell("Right") + "</w:tr>" +
+    "<w:tr>" + empty + "<w:tc>" + first + items.map(s => paragraph(run(s))).join("") + "</w:tc>" + cell("One") + "</w:tr>" +
+    "<w:tr>" + empty + empty + cell("Two") + "</w:tr>";
+  for (const { tables, xml } of await mergedTablePaths(rows, 3, 120)) {
+    expect(tables.map(t => t.cells[0].map(c => c.col))).toEqual([[0, 1, 2], [0, 1, 2], [0, 1, 2]]);
+    const codes = tables.flatMap(t => t.cells.flat().filter(c => c.col === 1).flatMap(c => c.textRuns.map(r => r.text)));
+    expect(codes.join("").match(/Code\d+/g)).toEqual(items);
+    expect(xml.match(/Code\d+/g)).toEqual(items);
+  }
+});
+
+it("keeps the heading flag on visible parts of a tall heading without replaying its merged label", async () => {
+  const items = Array.from({ length: 13 }, (_, i) => "Head" + i);
+  const heading = paragraph(run(items.join("</w:t><w:br/><w:t>")), '<w:widowControl w:val="0"/>');
+  const rows = '<w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' +
+    paragraph(run("Label")) + "</w:tc><w:tc>" + heading + "</w:tc></w:tr>" +
+    "<w:tr><w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc><w:tc>" + paragraph(run("Body")) + "</w:tc></w:tr>";
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, 120)) {
+    expect(tables.map(t => t.headerRowCount)).toEqual([1, 1, 1]);
+    expect(xml.match(/Head\d+/g)).toEqual(items);
+    expect(xml.match(/(?:Label|Body)(?=<\/hp:t>)/g)).toEqual(["Label", "Body"]);
+  }
+});
