@@ -1909,6 +1909,34 @@ it.each([
   }
 });
 
+it.each([
+  ["body", true, 80], ["header", false, 20], ["footer", true, 433],
+] as const)("keeps the %s picture baseline when the smaller run comes last (prefix=%s)", async (kind, prefix, top) => {
+  const zip = await JSZip.loadAsync(await makeInlineStoryReport());
+  const name = kind === "body" ? "word/document.xml" : "word/" + kind + "1.xml";
+  const xml = await zip.file(name)!.async("string");
+  const icon = xml.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0].replaceAll('cy="152400"', 'cy="419100"');
+  const image = "<w:r>" + icon + "</w:r>";
+  const run = (s: string, size: number) => '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="' +
+    (2 * size) + '"/></w:rPr><w:t>' + s + '</w:t></w:r>';
+  for (const [a, b] of [[8, 16], [16, 8]]) {
+    const label = run("A", a) + run("B", b);
+    const p = '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact"/></w:pPr>' +
+      (prefix ? label + image : image + label) + '</w:p>';
+    zip.file(name, kind === "body" ? xml.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + p + "<w:sectPr>") :
+      xml.replace(/<w:p>[\s\S]*?<\/w:p>/, p));
+    const { direct, via } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+    for (const doc of [direct, via]) {
+      const elements = doc.pages[0].elements;
+      const picture = elements.find(e => e.type === "image" && e.bounds.height === 33)!;
+      const text = elements.find(e => e.textRuns?.map(r => r.text).join("") === "AB")!;
+      expect(picture.bounds.y).toBe(top);
+      expect(text.bounds.y).toBe(top + 33 - 16);
+      expect(text.firstLineLeadingPt).toBeCloseTo(3.2);
+    }
+  }
+});
+
 it.each(["header", "footer"])("keeps each fixed tab ruler with its own manual break in the %s", async kind => {
   const zip = await JSZip.loadAsync(await makeInlineStoryReport());
   const name = "word/" + kind + "1.xml";

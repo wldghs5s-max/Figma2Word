@@ -1005,10 +1005,16 @@ function positionInlineRow(row: CanvasElement[], line: CanvasElement["inlineRow"
   }
 
   const baselines = row.map(element => {
-    const last = element.textRuns?.at(-1);
-    if (element.type !== "text" || !last) return element.bounds.height;
-    const size = last.fontSizePt ?? 10;
-    return element.bounds.height - Math.max(0, wordLineHeight(last) - size);
+    const runs = element.textRuns;
+    const last = runs?.at(-1);
+    if (element.type !== "text" || !runs || !last) return element.bounds.height;
+    const height = wordLineHeight(last);
+    // On a single physical line, changing the order of font sizes must
+    // not move a separate picture. Wrapped boxes still use the final line.
+    const size = !line && mixed && last.lineHeightRule === "exact" && picture > height
+      ? runs.reduce((max, run) => run.text ? Math.max(max, run.fontSizePt ?? 10) : max, 0)
+      : last.fontSizePt ?? 10;
+    return element.bounds.height - Math.max(0, height - size);
   });
   const baseline = Math.max(...baselines);
   let bottom = 0;
