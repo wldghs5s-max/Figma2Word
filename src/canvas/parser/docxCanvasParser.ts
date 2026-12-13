@@ -1191,7 +1191,10 @@ function layoutInlineRow(
     element.bounds.x = x;
     x += element.bounds.width;
   }
-  if (splitLines && style.lineHeightRule === "exact" && style.lineHeightPt && row.every(e => e.type === "image")) {
+  // A paragraph containing only inline pictures still advances by its
+  // line height, whether it ends at a manual break or a paragraph mark.
+  if (style.lineHeightPt && (style.lineHeightRule === "exact" || style.lineHeightRule === "atLeast") &&
+      row.every(e => e.type === "image" && e.imageRef)) {
     const baseline = wordInlineBaseline(style.lineHeightPt, Math.max(...row.map(e => e.bounds.height)));
     for (const image of row) image.bounds.y = baseline - image.bounds.height;
     return { height: Math.max(baseline, style.lineHeightPt) };

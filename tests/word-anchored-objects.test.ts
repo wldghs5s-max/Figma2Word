@@ -451,6 +451,39 @@ it.each(["same", "separate", "after", "header", "footer"])(
     expect(await measure(inlineVmlImage, vml)).toEqual(await measure(icon, drawing));
   });
 
+it.each(["drawing", "vml", "stroke", "shadow"])(
+  "respects paragraph line height with only a %s picture", async kind => {
+    const decoration = kind === "stroke" ? ' strokecolor="#FF0000" strokeweight="1pt"' : "";
+    const shadow = kind === "shadow" ? '<v:shadow on="t" color="#666666"/>' : "";
+    const picture = kind === "drawing"
+      ? asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="304800" cy="152400"'))
+      : inlineVmlImage.replace("<v:shape", "<v:shape" + decoration)
+        .replace("12pt;height:8pt", "24pt;height:12pt").replace("</v:shape>", shadow + "</v:shape>");
+    for (const rule of ["exact", "atLeast"]) {
+      const row = paragraph("").replace("<w:t></w:t>", picture).replace("exact", rule);
+      const xml = row.repeat(4) + paragraph("Next");
+      for (const { canvasDocument } of await paths("body", picture, false, xml)) {
+        const items = canvasDocument.pages[0].elements;
+        const images = items.filter(e => e.imageRef);
+        expect(images.map(e => e.bounds.height)).toEqual([12, 12, 12, 12]);
+        const top = images.map(e => e.bounds.y).sort((a, b) => a - b);
+        expect(top.slice(1).map((y, i) => y - top[i])).toEqual([20, 20, 20]);
+        if (rule === "exact") expect(top[0]).toBe(44);
+        expect(items.find(e => e.textRuns?.[0].text === "Next")?.bounds.y).toBe(120);
+      }
+    }
+  });
+
+it("paginates picture-only paragraphs at their fixed line spacing", async () => {
+  const row = paragraph("").replace("<w:t></w:t>", inlineVmlImage);
+  const xml = row.repeat(19) + paragraph("Next");
+  for (const { canvasDocument } of await paths("body", inlineVmlImage, false, xml)) {
+    const pages = canvasDocument.pages;
+    expect(pages.map(p => p.elements.filter(e => e.imageRef).length)).toEqual([18, 1]);
+    expect(pages[1].elements.find(e => e.textRuns?.[0].text === "Next")?.bounds.y).toBe(60);
+  }
+});
+
 it("keeps plain VML image paragraphs editable without flattening a rotated frame", async () => {
   for (const rotated of [false, true]) {
     const logo = rotated ? inlineVmlImage.replace("width:", "rotation:15;width:") : inlineVmlImage;
