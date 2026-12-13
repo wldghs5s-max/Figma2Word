@@ -2507,7 +2507,7 @@ it.each([false, true])("keeps different fonts at both ends of a cell fragment (r
   }
 });
 
-async function pictureOnlyCell(rows: (number | string)[][], rule: "auto" | "atLeast", line: number, room = 950) {
+async function pictureOnlyCell(rows: (number | string)[][], rule: "auto" | "atLeast", line: number, room = 950, neighbor = "") {
   const pkg = await JSZip.loadAsync(await makeInlineReport());
   const xml = await pkg.file("word/document.xml")!.async("string");
   const picture = xml.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0].replaceAll('cx="152400"', 'cx="863600"');
@@ -2516,9 +2516,11 @@ async function pictureOnlyCell(rows: (number | string)[][], rule: "auto" | "atLe
     row.map(item => typeof item === "number"
       ? "<w:r>" + picture.replaceAll('cy="152400"', 'cy="' + item * 12700 + '"') + "</w:r>" : item).join("") +
     "</w:p>").join("");
+  const col = '<w:gridCol w:w="2200"/>';
+  const side = neighbor ? "<w:tc>" + neighbor + "</w:tc>" : "";
   const table = '<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/>' +
-    '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2200"/></w:tblGrid><w:tr><w:tc>' +
-    paragraphs + '</w:tc></w:tr></w:tbl>';
+    '</w:tblCellMar></w:tblPr><w:tblGrid>' + col.repeat(neighbor ? 2 : 1) + '</w:tblGrid><w:tr><w:tc>' +
+    paragraphs + '</w:tc>' + side + '</w:tr></w:tbl>';
   pkg.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?<w:sectPr>/, "<w:body>" + table + "<w:sectPr>")
     .replace('w:h="9800"', 'w:h="' + (1200 + room * 20) + '"'));
   pkg.file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr>' +
@@ -2654,5 +2656,20 @@ it("retains the two blank lines between pictures on a page with minimum spacing"
     const rules = refs.map(m => header.match(new RegExp('<hh:paraPr id="' + m[1] + '"[\\s\\S]*?</hh:paraPr>'))![0]);
     expect(rules[0]).toContain('lineSpacing type="PERCENT" value="150"');
     expect(rules[1]).toContain('lineSpacing type="PERCENT" value="120"');
+  }
+});
+
+it("keeps a full-height paragraph beside a picture column whose row height rounds up", async () => {
+  const label = (s: string, height: number) =>
+    '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="' + height * 20 + '"/></w:pPr><w:r><w:t>' + s + '</w:t></w:r></w:p>';
+  // Ten automatic picture lines round up from 266.855... to 266.86pt.
+  // Neither the page nor the adjacent paragraph is shorter than 50pt.
+  const paths = await pictureOnlyCell([Array(10).fill(24)], "auto", 240, 50, label("First", 20) + label("Full", 50));
+  for (const doc of [paths.direct, paths.via]) {
+    const frames = doc.pages.flatMap(p => p.elements.filter(e => e.tableData));
+    expect(frames).toHaveLength(10);
+    expect(frames.every(e => e.bounds.height <= 50)).toBe(true);
+    expect(frames[1].bounds.height).toBe(50);
+    expect(frames.map(e => e.tableData!.cells[0][1].textRuns[0]?.text).filter(Boolean)).toEqual(["First", "Full"]);
   }
 });

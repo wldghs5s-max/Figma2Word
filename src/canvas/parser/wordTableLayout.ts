@@ -3,6 +3,10 @@ import type { CanvasCellBorders, CanvasCellParagraph, CanvasTableCell, CanvasTab
 import { needsBorderLines } from "../geometry/tableEdges.js";
 import type { wordBorderGrid } from "./wordTableBorders.js";
 
+// Twip values can differ by floating-point noise after summing rows or
+// subtracting insets. Use the same tolerance for pruning and final fitting.
+const fitTolerancePt = 1e-6;
+
 export interface MeasuredCellParagraph {
   runs: CanvasTextRun[];
   layout: CanvasCellParagraph;
@@ -24,17 +28,17 @@ export function cellLineFragments(
     let end = first + 1;
     let part = measure(first, end);
     let high = end;
-    while (end < count && part.heightPt <= available + 1e-6) {
+    while (end < count && part.heightPt <= available + fitTolerancePt) {
       high = Math.min(count, end + (end - first));
       const trial = measure(first, high);
-      if (trial.heightPt > available + 1e-6) break;
+      if (trial.heightPt > available + fitTolerancePt) break;
       part = trial;
       end = high;
     }
     while (high - end > 1) {
       const mid = Math.floor((end + high) / 2);
       const trial = measure(first, mid);
-      if (trial.heightPt > available + 1e-6) high = mid;
+      if (trial.heightPt > available + fitTolerancePt) high = mid;
       else {
         part = trial;
         end = mid;
@@ -106,7 +110,8 @@ function rowGroups(table: WordTableSource) {
         if ((table.splitParagraphs.get(cell)?.length ?? 0) <= 1) {
           let next = r + 1;
           let available = table.rowHeightsPt[r] - table.rowMarginsPt[r].top;
-          while (next < r + cell.rowSpan && available - table.rowMarginsPt[next - 1].bottom < cell.heightPt) {
+          while (next < r + cell.rowSpan &&
+              cell.heightPt > available - table.rowMarginsPt[next - 1].bottom + fitTolerancePt) {
             available += table.rowHeightsPt[next++];
           }
           end = Math.max(end, next);
@@ -154,10 +159,10 @@ function cellFragment(
     const source = parts[paragraph];
     // A paragraph that fits an empty page stays intact. Once split, only
     // the remaining lines are eligible, even when the next page is taller.
-    const split = line > 0 || (source.heightPt > page + 1e-6 && room < Infinity);
+    const split = line > 0 || (source.heightPt > page + fitTolerancePt && room < Infinity);
     const selection = split ? source.takeLines?.(line, room - used) : undefined;
     const part = selection?.part ?? source;
-    if ((visible.length || !forceFirst) && (selection?.orphan || used + part.heightPt > room + 1e-6)) break;
+    if ((visible.length || !forceFirst) && (selection?.orphan || used + part.heightPt > room + fitTolerancePt)) break;
     visible.push(part);
     used += part.heightPt;
     line = selection?.nextLine ?? 0;
@@ -201,7 +206,7 @@ function sliceRow(table: WordTableSource, row: number, available: number, cursor
       continue;
     }
     if (!parts) return;
-    if (!cursors && parts.some(p => p.heightPt > room + 1e-6 && !p.takeLines)) return;
+    if (!cursors && parts.some(p => p.heightPt > room + fitTolerancePt && !p.takeLines)) return;
     original = Math.max(original, cell.heightPt);
     const cursor = cursors?.[i];
     const fragment = cellFragment(parts, cursor, room, room, true);
@@ -213,7 +218,7 @@ function sliceRow(table: WordTableSource, row: number, available: number, cursor
     height = Math.max(height, fragment.used);
   }
   // Do not shrink a row enlarged by its minimum height rather than its text.
-  if (!cursors && (!more || table.rowHeightsPt[row] > original + top + bottom + 1e-6)) return;
+  if (!cursors && (!more || table.rowHeightsPt[row] > original + top + bottom + fitTolerancePt)) return;
   return { row, cells, height: height + top + bottom, next: more ? next : undefined };
 }
 
@@ -295,7 +300,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     const last = stop === heights.length;
     let room = more ? available : Infinity;
     if (!more && last && source.row >= table.headerRowCount &&
-        table.splittableRows.has(end - 1) && source.heightPt > capacity) {
+        table.splittableRows.has(end - 1) && source.heightPt > capacity + fitTolerancePt) {
       room = innerPage - heights.slice(0, copy.row).reduce((a, b) => a + b, 0) - inset;
     }
     const fragment = cellFragment(paragraphs, cursor, room, capacity, !more);
@@ -313,12 +318,16 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     }
     let stop = cell.row + cell.rowSpan;
     const available = heights.slice(cell.row, stop).reduce((a, b) => a + b, 0);
-    if (available >= cell.heightPt) continue;
+    if (cell.heightPt <= available + fitTolerancePt) continue;
     while (stop > cell.row && fixed(stop - 1)) stop--;
     if (stop > cell.row) heights[stop - 1] += cell.heightPt - available;
   }
-  // Keep the full precision for measuring, including page fitting above.
-  // Both renderers use the same final dimensions for ordinary and merged cells.
+  // Budget a cut in the final row before quantizing the grid. Subtracting
+  // its raw height from a rounded extent can invent a fraction of a point
+  // of overhead and make a full-page paragraph appear indivisible.
+  const lastRow = heights.length - 1;
+  let lastRowRoom = innerPage - tops[lastRow] - bottoms[lastRow];
+  for (let i = 0; i < lastRow; i++) lastRowRoom -= heights[i];
   const rowHeightsPt = gridTrackSizes(heights);
   for (const row of cells) for (const cell of row) {
     const total = cell.rowSpan
@@ -337,7 +346,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
   const height = Math.round(rowHeightsPt.reduce((a, b) => a + b, 0) * 100) / 100;
   const above = tops[0];
   const below = bottoms[bottoms.length - 1];
-  return { data, start, end, above, height, extent: above + height + below, nextMerged, carryLastRow };
+  return { data, start, end, above, height, extent: above + height + below, lastRowRoom, nextMerged, carryLastRow };
 }
 
 export type WordTableFragment = ReturnType<typeof measure> & { continuation: number };
@@ -368,12 +377,11 @@ export function* wordTableFragments(
       const candidate = (last: number) => measure(table, start, groups[last].end, repeat, consumed, page, groups[first].continued, slice, headingRows);
       let best = candidate(low);
       const group = groups[low];
-      if ((cursors || best.extent > page) && group.end === group.start + 1) {
+      if ((cursors || best.extent > page + fitTolerancePt) && group.end === group.start + 1) {
         // A row that fits on its own still takes precedence over a repeated header.
         const alone = repeat || low > first ? measure(table, group.start, group.end, 0, consumed, page, group.continued) : best;
-        if (cursors || alone.extent > page) {
-          const overhead = best.extent - table.rowHeightsPt[group.start];
-          slice = sliceRow(table, group.start, page - overhead, cursors);
+        if (cursors || alone.extent > page + fitTolerancePt) {
+          slice = sliceRow(table, group.start, best.lastRowRoom, cursors);
           if (slice) best = candidate(low);
         }
       }
@@ -386,16 +394,16 @@ export function* wordTableFragments(
       const group = groups[index];
       if (group.start >= header && group.end > group.start + 1) {
         const alone = measure(table, group.start, group.end, 0, consumed, page, group.continued);
-        if (alone.carryLastRow || alone.extent > page + 1e-6) {
+        if (alone.carryLastRow || alone.extent > page + fitTolerancePt) {
           const rows = Array.from({ length: group.end - group.start }, (_, i) => plan.singleRow(group.start + i));
           groups = groups.slice(0, index).concat(rows, groups.slice(index + 1));
         }
       }
       // Try the first body group with its header. On a shorter continuation
       // sheet, dropping the repeat can also change the cut in the current row.
-      if (body > 0 && headerMinimum < page && (!first || first >= body)) {
+      if (body > 0 && headerMinimum < page - fitTolerancePt && (!first || first >= body)) {
         const group = trialGroup(page, first || body, first ? header : 0);
-        if (group.best.extent <= page + 1e-6) return group;
+        if (group.best.extent <= page + fitTolerancePt) return group;
       }
       return trialGroup(page, first, 0);
     };
@@ -408,7 +416,7 @@ export function* wordTableFragments(
       space = typeof remaining === "number" ? remaining : remaining(part.best.extent);
       const current = height(false);
       if (page !== current) part = prepare(current);
-      if (part.best.extent > space + 1e-6 && space < current - 1e-6) {
+      if (part.best.extent > space + fitTolerancePt && space < current - fitTolerancePt) {
         newPage = true;
         space = height(true);
         if (current !== space) part = prepare(space);
@@ -422,14 +430,14 @@ export function* wordTableFragments(
     let minimum = repeat ? headerMinimum : 0;
     for (let i = first; !slice?.next && i < groups.length; i++) {
       minimum += slice && i === low ? slice.height : groups[i].minimum;
-      if (minimum > space) break;
+      if (minimum > space + fitTolerancePt) break;
       high = Math.max(high, i);
     }
     // A single-page table usually fits at the upper bound on the first try.
     let mid = high;
     while (low < high) {
       const trial = candidate(mid);
-      if (trial.extent <= space) {
+      if (trial.extent <= space + fitTolerancePt) {
         low = mid;
         best = trial;
       } else high = mid - 1;

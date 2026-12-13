@@ -79,12 +79,12 @@ const red = (side: string) => edge(side, "A81522", "double", 16);
 const frame = edge("top", "1847B1", "double", 16) + edge("bottom", "247930", "double", 16);
 
 async function pageGrids(props: string, cellRules: (row: number, col: number) => string, {
-  height = 430, count = 18, columns = 1, repeat = false, fixed = false, longLabel = false,
+  height = 430, count = 18, line = 400, columns = 1, repeat = false, fixed = false, longLabel = false,
 } = {}) {
   const makeCell = (r: number, c: number) => {
     const rules = cellRules(r, c);
     const extra = longLabel && rules.includes("restart") ? "</w:t><w:br/><w:t>Second line" : "";
-    return cell(rules).replace("<w:p>", '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="400"/></w:pPr>')
+    return cell(rules).replace("<w:p>", '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="' + line + '"/></w:pPr>')
       .replace(">A<", ">Row " + r + extra + "<");
   };
   const rows = Array.from({ length: count }, (_, r) => row(
@@ -93,7 +93,7 @@ async function pageGrids(props: string, cellRules: (row: number, col: number) =>
     ...Array.from({ length: columns }, (_, c) => makeCell(r, c))
   )).join("");
   const body = "<w:document><w:body><w:tbl><w:tblPr>" + grid(props) + "</w:tblPr>" + rows +
-    '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="' + (height + 60) * 20 + '"/>' +
+    '</w:tbl><w:sectPr><w:pgSz w:w="8400" w:h="' + Math.round((height + 60) * 20) + '"/>' +
     '<w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr></w:body></w:document>';
   const pipe = new CanvasPipeline();
   const input = await new JSZip().file("word/document.xml", body).generateAsync({ type: "nodebuffer" });
@@ -323,5 +323,31 @@ it.each([7, 11, 13])("distributes a 360pt width over %i columns without moving t
       expect(table.data.cells[0].map(c => c.widthPt)).toEqual(table.data.colWidthsPt);
       expect([...table.xml.matchAll(/<hp:cellSz width="(\d+)"/g)].map(m => +m[1])).toEqual([...widths, ...widths]);
     }
+  }
+});
+
+it.each([
+  { count: 10, line: 308, height: 154, border: 0 },
+  { count: 13, line: 296, height: 196.4, border: 16 },
+])("fits $count rows on an exact twip boundary, including the frame", async ({ count, line, height, border }) => {
+  const rules = border ? edge("top", "112233", "single", border) + edge("bottom", "112233", "single", border) : "";
+  for (const delta of [0, -1, 1]) {
+    const paths = await pageGrids(rules, () => "", {
+      count, line, height: height + delta / 20, columns: 2, repeat: true,
+    });
+    for (const tables of paths) {
+      expect(tables.map(t => t.rowCount)).toEqual(delta < 0 ? [count - 1, 2] : [count]);
+      expect(tables.at(-1)!.cells.at(-1)![1].textRuns[0].text).toBe("Row " + (count - 1));
+    }
+  }
+});
+
+it("fits a merged label in its first row after subtracting fractional cell margins", async () => {
+  const margin = '<w:tcMar><w:top w:w="7" w:type="dxa"/><w:bottom w:w="53" w:type="dxa"/></w:tcMar>';
+  const rules = (r: number, c: number) => margin + (c || r < 9 ? "" : r === 9 ? '<w:vMerge w:val="restart"/>' : "<w:vMerge/>");
+  for (const tables of await pageGrids("", rules, { count: 11, line: 280, height: 170, columns: 2 })) {
+    expect(tables.map(t => t.rowCount)).toEqual([10, 1]);
+    expect(tables[0].cells[9][0].textRuns[0].text).toBe("Row 9");
+    expect(tables[1].cells[0][0].textRuns).toEqual([]);
   }
 });
