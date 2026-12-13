@@ -24,7 +24,7 @@ import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
 import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
-import { autoLayoutSizeResolver, crossAxisStart, layoutAxis, textHeightAtWidth } from "./figmaAutoLayout.js";
+import { autoLayoutSizeResolver, crossAxisStart, inAutoLayout, layoutAxis, textHeightAtWidth } from "./figmaAutoLayout.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
 function lineDimensions(width: number, height: number, rotation = 0) {
@@ -929,21 +929,22 @@ export class FigmaCanvasParser {
     const innerW = Math.max(20, parentBox.width - pl - pr);
     const innerH = Math.max(16, parentBox.height - pt - pb);
 
-    const visChildren = children.filter((c) => c.visible !== false);
-    if (visChildren.length === 0) return parent;
+    const flow: { index: number; child: FigmaNode }[] = [];
+    for (const [index, child] of children.entries()) {
+      if (inAutoLayout(child)) flow.push({ index, child });
+      else if (child.visible !== false && child.absoluteBoundingBox) place(index, child.absoluteBoundingBox);
+    }
 
     if (layoutMode === "HORIZONTAL") {
       // Keep sharing the remaining width for legacy inputs without sizing
       // hints. Reserve known content widths before distributing the rest.
-      const columns = layoutAxis(visChildren.map(child => {
+      const columns = layoutAxis(flow.map(({ child }) => {
         const box = child.absoluteBoundingBox;
         const size = sizeOf(child, "x") ?? 0;
         return { start: box?.x, size, fill: !box && !size };
       }), innerX, innerW, gap, primaryAlign);
-      let column = 0;
-      for (const [index, child] of children.entries()) {
-        if (child.visible === false) continue;
-        const { start, size } = columns[column++];
+      for (const [column, { index, child }] of flow.entries()) {
+        const { start, size } = columns[column];
         const height = sizeOf(child, "y") ?? innerH;
         place(index, child.absoluteBoundingBox ?? {
           x: start, y: crossAxisStart(innerY, innerH, height, counterAlign), width: size, height,
@@ -954,8 +955,7 @@ export class FigmaCanvasParser {
       const spacing = vertical && primaryAlign === "SPACE_BETWEEN" ? 0 : gap;
       const stack: { index: number; box: FigmaBoundingBox }[] = [];
       let cursorY = innerY;
-      for (const [index, child] of children.entries()) {
-        if (child.visible === false) continue;
+      for (const { index, child } of flow) {
         let cb = child.absoluteBoundingBox;
         if (!cb) {
           const measuredWidth = vertical ? sizeOf(child, "x") : undefined;
@@ -969,17 +969,10 @@ export class FigmaCanvasParser {
             child.type === "COMPONENT" ||
             child.type === "GROUP"
           ) {
-            const cpl = (child as any).paddingLeft || 0;
-            const cpr = (child as any).paddingRight || 0;
-            const cpt = (child as any).paddingTop || 0;
-            const cpb = (child as any).paddingBottom || 0;
-            if (
-              (child as any).primaryAxisSizingMode === "AUTO" &&
-              child.children &&
-              child.children.length === 1 &&
-              child.children[0].type === "TEXT"
-            ) {
-              const tNode = child.children[0];
+            const content = child.primaryAxisSizingMode === "AUTO" ? child.children?.filter(inAutoLayout) : undefined;
+            if (content?.length === 1 && content[0].type === "TEXT") {
+              const { paddingLeft: cpl = 0, paddingRight: cpr = 0, paddingTop: cpt = 0, paddingBottom: cpb = 0 } = child;
+              const tNode = content[0];
               const fs = tNode.style?.fontSize || 12;
               const lh = tNode.style?.lineHeightPx || Math.round(fs * 1.35);
               const tLen = (tNode.characters || "").length;

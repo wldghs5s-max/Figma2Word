@@ -78,6 +78,8 @@ export interface FigmaNode {
   effects?: any[];
 
   // Auto Layout attributes
+  layoutPositioning?: "AUTO" | "ABSOLUTE";
+  primaryAxisSizingMode?: "FIXED" | "AUTO";
   layoutGrow?: number;
   layoutSizingHorizontal?: "FIXED" | "HUG" | "FILL";
   layoutSizingVertical?: "FIXED" | "HUG" | "FILL";

@@ -1,5 +1,11 @@
 import type { FigmaNode } from "../../parser/types.js";
 
+/** Coordinates alone can be anchors for siblings. Only a positioned
+ * ABSOLUTE child is detached from the parent's spacing and content size. */
+export function inAutoLayout(child: FigmaNode) {
+  return child.visible !== false && !(child.layoutPositioning === "ABSOLUTE" && child.absoluteBoundingBox);
+}
+
 export function fixedSize(child: FigmaNode, axis: "x" | "y") {
   const mode = axis === "x" ? child.layoutSizingHorizontal : child.layoutSizingVertical;
   const value = child.size?.[axis];
@@ -56,7 +62,7 @@ export function autoLayoutSizeResolver() {
     const along = (axis === "x") === (node.layoutMode === "HORIZONTAL");
     let length = 0, count = 0;
     for (const child of node.children ?? []) {
-      if (child.visible === false) continue;
+      if (!inAutoLayout(child)) continue;
       const size = sizeOf(child, axis);
       if (size === undefined) return;
       length = along ? length + size : Math.max(length, size);

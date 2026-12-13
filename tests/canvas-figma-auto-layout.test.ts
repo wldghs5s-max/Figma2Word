@@ -76,6 +76,36 @@ function contentFrame(mode: "HORIZONTAL" | "VERTICAL"): FigmaNode {
   };
 }
 
+const badge: FigmaNode = {
+  ...labels[2], id: "badge", layoutPositioning: "ABSOLUTE",
+  absoluteBoundingBox: { x: 78, y: 99, width: 50, height: 30 },
+};
+
+it.each(["HORIZONTAL", "VERTICAL"] as const)("keeps a floating label outside %s spacing", layoutMode => {
+  const fixed: FigmaNode = { ...labels[0], size: { x: 40, y: 32 },
+    layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED" };
+  const tail: FigmaNode = { ...labels[1], layoutSizingHorizontal: "FILL", layoutSizingVertical: "FILL" };
+  const [a, b] = boxes({ layoutMode, itemSpacing: 8, children: [fixed, tail] });
+  expect(boxes({ layoutMode, itemSpacing: 8, children: [fixed, badge, tail] }))
+    .toEqual([a, { x: 128, y: 84, width: 50, height: 30 }, b]);
+});
+
+it("excludes floating children from a nested content height and the single-text fallback", () => {
+  const hug = contentFrame("VERTICAL");
+  const auto: FigmaNode = { ...hug, primaryAxisSizingMode: "AUTO", layoutSizingVertical: undefined,
+    layoutSizingHorizontal: "FIXED", size: { x: 216, y: 3 }, children: [labels[0]] };
+  for (const child of [hug, auto]) {
+    const column = (frame: FigmaNode) => boxes({ layoutMode: "VERTICAL", children: [frame, labels[1]] });
+    expect(column({ ...child, children: [badge, ...child.children!] }).at(-1)).toEqual(column(child).at(-1));
+  }
+});
+
+it("measures children even when the only frame is floating", () => {
+  const overlay: FigmaNode = { ...badge, type: "FRAME", characters: undefined, layoutMode: "HORIZONTAL",
+    children: [labels[1]] };
+  expect(boxes({ layoutMode: "VERTICAL", children: [overlay] })).toEqual([{ x: 128, y: 84, width: 50, height: 30 }]);
+});
+
 it.each([
   ["HORIZONTAL", 105, 42],
   ["VERTICAL", 70, 67],
