@@ -967,3 +967,58 @@ it.each([
       .toEqual(["Left4", "Left5", "Left6", "Left7"]);
   }
 });
+
+// One row on the middle sheet has only 20 pt for a 21.05 pt paragraph.
+// Two rows can take its first line. Only a non-fixed row on the final
+// sheet can absorb the remaining text without moving another row.
+it.each([
+  { row: 13, rule: "atLeast", header: 0, room: 130.3, fits: true },
+  { row: 9, rule: "atLeast", header: 0, room: 130.3, fits: true },
+  { row: 11, rule: "atLeast", header: 1, room: 152.3, fits: true },
+  { row: 11, rule: "auto", header: 0, room: 131, fits: true },
+  { row: 13, rule: "atLeast", header: 2, room: 174.3, fits: true },
+  { row: 13, rule: "atLeast", header: 0, room: 134, fits: true, prefix: 1 },
+  { row: 9, rule: "atLeast", header: 0, room: 134, fits: true, prefix: 0 },
+  { row: 11, rule: "atLeast", header: 0, room: 134, fits: true, prefix: 1, pitch: 22 },
+  { row: 13, rule: "atLeast", header: 1, room: 156, fits: true, prefix: 1, pitch: 26 },
+  { row: 13, rule: "atLeast", header: 0, room: 130.25, fits: false },
+  { row: 9, rule: "atLeast", header: 1, room: 152.25, fits: false },
+  { row: 10, rule: "exact", header: 0, room: 131, fits: false },
+])("fits a merge with row $row ($rule) below $header headings in $room pt", async ({
+  row, rule, header, room, fits, prefix = 0, pitch = 21.05,
+}) => {
+  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const rows = Array.from({ length: 14 + header }, (_, n) => {
+    const i = n - header;
+    const mode = i === row ? rule : "exact";
+    const height = mode === "auto" ? "" : `<w:trHeight w:val="440" w:hRule="${mode}"/>`;
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") + height + "</w:trPr>" +
+      linkedCell("Left", i, 1, [3, 1, 4]) + linkedCell("Mid", i, 8, [1, 1, 1, 3], i < 8 ? 20 : pitch) +
+      "<w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, room, props)) {
+    expect(tables.map(t => t.rowCount - header)).toEqual(fits ? [4, 5 + prefix, 5 - prefix] : [5, 5, 4]);
+    expect(tables.map(t => t.headerRowCount)).toEqual([header, header, header]);
+    for (const frame of frames) {
+      expect(frame.bounds.y + frame.bounds.height + 1).toBeLessThanOrEqual(30 + room + 0.001);
+    }
+    for (const label of ["Left", "Mid", "Side"]) {
+      expect(xml.match(new RegExp(label + "\\d+", "g"))).toEqual(Array.from({ length: 14 }, (_, i) => label + i));
+    }
+    if (!fits) continue;
+    expect(tables[1].cells[header][0].textRuns.map(r => r.text).join("").split("\n"))
+      .toEqual(["Left4", "Left5", "Left6", "Left7", "Left8"]);
+    const lead = tables[1].cells[header + 4].find(c => c.col === 1)!;
+    expect(lead.textRuns.map(r => r.text).join("")).toBe(prefix ? "Mid8" : "");
+    const final = tables[2].cells[header].find(c => c.col === 1)!;
+    expect(final.textRuns.map(r => r.text).join("").split("\n"))
+      .toEqual(["Mid8", "Mid9", "Mid10", "Mid11", "Mid12", "Mid13"].slice(prefix));
+    const height = pitch * (6 - prefix) + 2;
+    expect(final.heightPt).toBeCloseTo(height);
+    for (let i = 9 + prefix; i < 14; i++) {
+      expect(tables[2].rowHeightsPt?.[header + i - 9 - prefix])
+        .toBeCloseTo(i === row ? height - 22 * (4 - prefix) : 22);
+    }
+  }
+});

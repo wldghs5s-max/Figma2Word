@@ -568,7 +568,11 @@ function paddedMergePrefixes(
  * replacement on the original sheets. */
 function alignMergedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
-  tracked: ReadonlySet<CanvasTableCell>, existing?: ReadonlySet<MeasuredCellParagraph>
+  tracked: ReadonlySet<CanvasTableCell>,
+  { existing, growable }: {
+    existing?: ReadonlySet<MeasuredCellParagraph>;
+    growable?: ReadonlyMap<CanvasTableCell, number>;
+  } = {}
 ) {
   if (!frames.some(f => f.part.pieces?.some(p => p.overfull || p.widow || p.splitKeep))) return;
   if (frames.some(f => f.part.continuation || f.part.carryLastRow)) return;
@@ -599,8 +603,7 @@ function alignMergedRows(
   const limits = new Map<number, { cell: CanvasTableCell; maxSpent: number }[]>();
   const blocked = new Set<number>();
   // Auto and minimum rows already include the measured heights of
-  // neighboring cells. Use these tracks without assuming the merge can
-  // stretch them to accommodate a different cut.
+  // neighboring cells. Prefer a cut that fits these tracks unchanged.
   for (let r = Math.max(table.headerRowCount, begin); r < limit; r++) {
     for (const cell of table.cells[r]) {
       if (!cell.rowSpan) continue;
@@ -621,7 +624,8 @@ function alignMergedRows(
       const top = needed ? table.rowMarginsPt[r].top : 0;
       const bottom = needed ? table.rowMarginsPt[stop - 1].bottom : 0;
       const slack = height - top - bottom - parts.reduce((sum, p) => sum + p.heightPt, 0);
-      if (slack < -fitTolerancePt) return;
+      const lastFlexible = growable?.get(cell);
+      if (slack < -fitTolerancePt && lastFlexible === undefined) return;
       spare.set(cell, Math.max(0, slack));
       let i = 0;
       let text = 0;
@@ -644,6 +648,9 @@ function alignMergedRows(
             text += part.heightPt;
           }
         }
+        // Defer the suffix fit to measure while the final piece still
+        // has a row that can grow. A cut past that row loses this option.
+        if (lastFlexible !== undefined && end <= lastFlexible) continue;
         if (text <= prefix + fitTolerancePt) {
           // A cut that works at the start may no longer fit after earlier
           // sheets have left some of the merge empty. Record only cuts
@@ -715,12 +722,20 @@ function alignMergedRows(
     if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
     for (const p of next.pieces ?? []) {
       if (existing && (p.splitLine || (p.brokenLink && !existing.has(p.brokenLink)))) return;
+      if (p.widow) return;
+      if (growable) {
+        if (p.splitLine || p.brokenLink || p.overfull) return;
+        // room describes the original tracks. For an eligible merge
+        // the page extent above already includes any final row growth.
+        const lastFlexible = growable.get(p.source);
+        if (lastFlexible !== undefined && (end <= lastFlexible || end === limit)) continue;
+      }
       const inner = paddedCells.has(p.source) && p.more && end < limit
         ? table.rowMarginsPt[end - 1].bottom + table.rowMarginsPt[end].top + ruleBefore(end) : 0;
       const empty = (spent.get(p.source) ?? 0) + Math.max(0, p.room - p.used) + inner;
-      // An elastic row can grow during measure without reporting clipping.
-      // Such a placement no longer agrees with the tracks used above.
-      if (p.widow || p.used > p.room + fitTolerancePt ||
+      // Other merges must still fit their original tracks, even when
+      // measure could enlarge a row without reporting clipping.
+      if (p.used > p.room + fitTolerancePt ||
           empty > (spare.get(p.source) ?? 0) + fitTolerancePt) return;
       spent.set(p.source, empty);
     }
@@ -731,20 +746,36 @@ function alignMergedRows(
   if (start === limit) return replacement;
 }
 
-/** If there is no shared cut preserving all links, a whole-paragraph
- * cut can still remove clipping without separating any new pair. Only
- * consider the exact links already split in the selected layout. */
-function retryClippedRows(
+/** A short strip at the start of a merge may hold only the first
+ * paragraph, or none at all. Retry with the remaining text measured
+ * in the final rectangle before accepting a broken link. */
+function retryMergedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
   tracked: ReadonlySet<CanvasTableCell>
 ) {
+  if (frames.some(f => f.part.pieces?.some(p => p.splitKeep))) {
+    const final = frames[frames.length - 1].part;
+    // The new final sheet may start earlier than the original one.
+    let row = final.end - 1;
+    while (row > frames[0].part.start && table.fixedRows.has(row)) row--;
+    const growable = new Map<CanvasTableCell, number>();
+    for (const { source } of final.pieces ?? []) {
+      if (row > source.row && source.row + (source.rowSpan ?? 1) === final.end) growable.set(source, row);
+    }
+    if (growable.size) {
+      const aligned = alignMergedRows(table, frames, plan, tracked, { growable });
+      if (aligned) return aligned;
+    }
+  }
+  // If there is no shared cut preserving all links, a whole-paragraph
+  // cut can still remove clipping without separating any new pair.
   if (!frames.some(f => f.part.pieces?.some(p => p.overfull))) return;
   const existing = new Set<MeasuredCellParagraph>();
   for (const { part } of frames) for (const piece of part.pieces ?? []) {
     if (piece.splitLine) return;
     if (piece.brokenLink) existing.add(piece.brokenLink);
   }
-  if (existing.size) return alignMergedRows(table, frames, plan, tracked, existing);
+  if (existing.size) return alignMergedRows(table, frames, plan, tracked, { existing });
 }
 
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
@@ -968,7 +999,7 @@ export function* wordTableFragments(
         // A partial final row has a cursor on the following page. Replaying
         // it as a whole row would emit the remaining text twice.
         const aligned = slice?.next ? undefined : alignMergedRows(table, buffered, plan, tracked) ??
-          retryClippedRows(table, buffered, plan, tracked);
+          retryMergedRows(table, buffered, plan, tracked);
         for (const [i, frame] of buffered.entries()) yield finish(aligned?.[i] ?? frame.part, frame.repeat);
         buffered.length = 0;
         ahead = 0;
