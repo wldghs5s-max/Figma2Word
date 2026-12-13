@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
+import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
@@ -904,7 +905,8 @@ export class DocxCanvasRenderer {
     nextDrawingId: () => number,
     resources?: Record<string, CanvasResource>,
     tableCell?: CanvasTableCell,
-    headerRowCount?: number
+    headerRowCount?: number,
+    gridSuffix = ""
   ): string {
     const isTableCell = !!tableCell;
     const layouts = tableCell?.paragraphLayouts;
@@ -1023,6 +1025,8 @@ export class DocxCanvasRenderer {
       }
 
       const occupied: boolean[][] = Array.from({ length: rowCount }, () => Array(colCount).fill(false));
+      const grid = td.headerRowCount !== undefined && wordTableId.test(elem.id)
+        ? tableGridSuffix(td.cells, rowYOffsets, colXOffsets) : "";
       const renderedCells: string[] = [];
       const separateBorders = td.cells.some(row => row.some(needsBorderLines));
       const lines = new Map<string, string>();
@@ -1095,7 +1099,7 @@ export class DocxCanvasRenderer {
           // A positioned table has no w:tblHeader. Mark just the first cell of each fragment.
           renderedCells.push(this.renderElement(
             pageIdx, elemIdx * 100 + subIdx, cellElem, pageWidthPt, imageRelMap, nextDrawingId, resources, cell,
-            subIdx === 0 ? td.headerRowCount : undefined
+            subIdx === 0 ? td.headerRowCount : undefined, subIdx === 0 ? grid : ""
           ));
           if (borders) {
             const edges = tableEdges(elem.id, cell, cellElem.bounds);
@@ -1688,7 +1692,7 @@ export class DocxCanvasRenderer {
     const header = headerRowCount !== undefined && headerRowCount >= 0 && Number.isSafeInteger(headerRowCount) ? `_hdr${headerRowCount}` : "";
     // Reserve the marker for Word-saved boxes, even if the title survived.
     const savedBox = elem.wordBoxWrap && elem.unfittedWordWrap === undefined;
-    const rectId = shapeId + inset + header + (savedBox ? "_flow" : "");
+    const rectId = shapeId + inset + header + gridSuffix + (savedBox ? "_flow" : "");
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"

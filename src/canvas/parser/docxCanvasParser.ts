@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { lineFromEndpoints } from "../geometry/lineGeometry.js";
+import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
 import { tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle } from "../utils/wordParagraph.js";
 import {
@@ -81,6 +82,7 @@ type VmlElement = CanvasElement & {
   cellOutline?: CanvasBorder;
   gridBorder?: CanvasBorder;
   tableHeaderRows?: number;
+  tableGrid?: string;
 };
 
 function readGridBorder(xml: string, color: string, widthPt: number): CanvasBorder {
@@ -1844,9 +1846,10 @@ export class DocxCanvasParser {
     // Word keeps the exported shape id and alt text but drops o:title on save.
     // A cell-like suffix alone isn't enough to promote an isolated label.
     const savedRect = tag === "rect" && !!attrs["o:spid"];
-    const cellShape = tag === "rect" && cellIdPattern.test(altText ?? "")
-      ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+))?$/) : undefined;
-    const savedCell = savedRect && cellShape && altText.match(cellIdPattern);
+    const cellAddress = tag === "rect" && altText?.match(cellIdPattern);
+    const cellShape = cellAddress
+      ? attrs.id?.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+)(?:_grid_(.*))?)?$/) : undefined;
+    const savedCell = savedRect && cellShape && cellAddress;
     // Word omits single spacing in both the paragraph and document defaults
     // on save. Restore native flow defaults only for our exported text.
     const exportedShapeId = /^s_\d+_\d+$/.test(attrs.id ?? "");
@@ -1914,11 +1917,12 @@ export class DocxCanvasParser {
     // A uniform Word grid uses the rectangle's own outline instead of
     // separate lines. Read the current VML, including edits made in Word.
     // Older exports have no header marker. Leave generic canvas cells alone.
-    const wordCell = cellShape && /^flow_tbl_\d+(?:_row_\d+)?_c_\d+_\d+$/.test(elementId) &&
+    const wordCell = cellShape && cellAddress && wordTableId.test(cellAddress[1]) &&
       (savedRect || cellShape[2] !== undefined || /_Cell_\d+_\d+$/.test(titleText ?? ""));
-    const cellInfo: Pick<VmlElement, "tableHeaderRows" | "cellOutline"> = {};
+    const cellInfo: Pick<VmlElement, "tableHeaderRows" | "tableGrid" | "cellOutline"> = {};
     if (cellShape?.[2] !== undefined) cellInfo.tableHeaderRows = Number(cellShape[2]);
     if (wordCell) {
+      if (cellShape[3]) cellInfo.tableGrid = cellShape[3];
       cellInfo.cellOutline = strokeWidth && strokeWidth > 0
         ? readGridBorder(shapeXml, strokeColor ?? "#000000", strokeWidth)
         : { color: "#000000", widthPt: 0, style: "NONE" };
@@ -2947,23 +2951,42 @@ export class DocxCanvasParser {
       const rowTopEdges = clusterEdges(members.map((m) => m.elem.bounds.y));
       if (colLeftEdges.length === 0 || rowTopEdges.length === 0) continue;
 
+      // Word exports include exact dimensions even for thin spacer cells.
+      // Keep the historical fallback for generic and unlabeled VML.
+      const minTrack = members.some(({ elem }) => elem.cellOutline) ? 1 : 10;
       const lastColX = colLeftEdges[colLeftEdges.length - 1];
       const maxRight = Math.max(
         ...members
           .filter((m) => Math.abs(m.elem.bounds.x - lastColX) <= 1.0)
           .map((m) => m.elem.bounds.x + m.elem.bounds.width),
-        lastColX + 10
+        lastColX + minTrack
       );
       const lastRowY = rowTopEdges[rowTopEdges.length - 1];
       const maxBottom = Math.max(
         ...members
           .filter((m) => Math.abs(m.elem.bounds.y - lastRowY) <= 1.0)
           .map((m) => m.elem.bounds.y + m.elem.bounds.height),
-        lastRowY + 10
+        lastRowY + minTrack
       );
 
-      const colEdges = [...colLeftEdges, Math.round(maxRight * 100) / 100];
-      const rowEdges = [...rowTopEdges, Math.round(maxBottom * 100) / 100];
+      // Legacy exports and Figma tables can have no explicit header count.
+      // Keep that distinction from zero and ignore ambiguous or out-of-range markers.
+      const marked = members.filter(({ elem }) => elem.tableHeaderRows !== undefined);
+      const marker = marked.length === 1 ? marked[0].elem : undefined;
+      const count = marker?.tableHeaderRows;
+      let colEdges = [...colLeftEdges, Math.round(maxRight * 100) / 100];
+      let rowEdges = [...rowTopEdges, Math.round(maxBottom * 100) / 100];
+      if (marker?.tableGrid && marker.id === tableId + "_c_0_0") {
+        const cells = members.map(({ elem }) => {
+          const address = elem.id.match(cellIdPattern)!;
+          return { row: Number(address[2]), col: Number(address[3]), bounds: elem.bounds };
+        });
+        const grid = restoreTableGrid(marker.tableGrid, cells, rowEdges, colEdges);
+        if (grid) {
+          colEdges = grid.cols;
+          rowEdges = grid.rows;
+        }
+      }
 
       const colCount = colEdges.length - 1;
       const rowCount = rowEdges.length - 1;
@@ -3076,10 +3099,6 @@ export class DocxCanvasParser {
         row.sort((a, b) => a.col - b.col);
       }
 
-      // Legacy exports and Figma tables can have no explicit header count.
-      // Keep that distinction from zero and ignore ambiguous or out-of-range markers.
-      const marked = members.filter(({ elem }) => elem.tableHeaderRows !== undefined);
-      const count = marked.length === 1 ? marked[0].elem.tableHeaderRows : undefined;
       tableElements.push({
         id: tableId,
         name: fallbackName,

@@ -683,3 +683,113 @@ it("reserves the final fixed line's space below the baseline when centering or b
   }
   expect([...section.matchAll(/<hp:cellMargin [^>]*bottom="(\d+)"/g)].map(m => +m[1])).toEqual([300, 740, 500, 300]);
 });
+
+function fullyMergedTable(vertical: boolean, horizontal: boolean, tail = false) {
+  const rows = [371, 643, 882, ...(tail ? [550] : [])].map((height, r) => {
+    const merge = !vertical || r === 3 ? "" : r ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>';
+    const span = horizontal ? '<w:gridSpan w:val="2"/>' : "";
+    const cells = Array.from({ length: horizontal ? 1 : 2 }, (_, c) =>
+      "<w:tc><w:tcPr>" + span + merge + "</w:tcPr><w:p><w:r><w:t>" +
+      (vertical && r && r < 3 ? "" : "Item " + r + c) + "</w:t></w:r></w:p></w:tc>").join("");
+    return '<w:tr><w:trPr><w:trHeight w:hRule="exact" w:val="' + height + '"/></w:trPr>' + cells + "</w:tr>";
+  });
+  const xml = '<w:document><w:body><w:tbl><w:tblPr><w:tblBorders>' +
+    '<w:bottom w:val="single" w:sz="8" w:color="004488"/></w:tblBorders></w:tblPr>' +
+    '<w:tblGrid><w:gridCol w:w="2340"/><w:gridCol w:w="3800"/></w:tblGrid>' +
+    rows.join("") + "</w:tbl></w:body></w:document>";
+  return new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+}
+
+it.each([[true, false, false], [true, false, true], [false, true, false], [true, true, false]])(
+  "retains hidden Word grid boundaries (vertical %s, horizontal %s, following row %s)", async (v, h, tail) => {
+    const { source, target, word, section } = await tableRoundtrip(await fullyMergedTable(v, h, tail));
+    expect(source.rowCount).toBe(tail ? 4 : 3);
+    expect(source.colCount).toBe(2);
+    expect(target.rowHeightsPt).toEqual(source.rowHeightsPt);
+    expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+    expect(target.headerRowCount).toBe(0);
+    const cells = (rows: CanvasTableCell[][]) => rows.map(row => row.map(c =>
+      [c.row, c.col, c.rowSpan ?? 1, c.colSpan ?? 1, c.borders?.bottom]));
+    expect(cells(target.cells)).toEqual(cells(source.cells));
+    expect(word.match(/<v:rect\b/g)).toHaveLength(source.cells.flat().length);
+    expect(section).toContain('rowCnt="' + source.rowCount + '" colCnt="2"');
+    expect(section).toContain('<hp:cellSpan colSpan="' + (h ? 2 : 1) + '" rowSpan="' + (v ? 3 : 1) + '"');
+    expect(section.match(/<hp:tc\b/g)).toHaveLength(source.cells.flat().length);
+    expect(section).not.toContain("<hp:line ");
+  });
+
+function savedGrid(row: number, marker: string) {
+  return savedRect(row, "top", 'stroked="f"', 'inset="5.4pt,0,4.8pt,0"', "s_2_" + row + marker)
+    .replace("report_c_", "flow_tbl_3_row_4_part_1_c_");
+}
+
+it("keeps hidden splits through a Word-style save with no title and rounded outer edges", async () => {
+  const first = savedGrid(0, "_inset14_hdr1_grid_r2500_9002_18002_c12300_36000");
+  const second = savedGrid(1, "").replace("_c_1_0", "_c_2_0");
+  const { source, target } = await tableRoundtrip(await savedBoxes(first, second));
+  for (const t of [source, target]) {
+    expect(t.rowHeightsPt).toEqual([25, 65, 90]);
+    expect(t.colWidthsPt).toEqual([123, 237]);
+    expect(t.headerRowCount).toBe(1);
+    expect(t.cells[0][0].innerPaddingPt?.right).toBe(5.5);
+    expect(t.cells[2][0].borders?.bottom.style).toBe("NONE");
+  }
+});
+
+it.each(["r0_9000_18000", "r8300_8100_18000", "r2500_9000_20000", "r2500_8500_18000",
+  "r2500_bad_18000", "r" + "1_".repeat(120) + "18000"])(
+  "ignores incompatible grid data without dropping current cell formatting (case %#)", async value => {
+    const { source } = await tableRoundtrip(await savedBoxes(
+      savedGrid(0, "_inset14_hdr1_grid_" + value), savedGrid(1, "").replace("_c_1_0", "_c_2_0")));
+    expect(source.rowHeightsPt).toEqual([90, 90]);
+    expect(source.headerRowCount).toBe(1);
+    expect(source.cells[0][0].innerPaddingPt?.right).toBe(5.5);
+  });
+
+it("keeps geometry authoritative after edits to cell addresses or duplicate header markers", async () => {
+  for (const next of ["", "_hdr0_grid_r2500_9000_18000"]) {
+    const { source } = await tableRoundtrip(await savedBoxes(
+      savedGrid(0, "_hdr1_grid_r2500_9000_18000"), savedGrid(1, next)));
+    expect(source.rowHeightsPt).toEqual([90, 90]);
+    expect(source.headerRowCount).toBe(next ? undefined : 1);
+  }
+});
+
+it("keeps an unlined table continuation free of default outer rules", async () => {
+  const { source, target, section } = await tableRoundtrip(await savedBoxes(savedGrid(0, "_hdr0"), savedGrid(1, "")));
+  for (const t of [source, target]) expect(t.cells[1][0].borders?.top.style).toBe("NONE");
+  expect(section).toMatch(/<hp:tbl\b[^>]*borderFillIDRef="1"/);
+});
+
+it.each([true, false])("retains narrow trailing Word tracks without inflating the table (merged %s)", async merged => {
+  const input = await JSZip.loadAsync(await fullyMergedTable(merged, false, true));
+  const xml = await input.file("word/document.xml")!.async("string");
+  input.file("word/document.xml", xml.replace('w:w="3800"', 'w:w="120"').replace('w:val="550"', 'w:val="140"'));
+  const { source, target } = await tableRoundtrip(await input.generateAsync({ type: "nodebuffer" }));
+  expect(source.colWidthsPt[1]).toBe(6);
+  expect(source.rowHeightsPt?.[3]).toBeLessThan(10);
+  expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+  expect(target.rowHeightsPt).toEqual(source.rowHeightsPt);
+});
+
+it("ignores an incomplete or overlapping grid while retaining a moved table", async () => {
+  const first = savedGrid(0, "_hdr0_grid_r2500_9000_18000").replace("margin-top:30pt", "margin-top:70pt");
+  const next = savedGrid(1, "").replace("_c_1_0", "_c_2_0").replace("margin-top:120pt", "margin-top:160pt");
+  const read = async (...cells: string[]) => (await tableRoundtrip(await savedBoxes(...cells))).source.rowHeightsPt;
+  expect(await read(first, next)).toEqual([25, 65, 90]);
+  expect(await read(first, next, next)).toEqual([90, 90]);
+  expect(await read(first)).toEqual([90]);
+  expect(await read(first, next.replace("width:5in", "width:4in"))).toEqual([90, 90]);
+  expect(await read(first, next.replace("height:90pt", "height:80pt"))).toEqual([90, 80]);
+});
+
+it("ignores a grid hint on foreign rectangles or on a later cell", async () => {
+  const hint = "_hdr0_grid_r2500_9000_18000";
+  const first = savedGrid(0, hint);
+  const second = savedGrid(1, "").replace("_c_1_0", "_c_2_0");
+  const foreign = (s: string) => s.replace("flow_tbl_3_row_4_part_1", "report");
+  for (const rects of [[foreign(first), foreign(second)], [first.replace(hint, ""), second.replace("s_2_1", "s_2_1" + hint)]]) {
+    const { source } = await tableRoundtrip(await savedBoxes(...rects));
+    expect(source.rowHeightsPt).toEqual([90, 90]);
+  }
+});
