@@ -3994,11 +3994,6 @@ export class DocxCanvasParser {
     const tableElements: CanvasElement[] = [];
 
     for (const [tableId, members] of groups.entries()) {
-      if (members.length === 1) {
-        const only = members[0].elem;
-        if (!only.id.endsWith("_c_0_0") || !only.name?.endsWith("_Cell_0_0")) continue;
-      }
-
       const clusterEdges = (vals: number[]): number[] => {
         const sorted = [...vals].sort((a, b) => a - b);
         const edges: number[] = [];
@@ -4039,16 +4034,26 @@ export class DocxCanvasParser {
       const count = marker?.tableHeaderRows;
       let colEdges = [...colLeftEdges, Math.round(maxRight * 100) / 100];
       let rowEdges = [...rowTopEdges, Math.round(maxBottom * 100) / 100];
-      if (marker?.tableGrid && marker.id === tableId + "_c_0_0") {
+      let firstCol = 0;
+      if (marker?.tableGrid && marker.id.startsWith(tableId + "_c_0_")) {
         const cells = members.map(({ elem }) => {
           const address = elem.id.match(cellIdPattern)!;
           return { row: Number(address[2]), col: Number(address[3]), bounds: elem.bounds };
         });
-        const grid = restoreTableGrid(marker.tableGrid, cells, rowEdges, colEdges);
+        const col = Number(marker.id.match(cellIdPattern)![3]);
+        const grid = restoreTableGrid(marker.tableGrid, cells, rowEdges, colEdges, col);
         if (grid) {
+          firstCol = col;
           colEdges = grid.cols;
           rowEdges = grid.rows;
         }
+      }
+
+      // A solitary non-origin rectangle is a table only with a validated
+      // omitted-column hint and a matching exported cell name.
+      if (members.length === 1) {
+        const only = members[0].elem;
+        if (only.id !== tableId + "_c_0_" + firstCol || !only.name?.endsWith("_Cell_0_" + firstCol)) continue;
       }
 
       const colCount = colEdges.length - 1;

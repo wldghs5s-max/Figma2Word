@@ -852,3 +852,81 @@ it.each([2, 102, 205])("keeps VML shape ids distinct across a %i-cell table, its
   expect(elements[0].tableData!.cells[0]).toHaveLength(count);
   expect(elements.at(-1)!.textRuns![0].text).toBe("Summary");
 });
+
+function sparseGrid(rows: string[]) {
+  const xml = '<w:document><w:body><w:tbl><w:tblPr><w:tblBorders>' +
+    '<w:bottom w:val="double" w:sz="16" w:color="A81522"/></w:tblBorders></w:tblPr>' +
+    '<w:tblGrid><w:gridCol w:w="800"/><w:gridCol w:w="1400"/><w:gridCol w:w="2200"/></w:tblGrid>' +
+    rows.join("") + "</w:tbl></w:body></w:document>";
+  return new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+}
+
+function sparseRow(before: number, span: number, merge = "") {
+  const leading = before ? '<w:gridBefore w:val="' + before + '"/>' : "";
+  const after = 3 - before - span;
+  const trailing = after ? '<w:gridAfter w:val="' + after + '"/>' : "";
+  const vertical = merge ? '<w:vMerge w:val="' + merge + '"/>' : "";
+  return "<w:tr><w:trPr>" + leading + trailing + '</w:trPr><w:tc><w:tcPr><w:gridSpan w:val="' +
+    span + '"/>' + vertical + "</w:tcPr><w:p><w:r><w:t>" + (merge === "continue" ? "" : "Item") +
+    "</w:t></w:r></w:p></w:tc></w:tr>";
+}
+
+it.each([
+  [sparseRow(1, 1)],
+  [sparseRow(1, 1), sparseRow(1, 1)],
+  [sparseRow(0, 3), sparseRow(1, 1)],
+  [sparseRow(1, 2), sparseRow(0, 3)],
+  [sparseRow(0, 1), sparseRow(0, 2)],
+  [sparseRow(1, 2, "restart"), sparseRow(1, 2, "continue")],
+])("keeps omitted Word columns distinct from merged and empty cells (case %#)", async (...rows) => {
+  const { source, target, word, section } = await tableRoundtrip(await sparseGrid(rows));
+  expect(source.colWidthsPt).toEqual([40, 70, 110]);
+  expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+  expect(target.rowHeightsPt).toEqual(source.rowHeightsPt);
+  const cells = (data: CanvasTableCell[][]) => data.map(row => row.map(c =>
+    [c.col, c.rowSpan ?? 1, c.colSpan ?? 1, c.widthPt, c.borders?.bottom]));
+  expect(cells(target.cells)).toEqual(cells(source.cells));
+  expect(word.match(/<v:rect\b/g)).toHaveLength(source.cells.flat().length);
+  expect(section).toContain('colCnt="3"');
+  expect(section).toContain('width="22000"');
+  expect(section.match(/>Item</g)).toHaveLength(source.cells.flat().length);
+  expect(section).not.toContain("<hp:line ");
+});
+
+it("restores a moved Word table from the first visible column, including a title-free saved cell", async () => {
+  const box = savedGrid(0, "_hdr0_grid_c4000_40000_51000_s11")
+    .replace("_c_0_0", "_c_0_1").replace("margin-left:30pt", "margin-left:85pt");
+  const result = await new CanvasPipeline().convertDocxToHwpx(await savedBoxes(box));
+  const table = result.canvasDocument.pages[0].elements.find(e => e.tableData)!;
+  expect(table.bounds).toMatchObject({ x: 45, width: 510 });
+  expect(table.tableData?.colWidthsPt).toEqual([40, 360, 110]);
+  expect(table.tableData?.cells[0].map(c => c.col)).toEqual([1]);
+
+  // Without complete, matching evidence the isolated label must stay a drawing.
+  for (const edited of [
+    box.replace("_s11", ""), box.replace("_s11", "_s1111"), box.replace("_s11", "_s10"),
+    box.replace("_s11", "_s12"), box.replace("_s11", "_s1"), box.replace("_s11", "_s01"),
+    box.replace("_grid_", "_grid_r9000x9007199254740992_"), box.replace("_c_0_1", "_c_0_2"),
+    box.replace("width:5in", "width:4in"), box.replace("flow_tbl_3_row_4_part_1", "report"),
+  ]) {
+    const parsed = await new CanvasPipeline().convertDocxToHwpx(await savedBoxes(edited));
+    expect(parsed.canvasDocument.pages[0].elements.some(e => e.tableData)).toBe(false);
+    expect(parsed.canvasDocument.pages[0].elements.flatMap(e => e.textRuns?.map(r => r.text))).toContain("Edited");
+  }
+});
+
+it.each(["alternating", "vertical", "tail"])("retains omitted columns over long and hidden rows (%s)", async mode => {
+  const rows = Array.from({ length: mode === "tail" ? 3 : 60 }, (_, r) => {
+    const row = mode === "alternating" ? sparseRow(r % 2, 2) : sparseRow(1, 1, r ? "continue" : "restart");
+    const fixed = row.replace("<w:trPr>", '<w:trPr><w:trHeight w:val="164" w:hRule="exact"/>');
+    return mode === "tail" && r < 2 ? fixed.replace('<w:gridAfter w:val="1"/>', "")
+      .replace("</w:tr>", "<w:tc><w:p/></w:tc></w:tr>") : fixed;
+  });
+  const { source, target, word, section } = await tableRoundtrip(await sparseGrid(rows));
+  expect(source.rowCount).toBe(rows.length);
+  expect(target.colWidthsPt).toEqual([40, 70, 110]);
+  expect(target.rowHeightsPt).toEqual(source.rowHeightsPt);
+  expect(target.cells.map(row => row.map(c => c.col))).toEqual(source.cells.map(row => row.map(c => c.col)));
+  expect(section).toContain('rowCnt="' + rows.length + '" colCnt="3"');
+  expect(word.match(/_grid_(\w+)"/)?.[1].length).toBeLessThanOrEqual(190);
+});

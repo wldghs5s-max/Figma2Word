@@ -23,20 +23,56 @@ export function captionContinuation(code: string | undefined, first: boolean, la
 
 // Leave room in the shape id for its original name, inset and header markers.
 const maxGridLength = 190;
+const maxExpandedRows = 1024;
 
-/** Rectangles expose no boundary where every cell spans the same grid line.
- * Keep the cumulative offsets in hundredths of a point on the first rectangle
- * of that fragment. Fully visible axes need no additional data. */
+// Each row contributes one fixed-width pair of gridBefore/gridAfter counts.
+// Include vertical continuations so a deleted rectangle never looks like an
+// intentional gap. Decimal pairs keep alternating gaps within the VML id limit.
+function omittedColumns(rows: CanvasTableCell[][], width: number) {
+  const digits = String(width - 1).length;
+  if (rows.length * 2 * digits > maxGridLength) return "";
+  const before = rows.map(() => width);
+  const after = rows.map(() => width);
+  for (const [r, row] of rows.entries()) {
+    for (const cell of row) {
+      const end = Math.min(rows.length, r + (cell.rowSpan ?? 1));
+      for (let i = r; i < end; i++) {
+        before[i] = Math.min(before[i], cell.col);
+        after[i] = Math.min(after[i], width - cell.col - (cell.colSpan ?? 1));
+      }
+    }
+  }
+  if (!before.some(Boolean) && !after.some(Boolean)) return "";
+  const encode = (n: number) => String(n).padStart(digits, "0");
+  return "s" + before.map((n, i) => encode(n) + encode(after[i])).join("");
+}
+
+/** Keep hidden boundaries in hundredths of a point on the first actual
+ * rectangle. An omitted outer column can hide the table origin itself. */
 export function tableGridSuffix(rows: CanvasTableCell[][], y: number[], x: number[]): string {
-  if (!rows.some(row => row.some(c => (c.rowSpan ?? 1) > 1 || (c.colSpan ?? 1) > 1))) return "";
-  const hiddenRows = rows.some(row => !row.length);
+  if (rows.every(row => row.length === x.length - 1)) return "";
+  const gaps = omittedColumns(rows, x.length - 1);
   const columnStarts = new Set<number>();
   for (const row of rows) for (const cell of row) columnStarts.add(cell.col);
   const axis = (values: number[]) => values.slice(1).map(v => Math.round(v * 100)).join("_");
-  const parts = [];
-  if (hiddenRows) parts.push("r" + axis(y));
-  if (columnStarts.size < x.length - 1) parts.push("c" + axis(x));
-  const grid = parts.join("_");
+  const columns = gaps || columnStarts.size < x.length - 1 ? "c" + axis(x) : "";
+  const hidden = rows.some(row => !row.length);
+  const join = (r: string) => [r, columns, gaps].filter(Boolean).join("_");
+  let grid = join(hidden ? "r" + axis(y) : "");
+  if (hidden && grid.length > maxGridLength && rows.length <= maxExpandedRows) {
+    // Long vertical merges often hide many equal heights, with a different
+    // first or last row for a border. Retain the old format when it fits.
+    const edges = y.map(v => Math.round(v * 100));
+    const runs: string[] = [];
+    for (let r = 0; r < rows.length; ) {
+      const height = edges[r + 1] - edges[r];
+      let end = r + 1;
+      while (end < rows.length && edges[end + 1] - edges[end] === height) end++;
+      runs.push(height + "x" + (end - r));
+      r = end;
+    }
+    grid = join("r" + runs.join("_"));
+  }
   return grid && grid.length <= maxGridLength ? "_grid_" + grid : "";
 }
 
@@ -48,37 +84,66 @@ interface GridCell {
 
 /** Keep the current visible edges after a move or Word's rounding to twips.
  * Reject the entire hint if a resize, insertion or deletion no longer fits. */
-export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[], cols: number[]) {
+export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[], cols: number[], firstCol: number) {
   if (grid.length > maxGridLength) return;
-  const match = ("_" + grid).match(/^(?:_r(\d+(?:_\d+)*))?(?:_c(\d+(?:_\d+)*))?$/);
+  const match = ("_" + grid).match(/^(?:_r(\d+(?:_\d+)*|\d+x\d+(?:_\d+x\d+)*))?(?:_c(\d+(?:_\d+)*)(?:_s(\d+))?)?$/);
   if (!match) return;
+  const gaps = match[3];
+  if (!gaps && firstCol !== 0) return;
 
   const close = (a: number, b: number) => Math.abs(a - b) <= 0.1;
-  function axis(encoded: string | undefined, visible: number[]) {
+  function axis(encoded: string | undefined, visible: number[], sparse = false) {
     if (!encoded) return visible;
-    const offsets = encoded.split("_");
-    if (offsets.length < visible.length) return;
-    const edges = [visible[0]];
-    let next = 1;
-    for (const value of offsets) {
-      const offset = Number(value);
-      if (!Number.isSafeInteger(offset)) return;
-      const edge = Math.round((visible[0] + offset / 100) * 100) / 100;
+    const offsets = [0];
+    for (const token of encoded.split("_")) {
+      if (!token.includes("x")) {
+        offsets.push(Number(token));
+        continue;
+      }
+      const [height, count] = token.split("x").map(Number);
+      if (!count || offsets.length + count - 1 > maxExpandedRows || height < 100) return;
+      for (let n = 0; n < count; n++) offsets.push(offsets[offsets.length - 1] + height);
+    }
+    if (offsets.length < visible.length || !offsets.every(Number.isSafeInteger)) return;
+    // In a sparse table only left edges are reliable. The rightmost
+    // starting rectangle need not reach the end of the table.
+    const lead = sparse ? cells.reduce((min, cell) => Math.min(min, cell.col), offsets.length) : 0;
+    if (lead >= offsets.length - 1) return;
+    const origin = visible[0] - offsets[lead] / 100;
+    const edges: number[] = [];
+    let next = 0;
+    for (const offset of offsets) {
+      const edge = Math.round((origin + offset / 100) * 100) / 100;
       const current = close(edge, visible[next]) ? visible[next++] : edge;
-      if (Math.round((current - edges[edges.length - 1]) * 100) < 100) return;
+      if (edges.length && Math.round((current - edges[edges.length - 1]) * 100) < 100) return;
       edges.push(current);
     }
-    if (next === visible.length && edges[edges.length - 1] === visible[next - 1]) return edges;
+    if (next === visible.length && (sparse || edges[edges.length - 1] === visible[next - 1])) return edges;
   }
 
-  const y = axis(match[1], rows);
-  const x = axis(match[2], cols);
+  // A vertical merge may extend below the last row with a visible start.
+  const bottom = cells.reduce((max, c) => Math.max(max, c.bounds.y + c.bounds.height), rows.at(-1)!);
+  const y = axis(match[1], [...rows.slice(0, -1), Math.round(bottom * 100) / 100]);
+  const x = gaps ? axis(match[2], cols.slice(0, -1), true) : axis(match[2], cols);
   if (!y || !x) return;
   const width = x.length - 1;
   const area = width * (y.length - 1);
   // Apply the same allocation limit as native Word tables.
   if (area > 1_000_000 || cells.length > area) return;
   const covered = new Uint8Array(area);
+  if (gaps) {
+    const digits = String(width - 1).length;
+    if (gaps.length !== (y.length - 1) * 2 * digits) return;
+    for (let r = 0; r < y.length - 1; r++) {
+      const i = r * 2 * digits;
+      const left = Number(gaps.slice(i, i + digits));
+      const right = Number(gaps.slice(i + digits, i + 2 * digits));
+      if (left + right >= width || (r === 0 && left !== firstCol)) return;
+      const start = r * width;
+      covered.fill(1, start, start + left);
+      covered.fill(1, start + width - right, start + width);
+    }
+  }
   for (const { row, col, bounds } of cells) {
     if (!close(y[row], bounds.y) || !close(x[col], bounds.x)) return;
     const bottom = y.findIndex(v => close(v, bounds.y + bounds.height));
