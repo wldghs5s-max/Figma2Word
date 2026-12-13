@@ -603,9 +603,70 @@ export function manualLineSpacing(lines: ManualLine[]) {
   return { spacingPct, beforePt: beforePt.some(Boolean) ? beforePt : undefined };
 }
 
-export function emptyWordLineHeight(run: CanvasTextRun) {
-  const box = autoLineBox([run], true, "flow");
+function markPitch(run: CanvasTextRun, box: ReturnType<typeof autoLineBox>) {
   return box.measured ? box.natural * (run.lineHeightPct ?? 120) / 120 : wordLineHeight(run);
+}
+
+/** With no text on the line, the paragraph mark supplies the font.
+ * Unknown faces keep the cell estimate of one em above the baseline. */
+export function wordBarePictureLine(mark: CanvasTextRun, picturePt: number) {
+  const box = autoLineBox([mark], true, "flow");
+  const ascent = box.ascent || box.size;
+  const pitch = markPitch(mark, box);
+  const height = Math.max(picturePt, pitch + Math.max(0, picturePt - ascent));
+  const lift = Math.max(0, box.natural - pitch) * 0.8;
+  const baseline = Math.min(height, Math.max(picturePt, ascent - lift));
+  return { height, baseline };
+}
+
+/** Each hard break becomes a new HWPX paragraph. Use the actual picture
+ * height as its em and put the first baseline offset in the cell margin. */
+export function wordBarePictureLines(
+  mark: CanvasTextRun, measured: CanvasTextRun[], lines: TextLine[]
+): CanvasCellParagraph["autoLines"] {
+  const take = wordRunSlicer(measured);
+  const rows: ManualLine[] = [];
+  for (const [i, line] of lines.entries()) {
+    if (line.start === line.end) {
+      // A break sizes the empty line that it ends. The final empty line
+      // takes its size from the paragraph mark.
+      const next = lines[i + 1];
+      const run = next ? take(line.start, next.start)[0] ?? mark : mark;
+      const box = autoLineBox([run], true, "flow");
+      line.height = markPitch(run, box);
+      const leading = Math.max(0, box.leading - 0.8 * Math.max(0, box.natural - line.height));
+      rows.push({ height: line.height, leading, em: box.size });
+      continue;
+    }
+    const span = take(line.start, line.end);
+    const em = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
+    if (!em) continue;
+    const { height, baseline } = wordBarePictureLine(mark, em);
+    line.height = height;
+    rows.push({ height, leading: baseline - em, em });
+  }
+  if (!rows.length || rows.length !== lines.length) return;
+  // Each soft-wrapped group shares one style. Retain its original
+  // percentage and still apply the measured offsets at the cell edges.
+  const spacing = manualLineSpacing(rows).spacingPct;
+  const spacingPct: number[] = [];
+  for (let i = 0; i < lines.length;) {
+    let end = i + 1;
+    while (end < lines.length && lines[end].start === lines[end - 1].end) end++;
+    spacingPct.push(end === i + 1 ? spacing[i] : mark.lineHeightPct ?? 120);
+    i = end;
+  }
+  const last = rows.at(-1)!;
+  return {
+    count: lines.length, heightPt: last.height, metrics: {
+      spacingPct, totalHeightPt: wordTextHeight(lines),
+      firstLeadingPt: rows[0].leading, lastTrailingPt: last.height - last.leading - last.em,
+    },
+  };
+}
+
+export function emptyWordLineHeight(run: CanvasTextRun) {
+  return markPitch(run, autoLineBox([run], true, "flow"));
 }
 
 /** Recover the same line boxes after an editable picture paragraph was saved by Word. */

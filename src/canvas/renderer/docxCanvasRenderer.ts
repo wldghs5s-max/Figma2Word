@@ -134,8 +134,12 @@ function runFontsXml(run: CanvasTextRun, fromFigma: boolean) {
     '" w:eastAsia="' + escapeXml(east) + '"' + cs + '/>';
 }
 
-function paragraphMarkXml(runs: CanvasTextRun[], defaultSizePt?: number) {
+function paragraphMarkXml(runs: CanvasTextRun[], layout?: CanvasCellParagraph) {
+  const defaultSizePt = layout?.fontSizePt;
   let mark = runs.at(-1);
+  if (!mark?.paragraphMark && layout?.pictureFonts) {
+    mark = { ...layout.pictureFonts, fontSizePt: defaultSizePt, text: "", paragraphMark: true };
+  }
   if (!mark?.paragraphMark) {
     if (!defaultSizePt) return "";
     // A terminal break supplies both the size and script fonts of an unmarked blank line.
@@ -1715,7 +1719,7 @@ export class DocxCanvasRenderer {
         const wordWrapXml = wordWrap === undefined ? "" : `<w:wordWrap w:val="${wordWrap ? 1 : 0}"/>\n              `;
         const align = layout?.align ?? elem.paragraphAlign ?? "left";
         const indent = paragraphIndentXml(layout?.paragraphIndent ?? boxIndent, runs);
-        const endMark = paragraphMarkXml(runs, layout?.fontSizePt);
+        const endMark = paragraphMarkXml(runs, layout);
         return `<w:p>
             <w:pPr>
               ${wordWrapXml}${indent}<w:jc w:val="${align === "justify" ? "both" : align}"/>

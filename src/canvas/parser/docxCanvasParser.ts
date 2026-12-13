@@ -43,8 +43,8 @@ import { decimalTabSymbol, defaultTabStopPt, leftTabStops, localizeTabStops, mea
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
-  wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordPictureLine, wordRunSlicer,
-  wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
+  wordBarePictureLine, wordBarePictureLines, wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight,
+  wordPictureLine, wordRunSlicer, wordTextHeight, wordTextLines, wordTextPages, wordTextRange, wordTextWidth,
 } from "./wordTextLayout.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 export { parseXmlAttributes } from "./wordXml.js";
@@ -673,7 +673,7 @@ function measureParagraphTabs(
 /** Measure pictures as one character each in both cells and textboxes. */
 function measurePictureParagraph(
   runs: CanvasTextRun[], style: PartialParagraphStyle, width: number, indent: CanvasParagraphIndent,
-  target: "cell" | "flow" = "cell"
+  target: "cell" | "flow" = "cell", pictureMark?: CanvasTextRun
 ) {
   const box = wordTextBox(0, width, indent);
   // The enclosing run can carry an arbitrary editing font. Measure the
@@ -694,8 +694,8 @@ function measurePictureParagraph(
   const measuredFixed = fixed && tallest && (tallest <= fixed || !runs.some(r => r.inlinePicture));
   const wrappedLines: CanvasCellParagraph["wrappedLines"] = measuredFixed && lines.length > 1
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
-  const autoLines = style.lineHeightRule === "auto"
-    ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split) : undefined;
+  const autoLines = pictureMark ? wordBarePictureLines(pictureMark, measured, lines)
+    : style.lineHeightRule === "auto" ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split) : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
     const boxes = lines.map(({ start, end }) => {
@@ -812,7 +812,18 @@ function objectRows(parts: CanvasElement[], width: number, firstWidth: number) {
   return rows;
 }
 
+function pictureParagraphMark(
+  text: string, style: PartialParagraphStyle, sheet: WordStyleSheet, label?: WordListLabel
+): CanvasTextRun | undefined {
+  if (style.lineHeightRule !== "auto" || label) return;
+  // A tab stop in pPr is not a tab character in a run.
+  const content = text.replace(paragraphProperties(text), "");
+  if (/<w:t\b[^>]*>[^<]+<\/w:t>|<w:(?:tab|sym|fldChar|fldSimple|noBreakHyphen|softHyphen)\b/.test(content)) return;
+  return { ...wordRunStyle(paragraphMark(text).mark ?? "", style, sheet), text: "", paragraphMark: true };
+}
+
 interface InlineLayout {
+  pictureMark?: CanvasTextRun;
   tabTokens?: Set<CanvasTextRun>;
   separatePictures?: boolean;
   groupHeightLimit?: number;
@@ -1153,7 +1164,7 @@ function* measureInlineRows(
     const id = !wrapped && i > 0 && layout.id ? layout.id + "_line_" + i : layout.id;
     const lineWidth = i ? box.followingWidth : box.firstWidth;
     const x = box.x + (box.width - lineWidth);
-    let advance = layoutInlineRow(elements, x, lineWidth, style, id, layout.manual || !!wrapped, rows.length === 1);
+    let advance = layoutInlineRow(elements, x, lineWidth, style, id, layout.manual || !!wrapped, rows.length === 1, layout.pictureMark);
     if (wrapped?.auto) advance = applyPictureLine(elements, wrapped.auto, i);
     // Objects use physical coordinates. The editable paragraph needs one common box across soft wraps.
     for (const element of elements) {
@@ -1174,7 +1185,7 @@ function* measureInlineRows(
 
 function layoutInlineRow(
   row: CanvasElement[], left: number, width: number, style: PartialParagraphStyle,
-  lineId: string | undefined, splitLines: boolean, singleRow: boolean
+  lineId: string | undefined, splitLines: boolean, singleRow: boolean, pictureMark?: CanvasTextRun
 ) {
   const first = row[0];
   if (splitLines && row.length === 1 && first.type === "text" && first.textRuns) {
@@ -1193,11 +1204,18 @@ function layoutInlineRow(
   }
   // A paragraph containing only inline pictures still advances by its
   // line height, whether it ends at a manual break or a paragraph mark.
-  if (style.lineHeightPt && (style.lineHeightRule === "exact" || style.lineHeightRule === "atLeast") &&
-      row.every(e => e.type === "image" && e.imageRef)) {
-    const baseline = wordInlineBaseline(style.lineHeightPt, Math.max(...row.map(e => e.bounds.height)));
-    for (const image of row) image.bounds.y = baseline - image.bounds.height;
-    return { height: Math.max(baseline, style.lineHeightPt) };
+  if (row.every(e => e.type === "image" && e.imageRef)) {
+    const tallest = Math.max(...row.map(e => e.bounds.height));
+    if (pictureMark) {
+      const { baseline, height } = wordBarePictureLine(pictureMark, tallest);
+      for (const image of row) image.bounds.y = baseline - image.bounds.height;
+      return { height };
+    }
+    if (style.lineHeightPt && (style.lineHeightRule === "exact" || style.lineHeightRule === "atLeast")) {
+      const baseline = wordInlineBaseline(style.lineHeightPt, tallest);
+      for (const image of row) image.bounds.y = baseline - image.bounds.height;
+      return { height: Math.max(baseline, style.lineHeightPt) };
+    }
   }
   const line = lineId ? { id: lineId, leftPt: left, widthPt: width, align: style.align } : undefined;
   return positionInlineRow(row, line, singleRow);
@@ -2171,7 +2189,10 @@ export class DocxCanvasParser {
           // The image and its text must fit together on a single page.
           const groupHeightLimit = groupedText ? Math.max(bodyArea().bottom - flowCursorY - before,
             currentElements.length ? nextHeight() : 0) : undefined;
-          const layout = { manual: splitLines, reflow: !!pending, separatePictures, tabTokens, groupHeightLimit };
+          const layout = {
+            manual: splitLines, reflow: !!pending, separatePictures, tabTokens, groupHeightLimit,
+            pictureMark: pictureParagraphMark(segment.text, pStyle, styleSheet, listLabel),
+          };
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
               element.bounds.y += flowCursorY + before;
@@ -3238,7 +3259,10 @@ export class DocxCanvasParser {
       const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
       const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
-      const layout = { manual: splitLines, reflow, separatePictures, tabTokens, groupHeightLimit: groupedText ? size.height : undefined };
+      const layout = {
+        manual: splitLines, reflow, separatePictures, tabTokens, groupHeightLimit: groupedText ? size.height : undefined,
+        pictureMark: pictureParagraphMark(paragraph, style, styles, label),
+      };
       const fixedRows: InlineRow[] | undefined = splitLines && tabTokens && !label && !anchored &&
         !separatePictures && style.lineHeightRule === "exact" ? [] : undefined;
       let y = top;
@@ -3552,11 +3576,25 @@ export class DocxCanvasParser {
       const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens, boxes, native?.inline);
       prependListLabel(pRuns, label, indent.firstLinePt, () => wordRunStyle(markXml ?? "", pStyle, styleSheet));
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
+      // Inline text boxes reserve transparent pictures but have their own
+      // baseline. Use the mark only for actual picture paragraphs.
+      const bare = !label && pRuns.some(r => r.inlinePicture) && pRuns.every(r => !/[^\r\n]/.test(r.text)) &&
+        !pXml.includes("<w:txbxContent");
+      const auto = pStyle.lineHeightRule === "auto";
+      const explicitFonts = /<w:(?:rFonts|rStyle)\b/.test(markXml ?? "");
+      const pictureMark = bare && (auto || explicitFonts)
+        ? { ...wordRunStyle(markXml ?? "", pStyle, styleSheet), text: "" } : undefined;
+      let pictureFonts: WordFonts | undefined;
+      if (pictureMark && (explicitFonts || pStyle.fontFamily || pStyle.eastAsiaFontFamily || pStyle.highAnsiFontFamily)) {
+        const { fontFamily, eastAsiaFontFamily, highAnsiFontFamily } = pictureMark;
+        pictureFonts = { fontFamily, eastAsiaFontFamily, highAnsiFontFamily };
+      }
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
       const measure = (runs: CanvasTextRun[], first: boolean, last: boolean) => {
         const measuredRuns = !pRuns.length && mark && pStyle.lineHeightRule === "auto" ? [mark] : runs;
         const fragmentIndent = first ? indent : continuedIndent(indent)!;
-        const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent);
+        const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent, "cell",
+          auto ? pictureMark : undefined);
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;
         const part: MeasuredCellParagraph = {
@@ -3571,7 +3609,8 @@ export class DocxCanvasParser {
             wrappedLines: layout.wrappedLines,
             align: pStyle.align ?? "left", spaceBeforePt: before, spaceAfterPt: after,
             lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
-            lineHeightPct: pStyle.lineHeightPct, fontSizePt: markSize > 0 ? markSize : pStyle.fontSizePt,
+            lineHeightPct: pStyle.lineHeightPct, pictureFonts,
+            fontSizePt: pictureFonts ? pictureMark?.fontSizePt : markSize > 0 ? markSize : pStyle.fontSizePt,
           },
         };
         if (native && boxes?.length && first && last) native.boxes.set(part.layout, boxes);

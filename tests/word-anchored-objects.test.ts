@@ -562,3 +562,95 @@ it.each(["drawing", "vml"])("uses a minimum line advance for %s pictures in a ce
     }
   }
 });
+
+it.each(["drawing", "vml"])("measures automatic spacing for %s picture paragraphs like zero-padding cells", async kind => {
+  const icon = kind === "drawing" ? asInline(drawing.replace('cx="1016000" cy="381000"', 'cx="304800" cy="152400"')) :
+    inlineVmlImage.replace("12pt;height:8pt", "24pt;height:12pt");
+  for (const [line, pitch] of [[240, 14], [360, 20], [480, 26]]) {
+    const row = paragraph("").replace("<w:t></w:t>", icon)
+      .replace('w:line="400" w:lineRule="exact"', 'w:line="' + line + '" w:lineRule="auto"');
+    for (const { canvasDocument } of await paths("body", icon, false, row.repeat(4) + paragraph("Next"))) {
+      const items = canvasDocument.pages[0].elements;
+      expect(items.filter(e => e.imageRef).map(e => e.bounds.y)).toEqual([0, 1, 2, 3].map(i => 40 + i * pitch));
+      expect(items.find(e => e.textRuns?.[0].text === "Next")?.bounds.y).toBe(40 + 4 * pitch);
+    }
+    for (const { canvasDocument } of await paths("body", icon, true, row.repeat(4))) {
+      const table = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+      expect(table.rowHeightsPt).toEqual([4 * pitch]);
+    }
+  }
+});
+
+it.each(["body", "header", "footer"])("advances automatic picture lines in the %s with tab stops but no tab text", async story => {
+  const icon = inlineVmlImage;
+  const row = paragraph("").replace("<w:t></w:t>", icon + "<w:br/>" + icon)
+    .replace("<w:spacing", '<w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs><w:spacing')
+    .replace('w:line="400" w:lineRule="exact"', 'w:line="360" w:lineRule="auto"');
+  for (const { canvasDocument } of await paths(story, icon, false, row.repeat(2))) {
+    const tops = canvasDocument.pages[0].elements.filter(e => e.imageRef).map(e => e.bounds.y).sort((a, b) => a - b);
+    expect(tops).toHaveLength(4);
+    expect(tops.slice(1).map((y, i) => y - tops[i])).toEqual([18, 18, 18]);
+  }
+});
+
+const markedPictures = (content: string, rule = "auto") => paragraph("").replace("<w:t></w:t>",
+  '<w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="72"/></w:rPr>' + content)
+  .replace('w:line="400" w:lineRule="exact"', 'w:line="240" w:lineRule="' + rule + '"')
+  .replace("</w:pPr>", '<w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="28"/></w:rPr></w:pPr>');
+
+it("uses the paragraph mark and tallest image for each automatic line, independent of the editing font", async () => {
+  const icon = inlineVmlImage;
+  const large = icon.replace("height:8pt", "height:12pt");
+  const row = markedPictures(icon + large + "<w:br/>" + large + icon);
+  // Calibri 14pt has a 17.09pt pitch and a 13.33pt ascent.
+  for (const { canvasDocument } of await paths("body", icon, false, row + paragraph("Next"))) {
+    const items = canvasDocument.pages[0].elements;
+    const images = items.filter(e => e.imageRef);
+    expect(images).toHaveLength(4);
+    const bottoms = images.map(e => e.bounds.y + e.bounds.height).sort((a, b) => a - b);
+    for (const [i, bottom] of bottoms.entries()) expect(bottom).toBeCloseTo(i < 2 ? 53.33 : 70.42, 2);
+    expect(items.find(e => e.textRuns?.[0].text === "Next")?.bounds.y).toBeCloseTo(74.18, 2);
+  }
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", icon, true, row)) {
+    const table = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+    expect(table.rowHeightsPt?.[0]).toBeCloseTo(34.18, 2);
+    const hwpx = await JSZip.loadAsync(hwpxBuffer!);
+    expect(await hwpx.file("Contents/section0.xml")!.async("string")).toMatch(/<hp:cellMargin\b[^>]* top="133"/);
+    expect(await hwpx.file("Contents/header.xml")!.async("string")).toContain('<hh:lineSpacing type="PERCENT" value="142"');
+  }
+});
+
+it.each(["auto", "exact", "atLeast"])("retains %s picture cell mark fonts across two Word exports", async rule => {
+  const row = markedPictures(inlineVmlImage, rule);
+  for (const { canvasDocument } of await paths("body", inlineVmlImage, true, row)) {
+    const pkg = await JSZip.loadAsync(await new DocxCanvasRenderer().renderToBuffer(canvasDocument));
+    const xml = await pkg.file("word/document.xml")!.async("string");
+    expect(xml).toMatch(/<w:rPr><w:rFonts w:ascii="Calibri"[^>]*\/><w:sz w:val="28"\/><\/w:rPr>\s*<\/w:pPr>/);
+  }
+});
+
+it("uses the ending break for an empty picture line and the mark for a final empty line", async () => {
+  const breaks = '</w:r><w:r><w:rPr><w:rFonts w:ascii="Arial"/><w:sz w:val="44"/></w:rPr><w:br/><w:br/>';
+  const row = markedPictures(inlineVmlImage + breaks + inlineVmlImage + "<w:br/>");
+  // The two picture lines and the final mark use Calibri 14pt. Only the middle line uses Arial 22pt.
+  const height = (3 * 14 * 2500 + 22 * 2355) / 2048;
+  for (const { canvasDocument } of await paths("body", inlineVmlImage, false, row + paragraph("Next"))) {
+    const items = canvasDocument.pages[0].elements;
+    expect(items.find(e => e.textRuns?.[0].text === "Next")?.bounds.y).toBeCloseTo(40 + height, 1);
+  }
+  for (const { canvasDocument } of await paths("body", inlineVmlImage, true, row)) {
+    const table = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+    expect(table.rowHeightsPt?.[0]).toBeCloseTo(height, 1);
+  }
+});
+
+it("keeps a small first picture on its baseline when the next picture wraps in a cell", async () => {
+  const icon = inlineVmlImage.replace("width:12pt", "width:90pt");
+  const row = markedPictures(icon + icon.replace("height:8pt", "height:24pt"));
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", icon, true, row)) {
+    const table = canvasDocument.pages[0].elements.find(e => e.tableData)!.tableData!;
+    expect(table.cells[0][0].paragraphLayouts?.[0].autoLines?.count).toBe(2);
+    const hwpx = await JSZip.loadAsync(hwpxBuffer!);
+    expect(await hwpx.file("Contents/section0.xml")!.async("string")).toMatch(/<hp:cellMargin\b[^>]* top="533"/);
+  }
+});

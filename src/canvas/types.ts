@@ -291,6 +291,8 @@ export interface CanvasCellLineBox {
 }
 
 export interface CanvasCellParagraph {
+  /** A picture-only Word paragraph takes its font from the paragraph mark. */
+  pictureFonts?: Pick<CanvasTextRun, "fontFamily" | "eastAsiaFontFamily" | "highAnsiFontFamily">;
   paragraphIndent?: CanvasParagraphIndent;
   /** An explicit Word paragraph override permits wrapping between Korean syllables. */
   breakHangulWords?: boolean;
