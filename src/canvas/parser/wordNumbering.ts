@@ -1,4 +1,4 @@
-import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { parseXmlAttributes } from "./wordXml.js";
 import { wordTextWidth } from "./wordTextLayout.js";
 import { wordIndentProperties, type WordIndent } from "./wordIndent.js";
 import type { CanvasTextRun } from "../types.js";
@@ -21,7 +21,7 @@ function readLevel(xml: string) {
   return {
     start: Number(value("start") ?? 0),
     format: value("numFmt") ?? "decimal",
-    pattern: unescapeXmlEntities(value("lvlText") ?? ""),
+    pattern: value("lvlText") ?? "",
     suffix: value("suff") ?? "tab",
     restart: value("lvlRestart"),
     legal: /<w:isLgl\b/.test(xml) && !/^(0|off|false)$/.test(value("isLgl") ?? ""),

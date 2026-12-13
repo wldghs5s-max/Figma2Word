@@ -23,7 +23,7 @@ export function wordXmlMarkup(xml: string): string {
 
 /**
  * Parses XML attributes of an opening or self-closing XML tag into a key-value record,
- * regardless of attribute order or whitespace.
+ * decoding each attribute value once before lookup or comparison.
  */
 export function parseXmlAttributes(tagStr: string): Record<string, string> {
   const attrs: Record<string, string> = {};
@@ -31,7 +31,7 @@ export function parseXmlAttributes(tagStr: string): Record<string, string> {
   const attrRegex = /([a-zA-Z0-9_:-]+)\s*=\s*(["'])([\s\S]*?)\2/g;
   let match: RegExpExecArray | null;
   while ((match = attrRegex.exec(tagStr)) !== null) {
-    attrs[match[1]] = match[3];
+    attrs[match[1]] = match[3].includes("&") ? unescapeXmlEntities(match[3]) : match[3];
   }
   return attrs;
 }

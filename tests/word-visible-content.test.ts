@@ -66,6 +66,24 @@ it("keeps markup inside CDATA as literal text while joining adjacent text", asyn
   expect(await read(paragraph(text(xml)))).toEqual(reference);
 });
 
+it.each([
+  ["character style reference", styles, '<w:rStyle w:val="&#x43;hild"/>'],
+  ["style definition", styles.replace('Id="Child"', 'Id="&#67;hild"'), secret],
+  ["parent style", styles.replace('val="Secret"', 'val="&#83;ecret"'), secret],
+])("resolves XML character references in a %s before applying visibility", async (_, definitions, props) => {
+  const item = paragraph(text("A") + text("Private", props) + text("B"));
+  const plain = paragraph(text("A") + text("B"));
+  expect(await read(item + table(row(item)), item, definitions))
+    .toEqual(await read(plain + table(row(plain)), plain));
+});
+
+it("decodes toggle values once without interpreting escaped numeric references as style IDs", async () => {
+  const literal = '<w:rStyle w:val="&amp;#67;hild"/>';
+  const content = text("A", literal) + text("B", secret + '<w:vanish w:val="&#111;ff"/>') +
+    text("C", '<w:vanish w:val="&#x30;"/>');
+  expect((await read(paragraph(content))).text).toBe("ABC");
+});
+
 it.each(["paragraph", "character"])("isolates an empty default style from the following hidden %s style", async type => {
   const empty = '<w:style w:default="1" w:type="paragraph" w:styleId="Base" ';
   const fallback = '<w:style w:type="' + type + '" w:styleId="Private"><w:rPr><w:vanish/></w:rPr></w:style>';

@@ -1,12 +1,12 @@
 import type { CanvasTextRun } from "../types.js";
-import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { parseXmlAttributes } from "./wordXml.js";
 
 export type WordFonts = Pick<CanvasTextRun, "fontFamily" | "eastAsiaFontFamily" | "highAnsiFontFamily">;
 
 export function wordDefaultLanguages(styles: string) {
   const defaults = styles.match(/<w:rPrDefault\b[^>]*>([\s\S]*?)<\/w:rPrDefault>/)?.[1] ?? "";
   const lang = parseXmlAttributes(defaults.match(/<w:lang\b[^>]*>/)?.[0] ?? "");
-  const value = (slot: string) => lang[slot] ? unescapeXmlEntities(lang[slot]) : undefined;
+  const value = (slot: string) => lang[slot] || undefined;
   return { latin: value("w:val"), eastAsia: value("w:eastAsia"), bidi: value("w:bidi") };
 }
 
@@ -53,9 +53,9 @@ export class WordThemeFonts {
     const highAnsi = resolve("w:hAnsi");
     const eastAsia = resolve("w:eastAsia");
     const fonts: WordFonts = {};
-    if (ascii) fonts.fontFamily = unescapeXmlEntities(ascii);
-    if (highAnsi) fonts.highAnsiFontFamily = unescapeXmlEntities(highAnsi);
-    if (eastAsia) fonts.eastAsiaFontFamily = unescapeXmlEntities(eastAsia);
+    if (ascii) fonts.fontFamily = ascii;
+    if (highAnsi) fonts.highAnsiFontFamily = highAnsi;
+    if (eastAsia) fonts.eastAsiaFontFamily = eastAsia;
     return fonts;
   }
 }

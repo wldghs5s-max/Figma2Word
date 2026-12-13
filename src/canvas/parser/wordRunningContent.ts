@@ -79,7 +79,7 @@ export function expandPageFields(xml: string, fields: PageFields, pageFormat: st
     // Unsupported fields may still contain a page number in their result.
     const hidden = !!current && (current.hidden || !current.result || !!current.result.value);
     if (tag.startsWith("<w:fldSimple")) {
-      const field = { instruction: unescapeXmlEntities(parseXmlAttributes(tag)["w:instr"] ?? ""), simple: true, hidden };
+      const field = { instruction: parseXmlAttributes(tag)["w:instr"] ?? "", simple: true, hidden };
       startResult(field);
       if (!tag.endsWith("/>")) stack.push(field);
     } else if (tag.startsWith("</w:fldSimple")) {

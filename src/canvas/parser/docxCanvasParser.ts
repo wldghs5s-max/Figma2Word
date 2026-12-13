@@ -1295,7 +1295,7 @@ export class DocxCanvasParser {
     const contentTypes = await readXml(zip.file("[Content_Types].xml"));
     for (const [tag] of contentTypes.matchAll(/<(?:Override|Default)\b[^>]*>/g)) {
       const attrs = parseXmlAttributes(tag);
-      if (attrs.PartName) partTypes.set(unescapeXmlEntities(attrs.PartName), attrs.ContentType);
+      if (attrs.PartName) partTypes.set(attrs.PartName, attrs.ContentType);
       if (attrs.Extension) extensionTypes.set(attrs.Extension.toLowerCase(), attrs.ContentType);
     }
     let duplicateNameIndex = 0;
@@ -1325,7 +1325,7 @@ export class DocxCanvasParser {
             if (!measureOnly) notices.push(`Skipped external relationship: ${attrs.Id} -> ${attrs.Target}`);
             continue;
           }
-          const target = unescapeXmlEntities(attrs.Target).replace(/\\/g, "/");
+          const target = attrs.Target.replace(/\\/g, "/");
           const kind = attrs.Type?.split("/").pop();
           const parts = target.startsWith("/") ? [] : folder.split("/").filter(Boolean);
           for (const segment of target.split("/")) {
@@ -1939,11 +1939,10 @@ export class DocxCanvasParser {
     const styleStr = attrs["style"] || "";
     const styleMap = parseVmlStyle(styleStr);
 
-    // Decode metadata once, before matching saved IDs and grouping table cells.
-    // Literal entity text in a layer name must survive subsequent XML exports.
-    const altText = unescapeXmlEntities(attrs.alt ?? "");
-    const titleText = unescapeXmlEntities(attrs["o:title"] ?? "");
-    const vmlId = unescapeXmlEntities(attrs.id ?? "");
+    // Attribute values are already decoded, including literal entity text in layer names.
+    const altText = attrs.alt ?? "";
+    const titleText = attrs["o:title"] ?? "";
+    const vmlId = attrs.id ?? "";
     const elementId = altText || vmlId || `elem_p${pageIdx}_e${elemIdx}`;
     // Word keeps the exported shape id and alt text but drops o:title on save.
     // A cell-like suffix alone isn't enough to promote an isolated label.
@@ -1972,7 +1971,7 @@ export class DocxCanvasParser {
     // Our unedited export still has the matching title and its width
     // allowance, but Word has not fitted the text to that width yet.
     const exportedParagraph = exportedShapeId && paragraphTitle !== undefined && titleText === paragraphTitle;
-    const elementName = titleText || unescapeXmlEntities(attrs.name ?? "") ||
+    const elementName = titleText || attrs.name ||
       (savedCell ? `Table_Cell_${savedCell[2]}_${savedCell[3]}` : undefined);
 
     const zIndex = parseInt(styleMap["z-index"] || "1", 10);
@@ -2149,7 +2148,7 @@ export class DocxCanvasParser {
         return {
           id: elementId,
           wordStory,
-          name: elementName || unescapeXmlEntities(imgAttrs["o:title"] ?? "") || "image",
+          name: elementName || imgAttrs["o:title"] || "image",
           type: "image",
           bounds: { x, y, width, height },
           zIndex,
@@ -2814,7 +2813,7 @@ export class DocxCanvasParser {
         }
         const info = parseXmlAttributes(dXml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
         elements.push({ ...shape, id: "drawing_shape_" + (info.id ?? blockIdx + "_" + dIdx),
-          name: info.name && unescapeXmlEntities(info.name),
+          name: info.name,
           bounds: shape.bounds ?? bounds, zIndex, textRuns: runs.length ? runs : undefined, paragraphAlign });
         continue;
       }
