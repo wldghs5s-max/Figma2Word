@@ -47,10 +47,15 @@ function pageShapeIds(page: number, firstSpare: number) {
 /** Word stores the amount removed at each edge. Round opposing edges
  * together so that a narrow visible strip survives even in 16.16 VML. */
 function wordCropUnits(crop: CanvasImageCrop, units: 65536 | 100000) {
-  const amount = (n: number) => Math.max(-2147483648, Math.min(units - 1, Math.round(n * units)));
+  const amount = (n: number) => Math.max(-2147483648, Math.min(2147483647, Math.round(n * units)));
   const axis = (a: number, b: number) => {
     let start = amount(a), end = amount(b);
-    if (start + end >= units) {
+    // A signed window may lie entirely outside the image. Only repair
+    // reversed or empty input, keeping one unit at the requested start.
+    if (a + b >= 1) {
+      start = Math.max(units - 2147483648, start);
+      end = units - 1 - start;
+    } else if (start + end >= units) {
       // Relax the edge that rounded farther into the image.
       if (start - a * units > end - b * units) start = units - 1 - end;
       else end = units - 1 - start;

@@ -1183,8 +1183,8 @@ ${paraPrEntries}
       const crop = picture.crop;
       return this.renderPicXml({
         id: nextId(), inline: true, zOrder: 0, x: 0, y: 0, w, h, dimW, dimH, binId: image.binId,
-        clipLeft: Math.round(dimW * (crop?.left ?? 0)), clipRight: Math.round(dimW * (1 - (crop?.right ?? 0))),
-        clipTop: Math.round(dimH * (crop?.top ?? 0)), clipBottom: Math.round(dimH * (1 - (crop?.bottom ?? 0))),
+        clipLeft: dimW * (crop?.left ?? 0), clipRight: dimW * (1 - (crop?.right ?? 0)),
+        clipTop: dimH * (crop?.top ?? 0), clipBottom: dimH * (1 - (crop?.bottom ?? 0)),
       });
     };
 
@@ -1229,10 +1229,10 @@ ${paraPrEntries}
 
         const crop = elem.imageCrop;
         if (crop && (crop.top || crop.bottom || crop.left || crop.right)) {
-          clipLeft = Math.round(dimW * crop.left);
-          clipRight = Math.round(dimW * (1 - crop.right));
-          clipTop = Math.round(dimH * crop.top);
-          clipBottom = Math.round(dimH * (1 - crop.bottom));
+          clipLeft = dimW * crop.left;
+          clipRight = dimW * (1 - crop.right);
+          clipTop = dimH * crop.top;
+          clipBottom = dimH * (1 - crop.bottom);
         } else if (elem.imageScaleMode === "FIT" && imgW > 0 && imgH > 0) {
           const arImg = imgW / imgH;
           const arBox = wHwpu / hHwpu;
@@ -1945,8 +1945,14 @@ ${paraPrEntries}
     // imgClip uses signed source coordinates. A nonempty crop can round
     // to one point, especially for small icons. Keep at least one unit.
     const interval = (start: number, end: number, size: number) => {
-      const lo = Math.max(-2147483648, Math.min(start, size - 1));
-      return [lo, Math.min(2147483647, Math.max(end, lo + 1))];
+      const lo = Math.max(-2147483648, Math.min(2147483646, Math.round(start)));
+      const hi = Math.min(2147483647, Math.round(end));
+      // When both ends round to the same image boundary, keep the
+      // remaining unit on the side actually covered by the source window.
+      if (start < end && lo === hi && ((lo === 0 && end <= 0) || (lo === size && start < size))) {
+        return [lo - 1, hi];
+      }
+      return [lo, Math.max(hi, lo + 1)];
     };
     const [left, right] = interval(p.clipLeft, p.clipRight, p.dimW);
     const [top, bottom] = interval(p.clipTop, p.clipBottom, p.dimH);

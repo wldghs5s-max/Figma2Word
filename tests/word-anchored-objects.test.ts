@@ -464,3 +464,33 @@ it.each(["anchor", "body", "header", "footer", "cell", "bare-id"])("binds the le
     expect((await output.file("Contents/section0.xml")!.async("string")).match(/<hp:pic\b/g)).toHaveLength(1);
   }
 });
+
+it.each(["anchor", "inline", "vml", "cell"])("preserves signed bounds beyond the source image in %s", async kind => {
+  for (const [edges, clip] of [
+    [[-.5, 1.125, 1.125, -.5], [-37, -9, 84, 113]],
+    [[1.125, -.5, -.5, 1.125], [84, 113, -37, -9]],
+    [[-.000001, 1, 1, -.000001], [-1, 0, 75, 76]],
+  ]) {
+    const sides = ["left", "top", "right", "bottom"];
+    const attrs = (legacy: boolean) => sides.map((s, i) =>
+      (legacy ? "crop" + s : s[0]) + '="' + (edges[i] * 100).toFixed(6) + '%"').join(" ");
+    const dml = croppedDrawing(attrs(false));
+    const image = kind === "anchor" ? dml : kind === "inline" ? asInline(dml) :
+      (kind === "vml" ? vml : inlineVmlImage).replace("r:id=", attrs(true) + " r:id=");
+    for (const { hwpxBuffer } of await paths("body", image)) {
+      const output = await JSZip.loadAsync(hwpxBuffer!);
+      const xml = await output.file("Contents/section0.xml")!.async("string");
+      const match = xml.match(/<hp:imgClip left="(-?\d+)" right="(-?\d+)" top="(-?\d+)" bottom="(-?\d+)"/)!;
+      expect(match.slice(1).map(Number)).toEqual(clip);
+    }
+  }
+});
+
+it.each(["anchor", "inline"])("uses the same minimum strip for an inverted %s crop across exports", async kind => {
+  const dml = croppedDrawing('l="60000" r="70000" t="80000" b="75000"');
+  for (const { hwpxBuffer } of await paths("body", kind === "anchor" ? dml : asInline(dml))) {
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    expect(await output.file("Contents/section0.xml")!.async("string"))
+      .toContain('<hp:imgClip left="45" right="46" top="60" bottom="61"/>');
+  }
+});
