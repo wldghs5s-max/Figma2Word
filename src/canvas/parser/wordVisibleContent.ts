@@ -63,6 +63,14 @@ function withoutHiddenDrawings(xml: string) {
   });
 }
 
+/** A hidden group suppresses its children even when an individual child has
+ * no visibility style. Remove it before looking for shapes or image usage. */
+export function withoutHiddenVmlGroups(xml: string, hidden: (style: string) => boolean) {
+  if (!xml.includes("<v:group")) return xml;
+  return omitSubtrees(xml, /<(\/?)v:(group)\b[^>]*>/g, (_, after, end, start) =>
+    !end && hidden(parseXmlAttributes(xml.slice(start, after)).style ?? ""));
+}
+
 export function visibleWordContent(
   source: string, sheet: VisibilityStyles, cellVisibility?: (xml: string) => ReadonlyMap<number, boolean>
 ) {

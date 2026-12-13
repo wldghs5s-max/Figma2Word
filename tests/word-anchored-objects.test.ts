@@ -84,3 +84,77 @@ it.each(["body", "header", "footer"])("positions a %s VML image and flipped line
     });
   }
 });
+
+it.each(["docPr", "anchor", "vml", "vanish"])("omits %s-only image bytes but retains visible uses of the same target", async kind => {
+  const hidden = kind === "vml" ? vml.replace("position:absolute", "position:absolute;visibility:hidden")
+    : kind === "anchor" ? drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">')
+    : kind === "vanish" ? "</w:r><w:r><w:rPr><w:vanish/></w:rPr>" + drawing + "</w:r><w:r>"
+    : drawing.replace("<a:graphic>", '<wp:docPr hidden="true"/><a:graphic>');
+  for (const shared of [false, true]) {
+    const result = await paths("body", hidden + (shared ? drawing : ""));
+    for (const { canvasDocument, hwpxBuffer } of result) {
+      expect(Object.values(canvasDocument.resources)).toHaveLength(shared ? 1 : 0);
+      expect(canvasDocument.pages[0].elements.filter(e => e.imageRef)).toHaveLength(shared ? 1 : 0);
+      const hwpx = await JSZip.loadAsync(hwpxBuffer!);
+      const docx = await JSZip.loadAsync(await new DocxCanvasRenderer().renderToBuffer(canvasDocument));
+      for (const pkg of [docx, hwpx]) {
+        const media = pkg.file(/^(?:word\/media|BinData)\/.*\.png$/i);
+        expect(media).toHaveLength(shared ? 1 : 0);
+        if (shared) expect(await media[0].async("nodebuffer")).toEqual(pixel);
+      }
+    }
+  }
+});
+
+it("resolves hidden and visible references by part, including aliases of the same file", async () => {
+  const hidden = drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">');
+  const imageRel = (target: string) => '<Relationship Id="logo" Type="http://schemas.openxmlformats.org/' +
+    'officeDocument/2006/relationships/image" Target="' + target + '"/>';
+  const sameFile = "media/logo.png";
+  for (const shared of [true, false]) {
+    const pkg = new JSZip().file("word/document.xml", "<w:document><w:body>" +
+      paragraph("Body</w:t>" + hidden + "<w:t>") + '<w:sectPr><w:headerReference w:type="default" r:id="top"/>' +
+      "</w:sectPr></w:body></w:document>");
+    pkg.file("word/header1.xml", "<w:hdr><w:p><w:r>" + drawing + "</w:r></w:p></w:hdr>");
+    pkg.file("word/_rels/document.xml.rels", "<Relationships>" + imageRel(sameFile) +
+      '<Relationship Id="top" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" ' +
+      'Target="header1.xml"/></Relationships>');
+    pkg.file("word/_rels/header1.xml.rels", "<Relationships>" +
+      imageRel(shared ? "media/../media/logo.png" : "images/logo.png") + "</Relationships>");
+    pkg.file("word/media/logo.png", pixel);
+    if (!shared) pkg.file("word/images/logo.png", pixel);
+    const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+    const visible = canvasDocument.pages[0].elements.filter(e => e.imageRef);
+    expect(visible).toHaveLength(1);
+    expect(visible[0].wordStory?.kind).toBe("header");
+    expect(Object.keys(canvasDocument.resources)).toEqual([visible[0].imageRef]);
+  }
+});
+
+it.each(["fallback", "group"])("does not copy an image from a hidden %s", async kind => {
+  const choice = anchor('<wps:wsp><wps:spPr><a:prstGeom prst="rect"/></wps:spPr>' +
+    '<wps:txbx><w:txbxContent>' + paragraph("Private") + '</w:txbxContent></wps:txbx></wps:wsp>')
+    .replace("<wp:anchor>", '<wp:anchor hidden="1">');
+  const object = kind === "fallback"
+    ? '<mc:AlternateContent><mc:Choice Requires="wps">' + choice + '</mc:Choice><mc:Fallback>' +
+      vml + '</mc:Fallback></mc:AlternateContent>'
+    : vml.replace("<w:pict>", '<w:pict><v:group style="visibility:hidden"><v:group>')
+      .replace("</w:pict>", "</v:group></v:group></w:pict>");
+  for (const { canvasDocument } of await paths("body", object, false)) {
+    expect(canvasDocument.pages[0].elements.some(e => e.imageRef)).toBe(false);
+    expect(Object.keys(canvasDocument.resources)).toEqual([]);
+  }
+});
+
+it("does not treat a VML object ID as a second image relationship", async () => {
+  const xml = drawing.replace("<wp:anchor>", '<wp:anchor hidden="1">') +
+    vml.replace('r:id="logo"', 'id="logo" r:id="visible"');
+  const pkg = new JSZip().file("word/document.xml", "<w:document><w:body><w:p><w:r>" +
+    xml + "</w:r></w:p></w:body></w:document>");
+  pkg.file("word/media/hidden.png", pixel).file("word/media/visible.png", pixel);
+  const rel = (id: string, name: string) => '<Relationship Id="' + id +
+    '" Target="media/' + name + '.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/>';
+  pkg.file("word/_rels/document.xml.rels", "<Relationships>" + rel("logo", "hidden") + rel("visible", "visible") + "</Relationships>");
+  const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  expect(Object.keys(canvasDocument.resources)).toEqual(["visible.png"]);
+});

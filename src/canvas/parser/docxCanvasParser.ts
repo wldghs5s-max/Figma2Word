@@ -30,7 +30,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMarkup } from "./wordXml.js";
 import { wordDocumentTitle } from "./wordDocumentTitle.js";
 import { WordCellTextBoxes } from "./wordCellTextBoxes.js";
-import { currentWordProperties, visibleWordContent } from "./wordVisibleContent.js";
+import { currentWordProperties, visibleWordContent, withoutHiddenVmlGroups } from "./wordVisibleContent.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
@@ -1359,10 +1359,39 @@ interface BodyBlock {
   xml: string;
 }
 
-function extractTopLevelBodyBlocks(bodyContent: string, styles: WordStyleSheet): BodyBlock[] {
-  const visible = visibleWordContent(selectWordShapeChoices(bodyContent), styles,
+function hiddenVml(style: Record<string, string>) {
+  return style.visibility?.toLowerCase() === "hidden" || style.display?.toLowerCase() === "none";
+}
+
+function imageReferences(xml: string) {
+  const ids = new Set<string>();
+  for (const [tag] of xml.matchAll(/<(?:a:blip|asvg:svgBlip|v:imagedata|v:fill)\b[^>]*>/g)) {
+    const attrs = parseXmlAttributes(tag);
+    for (const id of [attrs["r:embed"], attrs["r:link"], attrs["r:id"], attrs["o:relid"]]) {
+      if (id) ids.add(id);
+    }
+    // VML uses a legacy id as the relationship only when r:id is absent.
+    if (tag.startsWith("<v:imagedata") && !attrs["r:id"] && attrs.id) ids.add(attrs.id);
+  }
+  return ids;
+}
+
+/** Track relationship IDs within their own part. A header and the body can
+ * use the same ID for different files, or different IDs for one file. */
+function readWordStory(bodyContent: string, styles: WordStyleSheet) {
+  const selected = withoutHiddenVmlGroups(selectWordShapeChoices(bodyContent), style => hiddenVml(parseVmlStyle(style)));
+  const visible = visibleWordContent(selected, styles,
     styles.hasTableVisibility ? xml => wordCellVisibility(xml, styles) : undefined);
-  return outerWordElements<BodyBlock["kind"]>(visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
+  const blocks = outerWordElements<BodyBlock["kind"]>(visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
+  // Read the original markup too. Selecting a shape can discard its entire
+  // alternate representation, including references in a hidden fallback.
+  const references = imageReferences(bodyContent);
+  // VML display rules are otherwise applied only at shape parsing time.
+  const shown = references.size && visible.includes("<v:") ? visible.replace(vmlShapePattern, shape => {
+    const attrs = parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "");
+    return hiddenVml(parseVmlStyle(attrs.style ?? "")) ? "" : shape;
+  }) : visible;
+  return { blocks, references, visibleImages: shown === bodyContent ? references : imageReferences(shown) };
 }
 
 function sectionStartType(xml: string): string {
@@ -1798,7 +1827,19 @@ export class DocxCanvasParser {
       warnings.push("DrawingML (<w:drawing>) processed for Canvas IR; embedded raster images are preserved while non-image DrawingML diagrams remain outside shape scope.");
     }
 
-    const bodyBlocks = extractTopLevelBodyBlocks(bodyContent, styleSheet);
+    const body = readWordStory(bodyContent, styleSheet);
+    const bodyBlocks = body.blocks;
+    // Both renderers package every resource. Drop only files used exclusively
+    // by omitted content, after resolving all stories that actually ran.
+    const hiddenImages = new Set<string>();
+    const visibleImages = new Set<string>();
+    const recordImages = (story: ReturnType<typeof readWordStory>, images: Map<string, string>) => {
+      for (const ref of story.references) {
+        const id = images.get(ref);
+        if (id) (story.visibleImages.has(ref) ? visibleImages : hiddenImages).add(id);
+      }
+    };
+    recordImages(body, relsMap);
 
     // A section's paper and margins are declared at its end, after the text they govern.
     const defaultSize = { width: 595.28, height: 841.89 };
@@ -1825,7 +1866,7 @@ export class DocxCanvasParser {
     const canFlow = sections.length === 1 && !runningParts.size && bodyBlocks.length > 1 &&
       bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin);
     const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
-    const stories = new Map<string, { blocks: BodyBlock[]; images: Map<string, string> }>();
+    const stories = new Map<string, ReturnType<typeof readWordStory> & { images: Map<string, string> }>();
     const kinds = ["header", "footer"] as const;
     for (const { running } of sections) {
       for (const kind of kinds) {
@@ -1835,7 +1876,7 @@ export class DocxCanvasParser {
           if (!part || stories.has(part)) continue;
           const file = zip.file(part);
           if (file) stories.set(part, {
-            blocks: extractTopLevelBodyBlocks(await readXml(file), styleSheet), images: await readRelationships(part, true),
+            ...readWordStory(await readXml(file), styleSheet), images: await readRelationships(part, true),
           });
         }
       }
@@ -2277,7 +2318,10 @@ export class DocxCanvasParser {
           const part = runningParts.get(sections[start.index].running[kind][variantOf(start)]);
           if (!part || loaded.has(part)) continue;
           const story = stories.get(part);
-          if (story) story.images = await readRelationships(part);
+          if (story) {
+            story.images = await readRelationships(part);
+            recordImages(story, story.images);
+          }
           loaded.add(part);
         }
         const area = layoutPage(start, actual, page);
@@ -2293,6 +2337,7 @@ export class DocxCanvasParser {
       }
     }
 
+    for (const id of hiddenImages) if (!visibleImages.has(id)) delete resources[id];
     const firstPage = pages[0];
     // Reflow a measured, variable-height story with following body text.
     // Standalone labels and pages made solely of picture rows keep their positions.
@@ -2348,7 +2393,7 @@ export class DocxCanvasParser {
     const attrs = parseXmlAttributes(openTagStr);
     const styleStr = attrs["style"] || "";
     const styleMap = parseVmlStyle(styleStr);
-    if (styleMap.visibility?.toLowerCase() === "hidden" || styleMap.display?.toLowerCase() === "none") return null;
+    if (hiddenVml(styleMap)) return null;
 
     // Attribute values are already decoded, including literal entity text in layer names.
     const altText = objectId ?? attrs.alt ?? "";
