@@ -70,6 +70,19 @@ function inlineVmlTextBox(shape: string) {
   return shape.includes("<v:textbox") && isInlineVmlShape(shape);
 }
 
+function vmlPicture(shape: string) {
+  return /^<v:(?:shape|rect)\b/.test(shape) && shape.includes("<v:imagedata") && !shape.includes("<v:textbox");
+}
+
+// Use the same proportional fit as an inline DrawingML picture.
+function fitVmlPicture(picture: CanvasElement, width: number) {
+  const bounds = picture.bounds;
+  if (width > 10 && bounds.width > width) {
+    bounds.height = Math.round(bounds.height * width / bounds.width * 100) / 100;
+    bounds.width = Math.round(width * 100) / 100;
+  }
+}
+
 // The outer line uses the height of the shape, not the baseline of the
 // text inside it. Match the object type of a DrawingML text box.
 function asInlineBox(box: CanvasElement) {
@@ -481,7 +494,8 @@ function* paragraphParts(xml: string, style: PartialParagraphStyle, sheet: WordS
       runPrefix = lastRun[0] + (properties ?? "");
     }
     yield { kind: "text" as const, xml: open ? chunk + "</w:r>" : chunk };
-    const inlinePictureStyle = properties && object.kind === "drawing" && inlineDrawing(object.xml)
+    const inlinePictureStyle = properties && (object.kind === "drawing"
+      ? inlineDrawing(object.xml) : object.xml.includes("<v:imagedata"))
       ? wordRunStyle(properties, style, sheet) : undefined;
     yield { kind: object.kind, xml: object.xml, inlinePictureStyle };
     cursor = object.start + object.xml.length;
@@ -1598,7 +1612,7 @@ function collectCellBoxes(
     return xml.replace(vmlShapePattern, shape => {
       if (!floatingVmlObject(shape)) return shape;
       if (isInlineVmlShape(shape)) {
-        if (!shape.includes("<v:textbox")) return shape;
+        if (!shape.includes("<v:textbox") && !vmlPicture(shape)) return shape;
         inline(shape);
         return "";
       }
@@ -2930,13 +2944,19 @@ export class DocxCanvasParser {
         lineHeightPct: style.lineHeightPct, lineHeightPt: style.lineHeightPt, ...properties, inlinePicture,
       });
     };
-    const addVml = (shape: string) => {
-      if (!inline) return;
+    const addVml = (shape: string, properties?: Partial<CanvasTextRun>) => {
       const element = this.parseVmlShape(shape, images, 0, runs.length, sheet, undefined, "inline_box");
-      if (element?.textRuns?.some(r => r.text || r.inlinePicture)) addPicture(inline.reserve(element));
+      if (element?.imageRef && vmlPicture(shape)) {
+        fitVmlPicture(element, width);
+        addPicture({ imageRef: element.imageRef, widthPt: element.bounds.width,
+          heightPt: element.bounds.height, crop: element.imageCrop }, properties);
+      } else if (inline && element?.textRuns?.some(r => r.text || r.inlinePicture)) {
+        addPicture(inline.reserve(element));
+      }
     };
     for (const part of paragraphParts(xml, style, sheet)) {
-      const content = boxes && part.kind !== "text" ? collectCellBoxes(part.xml, part.kind, runs, boxes, addVml) : part.xml;
+      const content = boxes && part.kind !== "text"
+        ? collectCellBoxes(part.xml, part.kind, runs, boxes, shape => addVml(shape, part.inlinePictureStyle)) : part.xml;
       if (!content) continue;
       if (part.kind !== "drawing") {
         runs.push(...this.extractRunsFromParagraphXml(content, style, sheet, width, tabTokens));
@@ -3110,9 +3130,16 @@ export class DocxCanvasParser {
       const paragraph = outer.text;
       const style = this.resolveParagraphStyle(paragraph, styles);
       const label = numbering.next(style);
-      const shapes = outer.picts.includes("<v:textbox") && !outer.picts.includes("<v:group")
+      const shapes = outer.picts && !outer.picts.includes("<v:group")
         ? Array.from(outer.picts.matchAll(vmlShapePattern), m => m[0]) : [];
-      const inline = outer.inline || shapes.some(inlineVmlTextBox);
+      const inlineObject = (shape: string) => {
+        if (inlineVmlTextBox(shape)) return true;
+        if (!vmlPicture(shape) || !isInlineVmlShape(shape)) return false;
+        const attrs = parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "");
+        const image = parseXmlAttributes(shape.match(/<v:imagedata\b[^>]*>/)?.[0] ?? "");
+        return !hiddenVml(parseVmlStyle(attrs.style ?? "")) && images.has(image["r:id"] || image.id);
+      };
+      const inline = outer.inline || shapes.some(inlineObject);
       const top = cursor + paragraphGap(previous, style);
       if (!inline) {
         const flow = this.parseFlowParagraph(paragraph, style, margin.left, width, top, 0, styles, pageNumber, i, label);
@@ -3130,7 +3157,7 @@ export class DocxCanvasParser {
       if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
       let row: CanvasElement[] = [];
       const { anchored, reflow, separatePictures, splitLines, groupedText } =
-        inlineParagraphLayout(block.xml, style, inline, label, shapes.length > 0 && shapes.every(inlineVmlTextBox));
+        inlineParagraphLayout(block.xml, style, inline, label, shapes.length > 0 && shapes.every(inlineObject));
       const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
       const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
@@ -3170,10 +3197,14 @@ export class DocxCanvasParser {
           // Floating objects have their own coordinates. They neither
           // reserve space for the story nor move with its final offset.
           for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
-            if (!floatingVmlObject(shape) || (isInlineVmlShape(shape) && !inlineVmlTextBox(shape))) continue;
+            if (!floatingVmlObject(shape) || (isInlineVmlShape(shape) && !inlineObject(shape))) continue;
             const box = this.parseVmlShape(shape, images, pageNumber, elements.length, styles, spec);
             if (!box || (box.type === "image" && !box.imageRef)) continue;
             if (isInlineVmlShape(shape)) {
+              if (box.type === "image") {
+                fitVmlPicture(box, width);
+                box.inlinePictureStyle = part.inlinePictureStyle;
+              }
               row.push(asInlineBox(box));
               continue;
             }

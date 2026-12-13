@@ -193,3 +193,33 @@ it.each(["anchor", "inline", "inline-only", "vml-only"])("preserves an inner ima
     expect(xml.match(/<hp:pic\b/g)).toHaveLength(slots.length + 1);
   }
 });
+
+const inlineVmlImage = '<w:pict><v:shape style="width:12pt;height:8pt">' +
+  '<v:imagedata r:id="logo"/></v:shape></w:pict>';
+
+it.each(["body", "header", "footer"])("keeps VML pictures in the %s cell text flow", async kind => {
+  for (const { canvasDocument, hwpxBuffer } of await paths(kind, inlineVmlImage)) {
+    const items = canvasDocument.pages[0].elements;
+    const runs = items.find(e => e.tableData)!.tableData!.cells[0][0].textRuns;
+    expect(runs.map(r => r.inlinePicture ? "*" : r.text).join("")).toBe("First*Last");
+    const pic = runs.find(r => r.inlinePicture)!.inlinePicture!;
+    expect(pic).toMatchObject({ widthPt: 12, heightPt: 8 });
+    expect(Buffer.from(canvasDocument.resources[pic.imageRef].data)).toEqual(pixel);
+    expect(items.some(e => e.imageRef)).toBe(false);
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    expect((await output.file("Contents/section0.xml")!.async("string")).match(/<hp:pic\b/g)).toHaveLength(1);
+  }
+});
+
+it.each(["header", "footer"])("places an inline VML picture in the %s paragraph", async kind => {
+  for (const { canvasDocument } of await paths(kind, inlineVmlImage.replaceAll("v:shape", "v:rect"), false)) {
+    const items = canvasDocument.pages[0].elements;
+    const images = items.flatMap(e => e.imageRef
+      ? [{ imageRef: e.imageRef, widthPt: e.bounds.width, heightPt: e.bounds.height }]
+      : e.textRuns?.flatMap(r => r.inlinePicture ?? []) ?? []);
+    expect(images).toHaveLength(1);
+    expect(images[0]).toMatchObject({ widthPt: 12, heightPt: 8 });
+    expect(Buffer.from(canvasDocument.resources[images[0].imageRef].data)).toEqual(pixel);
+    expect(items.flatMap(e => e.textRuns?.map(r => r.text) ?? []).join("").replace(/\uFFFC/g, "")).toContain("FirstLast");
+  }
+});
