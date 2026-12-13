@@ -1,6 +1,7 @@
 import { resolveEastAsiaFont } from "../utils/scriptFonts.js";
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
+import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { lineHeightSuffix } from "../geometry/vmlLineHeight.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
@@ -1435,20 +1436,8 @@ export class DocxCanvasRenderer {
       ? `strokeweight="${outline.toFixed(precision)}pt"`
       : "";
 
-    // In VML, strokes are centered on the shape path. For INSIDE strokes (the Figma default),
-    // insetting the shape bounds by strokeWidth / 2 aligns the outer stroke edge precisely to [x, y, width, height].
-    let shapeX = adjustedX;
-    let shapeY = y;
-    let shapeW = effectiveWidth;
-    let shapeH = height;
-    if (!isText && (elem.type === "card" || elem.type === "oval") && hasStroke && style.strokeAlign === "INSIDE") {
-      const strokeW = style.strokeWidth || 1;
-      const halfStroke = strokeW / 2;
-      shapeX = x + halfStroke;
-      shapeY = y + halfStroke;
-      shapeW = Math.max(0.1, width - strokeW);
-      shapeH = Math.max(0.1, height - strokeW);
-    }
+    const pathBounds = isText ? { x: adjustedX, y, width: effectiveWidth, height } : strokePathBounds(elem);
+    let { x: shapeX, y: shapeY, width: shapeW, height: shapeH } = pathBounds;
 
     // Corner radius or Oval or Asymmetric or Clipped Oval
     const isOval = elem.type === "oval";

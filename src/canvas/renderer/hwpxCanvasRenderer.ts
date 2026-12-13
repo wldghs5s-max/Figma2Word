@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
+import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import { expandHangulRatios, hangulFont, resolveEastAsiaFont, scriptFontRuns } from "../utils/scriptFonts.js";
 import {
@@ -1147,10 +1148,11 @@ ${paraPrEntries}
     getBorderFillId: (params: BorderFillParams) => number,
     resources?: Record<string, CanvasResource>
   ): string[] {
-    const xHwpu = ptToHwpu(elem.bounds.x);
-    const yHwpu = ptToHwpu(elem.bounds.y);
-    const wHwpu = Math.max(100, ptToHwpu(elem.bounds.width));
-    const hHwpu = Math.max(100, ptToHwpu(elem.bounds.height));
+    const pathBounds = strokePathBounds(elem);
+    const xHwpu = ptToHwpu(pathBounds.x);
+    const yHwpu = ptToHwpu(pathBounds.y);
+    const wHwpu = Math.max(100, ptToHwpu(pathBounds.width));
+    const hHwpu = Math.max(100, ptToHwpu(pathBounds.height));
     const zOrder = elem.zIndex;
     const rotation = canvasRotationDegrees(elem);
 
@@ -1634,7 +1636,7 @@ ${paraPrEntries}
 
     // 5. Card / Rect / Textbox
     const cornerRadius = elem.style?.cornerRadius || 0;
-    const minDim = Math.min(elem.bounds.width, elem.bounds.height);
+    const minDim = Math.min(pathBounds.width, pathBounds.height);
     const ratio =
       cornerRadius > 0 && minDim > 0
         ? Math.min(50, Math.max(0, Math.round((cornerRadius / (minDim / 2)) * 50)))
