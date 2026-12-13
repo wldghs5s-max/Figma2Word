@@ -482,8 +482,14 @@ function inlineParagraphLayout(xml: string, style: PartialParagraphStyle, inline
   return { anchored, reflow, separatePictures, splitLines, groupedText: groupedText && !style.numId };
 }
 
+// Paragraph properties precede the runs. When omitted or empty, a text box
+// inside a run may still contain a separate paragraph with its own properties.
+function paragraphProperties(xml: string): string {
+  return xml.match(/^\s*<w:p\b[^>]*>\s*(<w:pPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:pPr>))/)?.[1] ?? "";
+}
+
 function paragraphMark(pXml: string) {
-  const mark = pXml.match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1]?.match(/<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/)?.[1];
+  const mark = paragraphProperties(pXml).match(/<w:rPr\b[^>]*?(?:\/>|>([\s\S]*?)<\/w:rPr>)/)?.[1];
   const markSize = Number(parseXmlAttributes(mark?.match(/<w:sz\b[^>]*>/)?.[0] ?? "")["w:val"]) / 2;
   return { mark, markSize };
 }
@@ -1685,8 +1691,8 @@ export class DocxCanvasParser {
     })[] = [];
     for (const [end, block] of bodyBlocks.entries()) {
       if (block.kind !== "p") continue;
-      const properties = block.xml.match(/^<w:p\b[^>]*>\s*<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1];
-      const section = properties?.match(/<w:sectPr\b[^>]*\/>|<w:sectPr\b[\s\S]*?<\/w:sectPr>/)?.[0];
+      const properties = paragraphProperties(block.xml);
+      const section = properties.match(/<w:sectPr\b[^>]*\/>|<w:sectPr\b[\s\S]*?<\/w:sectPr>/)?.[0];
       if (section) {
         inherited = parsePageSizeAndMargins(section, inherited.size, inherited.margin);
         running = sectionRunningContent(section, running);
@@ -2494,13 +2500,13 @@ export class DocxCanvasParser {
     // Measure the actual Word layout first. Only restore a matching, single
     // Figma paragraph for downstream renderers, never inherited spacing.
     const authored = heightHint && (cellShape || exportedShapeId) && paragraphs.length === 1
-      ? heightHint.restore(parseParagraphSpacing(paragraphs[0].match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] ?? ""))
+      ? heightHint.restore(parseParagraphSpacing(paragraphProperties(paragraphs[0])))
       : undefined;
     // Older canvas exports use a single flat label with manual breaks.
     // Preserve those while retaining true cell paragraphs and paragraph marks.
     if (tag === "rect" && cellIdPattern.test(elementId) && paragraphs.length &&
         (savedCell || paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
-          /<w:rPr\b/.test(paragraphs[0].match(/<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/)?.[1] ?? ""))) {
+          /<w:rPr\b/.test(paragraphProperties(paragraphs[0])))) {
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
       const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap);
       if (authored) {
@@ -2859,7 +2865,7 @@ export class DocxCanvasParser {
     nativeFlow = true,
     tableStyle?: PartialParagraphStyle
   ): PartialParagraphStyle {
-    const pPrXml = pXml.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
+    const pPrXml = paragraphProperties(pXml);
     const pStyleTag = pPrXml.match(/<w:pStyle\b[\s\S]*?>/)?.[0];
     const styleId = pStyleTag ? parseXmlAttributes(pStyleTag)["w:val"] : "";
     const namedStyle = styleSheet.styles.get(styleId) ?? styleSheet.styles.get(styleSheet.defaultParagraphId ?? "");

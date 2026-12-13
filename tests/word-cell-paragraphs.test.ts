@@ -32,6 +32,38 @@ async function readCell(source: Buffer) {
   return { table, formatting, paragraphs, canvas: result.canvasDocument };
 }
 
+it.each(["", "<w:pPr/>", "<w:pPr />"])("keeps text box paragraph formatting out of a cell with %j", async outer => {
+  const inner = paragraph("Inside", "right", 6, 10, 30);
+  const vml = '<w:pict><v:rect style="width:120pt;height:40pt"><v:textbox><w:txbxContent>' +
+    inner + '</w:txbxContent></v:textbox></v:rect></w:pict>';
+  const drawing = '<w:drawing><wp:anchor><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent>' +
+    inner + '</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>';
+  for (const box of [vml, drawing]) {
+    const cell = (props: string) => convert('<w:p>' + props + '<w:r><w:t>Before</w:t></w:r><w:r>' +
+      box + '</w:r><w:r><w:t>After</w:t></w:r></w:p>');
+    const reference = await cell("<w:pPr></w:pPr>");
+    const actual = await cell(outer);
+    expect(actual.formatting[0].slice(0, 3)).toEqual(["LEFT", 0, 0]);
+    expect(actual.table.rowHeightsPt).toEqual(reference.table.rowHeightsPt);
+    expect(actual.table.cells[0][0].paragraphLayouts).toEqual(reference.table.cells[0][0].paragraphLayouts);
+    const explicit = await cell('<w:pPr><w:spacing w:line="360" w:lineRule="exact"/><w:jc w:val="center"/></w:pPr>');
+    expect(explicit.formatting).toEqual([["CENTER", 0, 0, 3600]]);
+  }
+});
+
+it.each(["", "<w:pPr/>"])("does not size the last cell line from a text box's paragraph mark with %j", async outer => {
+  const box = '<w:r><w:drawing><wp:inline><a:graphic><a:graphicData><wps:wsp><wps:txbx><w:txbxContent>' +
+    '<w:p><w:pPr><w:rPr><w:sz w:val="52"/></w:rPr></w:pPr><w:r><w:t>Inside</w:t></w:r></w:p>' +
+    '</w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>';
+  for (const tail of ["", "<w:r><w:t>End</w:t><w:br/></w:r>"]) {
+    const cell = (props: string) => convert("<w:p>" + props + box + tail + "</w:p>");
+    const reference = await cell("<w:pPr></w:pPr>");
+    const actual = await cell(outer);
+    expect(actual.table.rowHeightsPt).toEqual(reference.table.rowHeightsPt);
+    expect(actual.table.cells[0][0].textRuns).toEqual(reference.table.cells[0][0].textRuns);
+  }
+});
+
 it("preserves per-paragraph alignment and collapses adjoining gaps in both row measurement and HWPX", async () => {
   const { table, formatting } = await convert(paragraph("A", "left", 0, 6) +
     paragraph("B", "center", 14, 12) + paragraph("C", "right", 4, 0));
