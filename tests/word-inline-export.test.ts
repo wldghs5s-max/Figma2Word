@@ -241,6 +241,22 @@ async function convertedLabel(shape: string) {
 
 const savedParagraph = savedLabel.replace('id="label"', 'id="s_0_0" alt="flow_p_1_0"');
 
+it("keeps square wrapping independent of wordWrap on a short text-only inline continuation", async () => {
+  const id = "inline_4_0_3_span_1";
+  const shape = savedParagraph.replace("flow_p_1_0", id)
+    .replace('o:spid="_x0000_s1028"', 'o:title="' + id + '"')
+    .replace("mso-wrap-style:none", "mso-wrap-style:square");
+  let input = await labelDocument(shape);
+  for (let i = 0; i < 2; i++) {
+    const { via, word } = await roundtrip(input);
+    expect(word).toContain("mso-wrap-style:square");
+    expect(word).toContain('<w:wordWrap w:val="0"/>');
+    expect(word).not.toContain('id="s_0_0_flow"');
+    expect(via.pages[0].elements[0].bounds.width).toBe(110.75);
+    input = await new DocxCanvasRenderer().renderToBuffer(via);
+  }
+});
+
 it.each([true, false])("preserves wrapping on a short paragraph with a retained title, Word save = %s", async saved => {
   const shape = savedParagraph.replace('o:spid="_x0000_s1028"', (saved ? 'o:spid="_x0000_s1028" ' : "") + 'o:title="Flow Paragraph 0"')
     .replace('w:wordWrap w:val="0"', 'w:wordWrap w:val="1"');

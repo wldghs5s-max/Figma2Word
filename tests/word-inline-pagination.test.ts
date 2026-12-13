@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import { inlineParagraphs } from "../src/canvas/renderer/inlineParagraphs.js";
-import { makeInlineReport } from "./fixtures/generalization/wordFlowReport.js";
+import { makeInlineBreakReport, makeInlineReport } from "./fixtures/generalization/wordFlowReport.js";
 
 // A 360pt measure takes 30 syllables or 29 syllables and one 12pt-wide picture.
 // Reserve 70pt for two lines or 96pt for three without forcing a page break.
@@ -185,5 +185,26 @@ it("does not infer inline paragraph widths from a mismatched title or a resized 
     const parsed = await pipe.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
     const [box] = parsed.canvasDocument.pages[0].elements;
     expect(box.textRuns!.map(r => r.hwpxHangulRatioPct ?? 100)).toEqual([100, 100]);
+    if (changed.includes('o:title="Label"')) expect(box.wordBoxWrap).toBeUndefined();
+  }
+});
+
+it.each([false, true])("keeps text before a manual break in an image paragraph on the page, narrow = %s", async narrow => {
+  const pkg = await JSZip.loadAsync(await makeInlineBreakReport());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  if (narrow) pkg.file("word/document.xml", xml.replace(/<w:pgMar\b[^>]*>/,
+    '<w:pgMar w:top="600" w:bottom="600" w:left="40" w:right="60"/>'));
+  const pipe = new CanvasPipeline();
+  const writer = new DocxCanvasRenderer();
+  let doc = (await pipe.convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }))).canvasDocument;
+  for (let pass = 0; pass < 5; pass++) {
+    const result = await pipe.convertDocxToHwpx(await writer.renderToBuffer(doc));
+    doc = result.canvasDocument;
+    const boxes = doc.pages.flatMap(p => p.elements).filter(e => e.textRuns?.[0].text === "Section");
+    expect(boxes.map(e => e.paragraphAlign)).toEqual(["left", "center", "right"]);
+    expect(boxes.map(e => [e.bounds.x, e.bounds.width])).toEqual(narrow
+      ? [[2, 418], [0, 419], [0, 417]] : [[30, 368], [26, 368], [22, 368]]);
+    const section = await (await JSZip.loadAsync(result.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(9);
   }
 });

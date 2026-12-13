@@ -1784,12 +1784,12 @@ export class DocxCanvasParser {
     // on save. Restore native flow defaults only for our exported text.
     const exportedShapeId = /^s_\d+_\d+$/.test(attrs.id ?? "");
     const savedExport = savedRect && exportedShapeId;
-    const inlineLabel = /^inline_\d+_\d+_\d+(?:_span_\d+)?$/.test(altText ?? "");
+    const paragraphTitle = wordParagraphTitle(altText);
+    const inlineLabel = paragraphTitle !== undefined && paragraphTitle === altText;
     const savedInline = savedExport && inlineLabel;
     // Word assigns o:spid when saving our VML. On subsequent exports
     // the shape id records that Word has already sized the paragraph.
-    const paragraphTitle = wordParagraphTitle(altText);
-    const savedParagraph = (inlineLabel || paragraphTitle !== undefined) &&
+    const savedParagraph = paragraphTitle !== undefined &&
       (savedExport || /^s_\d+_\d+_flow$/.test(attrs.id ?? ""));
     // Our unedited export still has the matching title and its width
     // allowance, but Word has not fitted the text to that width yet.
@@ -2086,7 +2086,7 @@ export class DocxCanvasParser {
           // A page cut can leave a text-only fragment of an inline picture
           // paragraph. Recover its measured Hangul advance even when no word
           // would move, still respecting the width cap of every soft line.
-          if (inlineLabel && exportedShapeId && titleText === altText && !hasPicture &&
+          if (inlineLabel && exportedParagraph && !hasPicture &&
               autoFit && !rotation && wrap === "square" && !innerPaddingPt?.left && !innerPaddingPt?.right &&
               layout.autoLines?.metrics && layout.multiline && !splitHangul &&
               !pRuns.some(r => r.hwpxHangulRatioPct || /[^가-힣 ]/u.test(r.text))) {

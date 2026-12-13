@@ -920,7 +920,8 @@ export class DocxCanvasRenderer {
 
     const hasText = !!elem.textRuns?.length || !!layouts?.length;
     const inline = !!elem.inlineRow || !!elem.textRuns?.some(run => run.inlinePicture);
-    const flowParagraph = !elem.sourceNodeId && !!elem.name && elem.name === wordParagraphTitle(elem.id);
+    const flowParagraph = !inline && elem.type === "text" && !elem.sourceNodeId &&
+      (elem.name || elem.id) === wordParagraphTitle(elem.id);
 
     // Precision typography wrapping:
     // Only elements designed as multi-line paragraphs or containing explicit newlines should auto-wrap.
