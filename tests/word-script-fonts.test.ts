@@ -1075,3 +1075,56 @@ it("uses one substituted em for each decomposed Korean syllable in a Figma label
   }, true, false, false, false)).toBe(91);
   expect(runs.map(r => r.text).join("")).toBe("출발".normalize("NFD"));
 });
+
+it.each([
+  ["🙋🏽", 448, 36], ["👩‍💼", 320, 25], ["🇰🇷", 320, 26],
+  ["e\u0301", 4, 0], ["✈️", 4, 0], ["1\uFE0F\u20E3", 4, 0],
+] as const)("never cuts %s between runs, visual lines or pages", (cluster, width, count) => {
+  const prefix = "가".repeat(count);
+  const source = prefix + cluster + "합니다";
+  const runs = Array.from(source, (text, i) => ({ text, fontSizePt: 12, fontFamily: "맑은 고딕",
+    color: i % 2 ? "#003366" : "#235577" }));
+  const lines = wordTextLines(runs, width);
+  const pages = [...wordTextPages(runs, lines, 16, 16, false)];
+  expect(pages.length).toBeGreaterThan(1);
+  expect(pages.filter(p => p.runs.map(r => r.text).join("").includes(cluster))).toHaveLength(1);
+  expect(pages.flatMap(p => p.runs.map(r => [r.text, r.color]))).toEqual(runs.map(r => [r.text, r.color]));
+  expect(lines.some(l => source.slice(l.start, l.end).includes(cluster))).toBe(true);
+});
+
+it("measures one emoji advance per joined symbol and preserves surrounding Hangul offsets", () => {
+  const run = { fontSizePt: 12, fontFamily: "Arial", letterSpacingPt: 1 };
+  const first = "가각".normalize("NFD") + "👨‍👩‍👧‍👦";
+  const text = first + "\r\n🙋🏽🇺🇸🇰🇷";
+  const runs = Array.from(text, text => ({ ...run, text }));
+  expect(wordTextWidth(runs.slice(0, Array.from(first).length))).toBeCloseTo(39);
+  const lines = wordTextLines(runs, 26);
+  expect(lines.map(l => text.slice(l.start, l.end))).toEqual(["가각".normalize("NFD"), "👨‍👩‍👧‍👦", "🙋🏽🇺🇸", "🇰🇷"]);
+});
+
+it("keeps the ASCII face when a combining accent belongs to a different font slot", () => {
+  const run = { fontFamily: "Arial", highAnsiFontFamily: "Courier", fontSizePt: 12 };
+  const runs = [{ ...run, text: "i" }, { ...run, text: "\u0301é" }];
+  expect(wordTextWidth(runs)).toBeCloseTo((0.222 + 0.6) * 12);
+  expect(wordTextLines(runs, 10)).toHaveLength(1);
+});
+
+it.each(["body", "table"])("keeps the same ruler stop after accented text across runs in a %s", async where => {
+  const canonical = "Hồ Chí Minh";
+  const section = async (source: string) => {
+    const rPr = '<w:rPr><w:rFonts w:ascii="맑은 고딕"/><w:sz w:val="24"/></w:rPr>';
+    const text = Array.from(source, c => '<w:r>' + rPr + '<w:t xml:space="preserve">' + c + '</w:t></w:r>').join("");
+    const p = '<w:p>' + text + '<w:r>' + rPr + '<w:tab/><w:t>등록</w:t></w:r></w:p>';
+    const body = where === "body" ? p :
+      '<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+    const direct = await convert(await new JSZip().file("word/document.xml", "<w:document><w:body>" +
+      body + "</w:body></w:document>").generateAsync({ type: "nodebuffer" }));
+    const word = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+    return [direct, await convert(word)].map(({ section }) => {
+      expect(section.replace(/<[^>]*>/g, "")).toContain(source);
+      return Number(section.match(/<hp:tab width="(\d+)"/)?.[1]);
+    });
+  };
+  expect(await section(canonical)).toEqual([3503, 3503]);
+  expect(await section(canonical.normalize("NFD"))).toEqual([3503, 3503]);
+});

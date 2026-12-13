@@ -49,15 +49,76 @@ export function wordHangulProjection<T extends { text: string }>(source: T[]) {
   const offsets: number[] = [];
   const composed = composeModernHangul(text, offsets);
   if (!offsets.length) return;
+  return projectedRuns(source, composed, offsets);
+}
+
+interface MeasuredRun { text: string; fontFamily?: string; highAnsiFontFamily?: string }
+
+function projectedRuns<T extends MeasuredRun>(source: T[], composed: string, offsets: number[]) {
   let end = 0, index = 0;
   const runs = source.map(run => {
+    const runStart = end;
     end += run.text.length;
     const start = index;
     while (offsets[index] < end) index++;
-    const part = composed.slice(start, index);
+    let part = composed.slice(start, index);
+    // Composing an accent must not switch an ASCII base to a different
+    // high ANSI face. The writer still emits the original character slots.
+    if (part !== run.text && run.highAnsiFontFamily && run.highAnsiFontFamily !== run.fontFamily) {
+      part = part.replace(/\p{Script=Latin}/gu, (ch: string, i: number) => {
+        const base = run.text[offsets[start + i] - runStart];
+        return /[a-zA-Z]/.test(base) ? base : ch;
+      });
+    }
     return part === run.text ? run : { ...run, text: part };
   });
   return { runs, offsets };
+}
+
+const complexText = /[\p{M}\p{Emoji_Modifier}\p{Regional_Indicator}\u200d\u{e0020}-\u{e007f}]/u;
+let segmenter: Intl.Segmenter | undefined;
+
+// Only the measuring copy uses a representative glyph. Keep the source
+// spelling, run colors and UTF-16 ranges for editing and export.
+function clusterAdvance(cluster: string) {
+  if (cluster.length === 1) return cluster;
+  // Each flag and keycap occupies one pictograph slot. Using the first
+  // regional indicator alone could join it to the next flag on remeasure.
+  if (/^\p{Regional_Indicator}{2}$|\u20e3$/u.test(cluster)) return "\u25fc";
+  const base = String.fromCodePoint(cluster.codePointAt(0)!);
+  if (/\p{Extended_Pictographic}/u.test(base)) return base;
+  if (/^\p{Script=Latin}\p{M}+$/u.test(cluster)) {
+    return String.fromCodePoint(cluster.normalize("NFC").codePointAt(0)!);
+  }
+  // Variation selectors do not add a second advance to an ideograph.
+  if (/^[^\p{M}]\p{Variation_Selector}+$/u.test(cluster)) return base;
+  return cluster;
+}
+
+export function layoutText(text: string, offsets?: number[]) {
+  if (!complexText.test(text)) return composeModernHangul(text, offsets);
+  const hangulOffsets: number[] = [];
+  const composed = composeModernHangul(text, offsets && hangulOffsets);
+  const original = (i: number) => hangulOffsets[i] ?? i;
+  segmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const parts: string[] = [];
+  for (const { segment, index } of segmenter.segment(composed)) {
+    const glyph = clusterAdvance(segment);
+    parts.push(glyph);
+    if (offsets) {
+      for (let i = 0; i < glyph.length; i++) offsets.push(original(index + i));
+    }
+  }
+  offsets?.push(text.length);
+  return parts.join("");
+}
+
+export function wordLayoutProjection<T extends MeasuredRun>(source: T[]) {
+  if (!source.some(r => complexText.test(r.text))) return wordHangulProjection(source);
+  const text = source.map(r => r.text).join("");
+  const offsets: number[] = [];
+  const measured = layoutText(text, offsets);
+  if (measured !== text) return projectedRuns(source, measured, offsets);
 }
 
 /** Materialize HWPX character styles before splitting runs by script or hard break. */

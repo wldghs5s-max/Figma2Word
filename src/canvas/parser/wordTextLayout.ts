@@ -1,5 +1,5 @@
 import type { CanvasCellParagraph, CanvasTextRun } from "../types.js";
-import { composeModernHangul, hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontMetrics, wordHangulProjection } from "../utils/scriptFonts.js";
+import { composeModernHangul, hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontMetrics, wordHangulProjection, wordLayoutProjection } from "../utils/scriptFonts.js";
 
 interface PageLine {
   height: number;
@@ -169,7 +169,7 @@ function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof run
 /** Trailing spaces stay in the text but do not consume the right edge of a wrapped line. */
 export function wordTextWidth(runs: CanvasTextRun[], trimEnd = false) {
   let width = 0, visible = 0;
-  for (const run of scriptFontRuns(wordHangulProjection(runs)?.runs ?? runs)) {
+  for (const run of scriptFontRuns(wordLayoutProjection(runs)?.runs ?? runs)) {
     const widths = runAdvances(run);
     let remaining = run.text.length;
     for (const ch of run.text) {
@@ -757,7 +757,7 @@ export function wordFirstLineLeading(runs: CanvasTextRun[], firstLineLength: num
 
 /** Measure flow text only. Absolute Figma text retains the geometry supplied by its frame. */
 export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth = width, breakHangulWords = false): TextLine[] {
-  const projection = wordHangulProjection(source);
+  const projection = wordLayoutProjection(source);
   const runs = scriptFontRuns(projection?.runs ?? source);
   const text = runs.map(r => r.text).join("");
   const lines: TextLine[] = [];

@@ -1,6 +1,6 @@
 import type { CanvasTextRun } from "../types.js";
 import type { WordIndent } from "./wordIndent.js";
-import { wordHangulProjection } from "../utils/scriptFonts.js";
+import { wordLayoutProjection } from "../utils/scriptFonts.js";
 import { wordRunSlicer, wordTextLines, wordTextWidth } from "./wordTextLayout.js";
 import { parseXmlAttributes } from "./wordXml.js";
 
@@ -67,7 +67,7 @@ export function measureLeftTabs(
     runs = runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" + r.text } : r);
   }
   // Only changed text fragments are copied. Tab runs retain their identity.
-  runs = wordHangulProjection(runs)?.runs ?? runs;
+  runs = wordLayoutProjection(runs)?.runs ?? runs;
   let cursor = stops.firstLinePt;
   let carry: CanvasTextRun[] = [];
   let from = 0;
