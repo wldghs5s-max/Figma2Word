@@ -6,6 +6,71 @@ export function fixedSize(child: FigmaNode, axis: "x" | "y") {
   if (mode === "FIXED" && value !== undefined && Number.isFinite(value) && value > 0) return value;
 }
 
+export function textHeightAtWidth(child: FigmaNode, width: number) {
+  const fs = child.style?.fontSize || 12;
+  const lh = child.style?.lineHeightPx || Math.round(fs * 1.4);
+  const chars = child.characters || "";
+  const explicitLines = chars.split(/\r\n|\r|\n/);
+  const totalLines = explicitLines.reduce((sum, line) => {
+    if (line.length === 0) return sum + 1;
+    let lineW = 0;
+    for (let i = 0; i < line.length; i++) {
+      const code = line.charCodeAt(i);
+      if (
+        (code >= 0x1100 && code <= 0x11ff) ||
+        (code >= 0x3130 && code <= 0x318f) ||
+        (code >= 0xac00 && code <= 0xd7a3) ||
+        (code >= 0x4e00 && code <= 0x9fff) ||
+        (code >= 0xff00 && code <= 0xffef)
+      ) {
+        lineW += fs * 1.0;
+      } else {
+        lineW += fs * 0.55;
+      }
+    }
+    return sum + Math.max(1, Math.ceil(lineW / width));
+  }, 0);
+  return Math.max(lh + 4, totalLines * lh + 4);
+}
+
+/** Resolve content sizes once per page. A missing size or a growing child
+ * depends on placement, so leave that dimension to the existing fallback. */
+export function autoLayoutSizeResolver() {
+  type Axis = "x" | "y";
+  const cache = { x: new WeakMap<FigmaNode, number | undefined>(), y: new WeakMap<FigmaNode, number | undefined>() };
+
+  function sizeOf(node: FigmaNode, axis: Axis): number | undefined {
+    if (node.absoluteBoundingBox) return axis === "x" ? node.absoluteBoundingBox.width : node.absoluteBoundingBox.height;
+    const mode = axis === "x" ? node.layoutSizingHorizontal : node.layoutSizingVertical;
+    if (mode !== "HUG") return fixedSize(node, axis);
+    if (!cache[axis].has(node)) cache[axis].set(node, measure(node, axis));
+    return cache[axis].get(node);
+  }
+
+  function measure(node: FigmaNode, axis: Axis): number | undefined {
+    if (node.type === "TEXT" && axis === "y") {
+      const width = fixedSize(node, "x");
+      return width && textHeightAtWidth(node, width);
+    }
+    if (node.layoutMode !== "HORIZONTAL" && node.layoutMode !== "VERTICAL") return;
+    const along = (axis === "x") === (node.layoutMode === "HORIZONTAL");
+    let length = 0, count = 0;
+    for (const child of node.children ?? []) {
+      if (child.visible === false) continue;
+      const size = sizeOf(child, axis);
+      if (size === undefined) return;
+      length = along ? length + size : Math.max(length, size);
+      count++;
+    }
+    if (!count) return;
+    if (along) length += (count - 1) * (node.itemSpacing ?? 12);
+    length += axis === "x" ? (node.paddingLeft ?? 0) + (node.paddingRight ?? 0)
+      : (node.paddingTop ?? 0) + (node.paddingBottom ?? 0);
+    if (Number.isFinite(length) && length > 0) return length;
+  }
+  return sizeOf;
+}
+
 export function crossAxisStart(origin: number, length: number, size: number, align: FigmaNode["counterAxisAlignItems"]) {
   const free = Math.max(0, length - size);
   return origin + (align === "CENTER" ? free / 2 : align === "MAX" ? free : 0);

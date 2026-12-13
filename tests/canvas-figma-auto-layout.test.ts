@@ -64,6 +64,48 @@ function centeredFrame(id: string, sizing: Partial<FigmaNode>): FigmaNode {
     children: [{ ...labels[0], id: id + "-text", characters: id }] };
 }
 
+function contentFrame(mode: "HORIZONTAL" | "VERTICAL"): FigmaNode {
+  const fixed = (label: FigmaNode, x: number, y: number): FigmaNode => ({
+    ...label, layoutSizingHorizontal: "FIXED", layoutSizingVertical: "FIXED", size: { x, y },
+  });
+  return {
+    id: "content", name: "Content", type: "FRAME", layoutMode: mode,
+    layoutSizingHorizontal: "HUG", layoutSizingVertical: "HUG", size: { x: 3, y: 3 },
+    paddingLeft: 4, paddingRight: 6, paddingTop: 3, paddingBottom: 7, itemSpacing: 5,
+    children: [fixed(labels[0], 30, 20), { ...fixed(labels[2], 300, 400), visible: false }, fixed(labels[1], 60, 32)],
+  };
+}
+
+it.each([
+  ["HORIZONTAL", 105, 42],
+  ["VERTICAL", 70, 67],
+] as const)("measures the visible content of a %s frame before aligning it in a column", (mode, width, height) => {
+  const column = boxes({ layoutMode: "VERTICAL", counterAxisAlignItems: "MAX", itemSpacing: 5,
+    children: [contentFrame(mode), labels[2]] });
+  expect(column.map(b => b.y)).toEqual([9, mode === "HORIZONTAL" ? 9 : 34, 6 + height + 5]);
+  expect(column[0].x).toBe(8 + 216 - width + 4);
+});
+
+it.each([
+  ["HORIZONTAL", 105, 42],
+  ["VERTICAL", 70, 67],
+] as const)("reserves a %s frame's content width before assigning fill space", (mode, width, height) => {
+  const row = boxes({ layoutMode: "HORIZONTAL", counterAxisAlignItems: "MAX", itemSpacing: 5,
+    children: [contentFrame(mode), { ...labels[2], layoutSizingHorizontal: "FILL" }] });
+  expect(row[2]).toEqual({ x: 8 + width + 5, width: 216 - width - 5, height: 192, y: 6 });
+  expect(row[0].y).toBe(6 + 192 - height + 3);
+});
+
+it("measures nested content from the wrapped text outwards", () => {
+  const narrow: FigmaNode = { ...labels[0], characters: "가나다라마바사아자", size: { x: 56, y: 1 },
+    layoutSizingHorizontal: "FIXED", layoutSizingVertical: "HUG" };
+  const inner = { ...contentFrame("VERTICAL"), children: [narrow] };
+  const outer = { ...contentFrame("VERTICAL"), id: "outer", children: [inner] };
+  const column = boxes({ layoutMode: "VERTICAL", counterAxisAlignItems: "CENTER", children: [outer, labels[2]] });
+  expect(column[0]).toEqual({ x: 86, y: 12, width: 56, height: 64 });
+  expect(column[1].y).toBe(90);
+});
+
 it("divides vertical fill space independently above and below a fixed sibling", () => {
   const fixed = { ...labels[1], absoluteBoundingBox: { x: -42, y: 125, width: 216, height: 24 } };
   const column = boxes({ layoutMode: "VERTICAL", itemSpacing: 4, children: [
