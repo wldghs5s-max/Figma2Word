@@ -3592,12 +3592,18 @@ export class DocxCanvasParser {
         const { fontFamily, eastAsiaFontFamily, highAnsiFontFamily } = pictureMark;
         pictureFonts = { fontFamily, eastAsiaFontFamily, highAnsiFontFamily };
       }
+      // A final blank line inherits the paragraph defaults, not the font of
+      // the break above it. Only materialize this mark for a measured caption.
+      const captionMark = auto && !mark && !bare && /[\r\n]$/.test(pRuns.at(-1)?.text ?? "") &&
+        pRuns.some(r => r.inlinePicture) && !pXml.includes("<w:txbxContent")
+        ? { ...wordRunStyle(markXml ?? "", pStyle, styleSheet), text: "", paragraphMark: true } : undefined;
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
-      const measure = (runs: CanvasTextRun[], first: boolean, last: boolean) => {
-        const measuredRuns = !pRuns.length && mark && pStyle.lineHeightRule === "auto" ? [mark] : runs;
+      const measure = (runs: CanvasTextRun[], first: boolean, last: boolean, target: "cell" | "flow" = "cell") => {
+        const measuredRuns = !pRuns.length && mark && auto ? [mark] : last && captionMark ? [...runs, captionMark] : runs;
         const fragmentIndent = first ? indent : continuedIndent(indent)!;
-        const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent, "cell",
+        const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent, target,
           auto ? pictureMark : undefined);
+        if (last && captionMark && layout.autoLines?.metrics) runs = measuredRuns;
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;
         const part: MeasuredCellParagraph = {
@@ -3642,10 +3648,13 @@ export class DocxCanvasParser {
         // A list marker was prepended after the run indices were recorded.
         const offsets = boxes?.map(box => tokens.slice(0, box.run + (label?.text ? 1 : 0))
           .reduce((n, run) => n + run.text.length, 0));
+        // A cut can leave the picture on another page. Its text-only lines
+        // still need the same font metrics as in the unsplit paragraph.
+        const mixed = !bare && part.layout.autoLines?.metrics && pRuns.some(r => r.inlinePicture);
         part.takeLines = cellLineFragments(lines.length, pStyle.widowControl ?? true, (first, end) => {
           const { textRuns } = wordTextRange(wordRunSlicer(tokens), lines, first, end);
           for (const run of textRuns) if (run.inlinePicture) run.text = run.text.slice(1);
-          const fragment = measure(textRuns, first === 0, end === lines.length).part;
+          const fragment = measure(textRuns, first === 0, end === lines.length, mixed ? "flow" : "cell").part;
           if (boxes?.length && offsets) {
             const anchored = boxes.filter((_, i) => offsets[i] >= lines[first].start &&
               offsets[i] < (lines[end]?.start ?? Infinity));

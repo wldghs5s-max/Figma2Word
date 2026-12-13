@@ -738,9 +738,14 @@ export function emptyWordLineHeight(run: CanvasTextRun) {
   return markPitch(run, autoLineBox([run], true, "flow"));
 }
 
-/** Recover the same line boxes after an editable picture paragraph was saved by Word. */
+/** Measure the hard lines of an editable picture paragraph, including cell captions. */
 function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: number, splitHangul: boolean) {
-  const take = wordRunSlicer(runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" } : r));
+  // The zero-width paragraph mark belongs to the last empty line, not
+  // to the slice ending at the break immediately before it.
+  const lastRun = runs.at(-1);
+  const mark = lastRun?.paragraphMark ? lastRun : undefined;
+  const content = mark ? runs.slice(0, -1) : runs;
+  const take = wordRunSlicer(content.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" } : r));
   const metrics: ManualLine[] = [];
   const measuredRuns: CanvasTextRun[] = [];
   let totalHeightPt = 0, adjusted = false;
@@ -751,9 +756,10 @@ function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: numbe
     // An empty line takes its font from the break that ends it. Consume
     // that break once, preserving its style even beside a wrapped run.
     const empty = start === lines[end - 1].end;
-    if (empty && end === lines.length) return;
+    const terminal = empty && end === lines.length;
+    if (terminal && !mark) return;
     if (i && lines[i - 1].start !== lines[i - 1].end) measuredRuns.push(...take(lines[i - 1].end, start));
-    const span = take(start, empty ? lines[end].start : lines[end - 1].end);
+    const span = terminal ? [mark!] : take(start, empty ? lines[end].start : lines[end - 1].end);
     const picture = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
     if (picture) {
       if (end > i + 1) return;
@@ -799,7 +805,7 @@ export function measureWordAutoLines(
   if (!runs.length) return;
   clearHangulFit(runs);
   if (runs.some(r => r.inlinePicture)) {
-    if (target === "flow" && lines.length > 1 && runs.some(r => /[\r\n]/.test(r.text))) {
+    if (lines.length > 1 && runs.some(r => /[\r\n]/.test(r.text))) {
       return manualPictureLines(runs, lines, pct, breakHangulWords);
     }
     const picture = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);

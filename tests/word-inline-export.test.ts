@@ -2081,3 +2081,76 @@ it.each([
   expect(word.match(/<w:br\b/g)).toHaveLength(count - 1);
   expect(word).toContain('w:firstLine="' + start * 20 + '"');
 });
+
+async function mixedPictureCell(before: string, after: string, markSize?: number, pageHeight = 9800) {
+  const zip = await JSZip.loadAsync(await pictureRows("Calibri", 10, 24, 240, true));
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const mark = markSize ? '<w:rPr><w:sz w:val="' + 2 * markSize + '"/></w:rPr>' : "";
+  const first = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/)![0]
+    .replace('w:after="160"', 'w:after="0"').replace("</w:pPr>", mark + "</w:pPr>")
+    .replace("<w:r>", before + "<w:r>").replace("</w:p>", after + "</w:p>");
+  zip.file("word/document.xml", xml.replace(/<w:tr>[\s\S]*<\/w:tr>/, first)
+    .replace('w:h="9800"', 'w:h="' + pageHeight + '"'));
+  zip.file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr>' +
+    '<w:rFonts w:ascii="Calibri"/><w:sz w:val="20"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
+  return roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+}
+
+it.each([
+  ["<w:r><w:t>First</w:t><w:br/></w:r>", "", 1],
+  ["", "<w:r><w:br/><w:t>Last</w:t></w:r>", 1],
+  ["", "<w:r><w:br/><w:br/><w:t>Last</w:t></w:r>", 2],
+] as const)("measures hard lines around an editable cell picture %s / %s", async (before, after, count) => {
+  const { direct, via, hwpx } = await mixedPictureCell(before, after);
+  // The picture line adds Calibri's descent. Each text line uses the full pitch.
+  const height = 24 + 10 * (550 + count * 2500) / 2048;
+  for (const doc of [direct, via]) {
+    const table = doc.pages[0].elements.find(e => e.tableData)!.tableData!;
+    expect(table.rowHeightsPt![0]).toBeCloseTo(height, 1);
+    const metrics = table.cells[0][0].paragraphLayouts![0].autoLines!.metrics!;
+    expect(metrics.totalHeightPt).toBeCloseTo(height, 2);
+    expect(metrics.spacingPct).toHaveLength(count + 1);
+  }
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const xml = await pkg.file("Contents/section0.xml")!.async("string");
+    const cell = xml.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+    expect(cell.match(/<hp:p\b/g)).toHaveLength(count + 1);
+    expect(cell.match(/<hp:pic\b/g)).toHaveLength(1);
+  }
+});
+
+it.each([undefined, 14])("sizes the last picture cell line independently of the break (mark size %s)", async size => {
+  const end = '<w:r><w:br/></w:r><w:r><w:rPr><w:sz w:val="36"/></w:rPr><w:br/></w:r>';
+  const { direct, via, hwpx, word } = await mixedPictureCell("", end, size);
+  const mark = size ?? 10;
+  const height = 24 + (10 * 550 + (18 + mark) * 2500) / 2048;
+  for (const doc of [direct, via]) {
+    const table = doc.pages[0].elements.find(e => e.tableData)!.tableData!;
+    expect(table.rowHeightsPt![0]).toBeCloseTo(height, 1);
+    expect(table.cells[0][0].paragraphLayouts![0].autoLines!.heightPt).toBeCloseTo(mark * 2500 / 2048, 2);
+  }
+  expect(word.match(/<w:br\b/g)).toHaveLength(2);
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const xml = await pkg.file("Contents/section0.xml")!.async("string");
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const cell = xml.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/)![0];
+    const blanks = Array.from(cell.matchAll(/<hp:run charPrIDRef="(\d+)"><hp:t\/>/g), m =>
+      Number(header.match(new RegExp('<hh:charPr id="' + m[1] + '" height="(\\d+)"'))![1]));
+    expect(blanks).toEqual([1800, mark * 100]);
+  }
+});
+
+it("keeps the picture paragraph's line pitch on earlier text-only pages", async () => {
+  const lines = "<w:r><w:t>First</w:t><w:br/></w:r>".repeat(18);
+  const { direct, via } = await mixedPictureCell(lines, "", undefined, 4120);
+  // At 146pt the twelfth 10pt Calibri line would overflow by almost half a point.
+  const pitch = 10 * 2500 / 2048;
+  for (const doc of [direct, via]) {
+    const heights = doc.pages.flatMap(p => p.elements.flatMap(e => e.tableData?.rowHeightsPt ?? []));
+    expect(heights).toHaveLength(2);
+    expect(heights[0]).toBeCloseTo(11 * pitch, 1);
+    expect(heights[1]).toBeCloseTo(7 * pitch + 24 + 10 * 550 / 2048, 1);
+  }
+});
