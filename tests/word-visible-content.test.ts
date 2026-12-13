@@ -42,6 +42,30 @@ const pageBreak = '<w:br w:type="page"/>';
 const secret = '<w:rStyle w:val="Child"/>';
 const wrap = (kind: string, content: string) => '<w:' + kind + ' w:id="2">' + content + '</w:' + kind + '>';
 
+it.each(["<!-- note -->", "<?note flag?>"])("ignores %s before visibility and row properties", async note => {
+  const props = text("Private", secret).replace("<w:r>", "<w:r>" + note);
+  const item = paragraph(text("Shown") + props);
+  const removed = "<w:tr>" + note + "<w:trPr><w:del/></w:trPr><w:tc>" + paragraph(text("Old")) + "</w:tc></w:tr>";
+  const visible = paragraph(text("Shown"));
+  expect(await read(item + table(removed + row(item)), item))
+    .toEqual(await read(visible + table(row(visible)), visible));
+});
+
+it("does not treat commented styles, runs or page breaks as live Word content", async () => {
+  const marked = styles.replace("<w:vanish/>", '<!-- <w:vanish w:val="0"/> --><w:vanish/>');
+  const comment = "<!-- " + text("Example") + run(pageBreak) + " -->";
+  const body = paragraph(text("Start") + comment + text("Private", secret) + text("End"));
+  expect(await read(body, "", marked)).toEqual(await read(paragraph(text("Start") + text("End"))));
+});
+
+it("keeps markup inside CDATA as literal text while joining adjacent text", async () => {
+  const xml = "A<![CDATA[<!-- note --><?note x?> &amp; <w:vanish/>]]><!-- skip -->B";
+  const literal = "A&lt;!-- note --&gt;&lt;?note x?&gt; &amp;amp; &lt;w:vanish/&gt;B";
+  const reference = await read(paragraph(text(literal)));
+  expect(reference.text).toContain("note");
+  expect(await read(paragraph(text(xml)))).toEqual(reference);
+});
+
 it.each(["paragraph", "character"])("isolates an empty default style from the following hidden %s style", async type => {
   const empty = '<w:style w:default="1" w:type="paragraph" w:styleId="Base" ';
   const fallback = '<w:style w:type="' + type + '" w:styleId="Private"><w:rPr><w:vanish/></w:rPr></w:style>';

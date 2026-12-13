@@ -26,7 +26,7 @@ import {
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
 
-import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMarkup } from "./wordXml.js";
 import { currentWordProperties, visibleWordContent } from "./wordVisibleContent.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
@@ -1281,7 +1281,8 @@ export class DocxCanvasParser {
       throw new Error("Invalid DOCX package: word/document.xml missing.");
     }
 
-    const docXml = await docXmlFile.async("string");
+    const readXml = async (part: JSZip.JSZipObject | null) => part ? wordXmlMarkup(await part.async("string")) : "";
+    const docXml = await readXml(docXmlFile);
 
     const warnings: string[] = [];
     const notices: string[] = [];
@@ -1291,7 +1292,7 @@ export class DocxCanvasParser {
     const resourcesByPart = new Map<string, string>();
     const partTypes = new Map<string, string>();
     const extensionTypes = new Map<string, string>();
-    const contentTypes = await zip.file("[Content_Types].xml")?.async("string") ?? "";
+    const contentTypes = await readXml(zip.file("[Content_Types].xml"));
     for (const [tag] of contentTypes.matchAll(/<(?:Override|Default)\b[^>]*>/g)) {
       const attrs = parseXmlAttributes(tag);
       if (attrs.PartName) partTypes.set(unescapeXmlEntities(attrs.PartName), attrs.ContentType);
@@ -1310,7 +1311,7 @@ export class DocxCanvasParser {
       const filename = sourcePart.slice(folder.length);
       const relsFile = zip.file(folder + "_rels/" + filename + ".rels");
       if (!relsFile) return relsMap;
-      const relsXml = await relsFile.async("string");
+      const relsXml = await readXml(relsFile);
       const relTagRegex = /<Relationship\b[\s\S]*?>/g;
       let rMatch: RegExpExecArray | null;
       while ((rMatch = relTagRegex.exec(relsXml)) !== null) {
@@ -1371,16 +1372,15 @@ export class DocxCanvasParser {
     };
     const relsMap = await readRelationships("word/document.xml");
     const [stylesXml, themeXml, settings] = await Promise.all([
-      zip.file(stylesPart)?.async("string"), themePart ? zip.file(themePart)?.async("string") : undefined,
-      zip.file(settingsPart)?.async("string"),
+      readXml(zip.file(stylesPart)), readXml(themePart ? zip.file(themePart) : null), readXml(zip.file(settingsPart)),
     ]);
-    const defaultLanguages = wordDefaultLanguages(stylesXml ?? "");
-    const styleSheet = parseStylesXml(currentWordProperties(stylesXml ?? ""),
-      new WordThemeColors(themeXml ?? "", settings ?? ""),
-      new WordThemeFonts(themeXml ?? "", settings ?? "", defaultLanguages.eastAsia));
-    const wordDefaultTabPt = defaultTabStopPt(settings ?? "");
+    const defaultLanguages = wordDefaultLanguages(stylesXml);
+    const styleSheet = parseStylesXml(currentWordProperties(stylesXml),
+      new WordThemeColors(themeXml, settings),
+      new WordThemeFonts(themeXml, settings, defaultLanguages.eastAsia));
+    const wordDefaultTabPt = defaultTabStopPt(settings);
     if (wordDefaultTabPt) styleSheet.defaults.defaultTabPt = wordDefaultTabPt;
-    const numberingXml = await zip.file(numberingPart)?.async("string") ?? "";
+    const numberingXml = await readXml(zip.file(numberingPart));
     const numbering = new WordNumbering(numberingXml);
     // Diagnostic Scope Checks (F-14):
     if (docXml.includes("<w:tbl")) {
@@ -1428,7 +1428,7 @@ export class DocxCanvasParser {
     const bodyFlow: CanvasWordParagraph[] = [];
     const canFlow = sections.length === 1 && !runningParts.size && bodyBlocks.length > 1 &&
       bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin);
-    const evenOdd = isWordToggleEnabled(settings ?? "", "w:evenAndOddHeaders");
+    const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
     const stories = new Map<string, { blocks: BodyBlock[]; images: Map<string, string> }>();
     const kinds = ["header", "footer"] as const;
     for (const { running } of sections) {
@@ -1439,7 +1439,7 @@ export class DocxCanvasParser {
           if (!part || stories.has(part)) continue;
           const file = zip.file(part);
           if (file) stories.set(part, {
-            blocks: extractTopLevelBodyBlocks(await file.async("string"), styleSheet), images: await readRelationships(part, true),
+            blocks: extractTopLevelBodyBlocks(await readXml(file), styleSheet), images: await readRelationships(part, true),
           });
         }
       }

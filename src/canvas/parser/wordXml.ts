@@ -1,3 +1,26 @@
+/** Keep examples in comments and processing instructions out of Word's
+ * element scanners. CDATA is literal character data, even if it looks like
+ * markup. Consume each whole section before looking for the next one. */
+export function wordXmlMarkup(xml: string): string {
+  const start = /<!--|<\?|<!\[CDATA\[/g;
+  let from = 0;
+  const parts: string[] = [];
+  for (let match; (match = start.exec(xml));) {
+    const cdata = match[0] === "<![CDATA[";
+    const terminator = cdata ? "]]>" : match[0] === "<?" ? "?>" : "-->";
+    const end = xml.indexOf(terminator, start.lastIndex);
+    if (end < 0) throw new Error("Invalid DOCX XML: unterminated " + match[0]);
+    parts.push(xml.slice(from, match.index));
+    if (cdata) {
+      parts.push(xml.slice(start.lastIndex, end).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+    }
+    from = start.lastIndex = end + terminator.length;
+  }
+  if (!from) return xml;
+  parts.push(xml.slice(from));
+  return parts.join("");
+}
+
 /**
  * Parses XML attributes of an opening or self-closing XML tag into a key-value record,
  * regardless of attribute order or whitespace.
