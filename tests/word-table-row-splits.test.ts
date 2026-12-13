@@ -132,3 +132,30 @@ it("keeps an explicit no-split row intact even beside a centered label", async (
   expect(canvasDocument.pages.flatMap(p => p.elements.filter(e => e.tableData).map(e => e.bounds.height))).toEqual([520]);
   expect(canvasDocument.diagnostics.warnings.some(s => s.includes("indivisible"))).toBe(true);
 });
+
+it.each(["top", "center", "bottom"])("keeps a completed column editable on the next sheet (%s)", async align => {
+  const rows = row(lines(26), '<w:tcPr><w:vAlign w:val="' + align + '"/></w:tcPr>' + paragraph("Once"));
+  const props = '<w:tblCellMar><w:top w:w="120" w:type="dxa"/><w:bottom w:w="80" w:type="dxa"/></w:tblCellMar>';
+  const direct = await convert(rows, props);
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument);
+  const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  const last = (output: typeof direct) => output.canvasDocument.pages[1].elements[0].tableData!.cells[0][1];
+  const blank = last(direct);
+  expect(blank.textRuns).toEqual([]);
+  expect(last(via).innerPaddingPt).toEqual(blank.innerPaddingPt);
+  expect(last(via).verticalAlign).toBe(blank.verticalAlign);
+  expect(last(via).textRuns).toEqual([]);
+  const boxes = xml.match(/<v:rect\b[\s\S]*?<\/v:rect>/g)!.filter(box => box.includes('alt="flow_tbl_'));
+  expect(boxes).toHaveLength(4);
+  expect(boxes[3]).toContain("mso-fit-shape-to-text:f");
+  expect(boxes[3]).toContain("<w:txbxContent>");
+  expect(boxes[3]).not.toMatch(/<w:t\b|<w:br\b/);
+  expect(xml.match(/Once/g)).toHaveLength(1);
+  for (const output of [direct, via]) {
+    const section = await (await JSZip.loadAsync(output.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    const tail = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!.at(-1)!;
+    expect(tail).toContain('vertAlign="' + blank.verticalAlign!.toUpperCase() + '"');
+    expect(tail).toMatch(/<hp:cellMargin [^>]*top="600" bottom="400"/);
+  }
+});

@@ -920,7 +920,11 @@ export class DocxCanvasRenderer {
         ? `;rotation:${rotDeg.toFixed(2)}`
         : "";
 
-    const hasText = !!elem.textRuns?.length || !!layouts?.length;
+    // A finished Word column still needs an editable, fixed-size textbox on
+    // the next sheet. Its inset and vertical anchor belong to the empty cell.
+    const blankWordCell = isTableCell && !layouts?.length && elem.textRuns?.length === 0 &&
+      !!elem.innerPaddingPt && wordTableId.test(elem.id.replace(/_c_\d+_\d+$/, ""));
+    const hasText = !!elem.textRuns?.length || !!layouts?.length || blankWordCell;
     const inline = !!elem.inlineRow || !!elem.textRuns?.some(run => run.inlinePicture);
     const flowParagraph = !inline && elem.type === "text" && !elem.sourceNodeId &&
       (elem.name || elem.id) === wordParagraphTitle(elem.id);
