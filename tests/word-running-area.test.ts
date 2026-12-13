@@ -335,3 +335,74 @@ it("paginates using the displayed NUMPAGES font when the separator fits on one l
   expect(field.pages.map(layout)).toEqual(fixed.pages.map(layout));
   expect(labels(field.xml).join("").match(/Total 12/g)).toHaveLength(12);
 });
+
+const fieldRun = (inner: string) => "<w:r>" + inner + "</w:r>";
+const bodyNumber = (name: string, complex = false, cache = "") => {
+  const result = cache ? fieldRun('<w:rPr><w:sz w:val="26"/><w:color w:val="123456"/></w:rPr><w:t>' + cache + "</w:t>") : "";
+  return complex ? fieldRun(fieldStart + "<w:instrText>" + name + "</w:instrText>" + separator) +
+    result + fieldRun(fieldEnd) : result ? '<w:fldSimple w:instr="' + name + '">' + result + "</w:fldSimple>" :
+    '<w:fldSimple w:instr="' + name + '"/>';
+};
+const bodyFields = (inner: string) => paragraph("X").replace("<w:r><w:t>X</w:t></w:r>", inner);
+const pageRow = (content: string, repeat = false) => "<w:tr><w:trPr>" + (repeat ? "<w:tblHeader/>" : "") +
+  '<w:trHeight w:val="800" w:hRule="exact"/></w:trPr><w:tc>' + content + "</w:tc></w:tr>";
+const pageTable = (rows: string) => '<w:tbl><w:tblGrid><w:gridCol w:w="4600"/></w:tblGrid>' + rows + "</w:tbl>";
+const pageText = (page: CanvasPage) => bodyOf(page).map(e => (e.tableData?.cells.flat().flatMap(c => c.textRuns) ??
+  e.textRuns ?? []).map(r => r.text).join("")).join("");
+
+for (const complex of [false, true]) {
+  it.each(["", "77"])("resolves body and cell page fields with cache '%s' (complex=" + complex + ")", async cache => {
+    const numbers = ["PAGE", "NUMPAGES", "SECTION", "SECTIONPAGES"].map(k => bodyNumber(k, complex, cache)).join(fieldRun("<w:t>/</w:t>"));
+    const item = (prior = "") => bodyFields(prior + fieldRun("<w:t>[</w:t>") + numbers + fieldRun("<w:t>]</w:t>"));
+    const block = pageTable(pageRow(item()));
+    const { pages, xml } = await convert(item() + block + item(fieldRun('<w:br w:type="page"/>')) + block +
+      section('<w:pgNumType w:start="3" w:fmt="upperRoman"/>'), {});
+    expect(pages.map(pageText)).toEqual(["[III/2/1/2]".repeat(2), "[IV/2/1/2]".repeat(2)]);
+    expect(xml.match(/<hp:t>I(?:II|V)<\/hp:t>/g)).toHaveLength(4);
+    if (cache) expect(pages[1].elements[0].textRuns!.find(r => r.text === "IV"))
+      .toMatchObject({ fontSizePt: 13, color: "#123456" });
+  });
+}
+
+it("uses the destination page after automatic overflow and an explicit section restart", async () => {
+  const item = bodyFields(bodyNumber("PAGE") + fieldRun("<w:t>/</w:t>") + bodyNumber("SECTIONPAGES"));
+  const boundary = item.replace("</w:pPr>", section("") + "</w:pPr>");
+  const input = paragraph("X").repeat(8) + boundary + item + section('<w:pgNumType w:start="11"/>');
+  expect((await convert(input, {})).pages.map(pageText)).toEqual(["XXXXXXXX", "2/2", "11/1"]);
+});
+
+it("recomputes page fields in repeated table headers and successive rows", async () => {
+  const cell = bodyFields(bodyNumber("PAGE", true, "9"));
+  const { pages, xml } = await convert(pageTable(pageRow(cell, true) + pageRow(cell).repeat(6)) + section(""), {});
+  expect(pages.map(pageText)).toEqual(["1111", "2222"]);
+  expect(xml.match(/<hp:t>2<\/hp:t>/g)).toHaveLength(4);
+});
+
+it("does not expose nested field instructions or discard the cached IF result", async () => {
+  const xml = fieldRun(fieldStart + "<w:instrText>IF </w:instrText>") + bodyNumber("PAGE", false, "9") +
+    fieldRun('<w:instrText> = 1 "Yes" "No"</w:instrText>' + separator + "<w:t>Yes</w:t>" + fieldEnd);
+  expect((await convert(bodyFields(xml) + section(""), {})).pages.map(pageText)).toEqual(["Yes"]);
+});
+
+it.each([false, true])("measures the displayed Roman field before placing the next paragraph (table=%s)", async table => {
+  const title = (value: string) => '<w:r><w:rPr><w:b/><w:sz w:val="32"/></w:rPr><w:t>' + value + "</w:t></w:r>";
+  const read = async (number: string) => {
+    const item = bodyFields(fieldRun("<w:t>Page </w:t>") + number + fieldRun("<w:t> End</w:t>"));
+    const block = table ? pageTable("<w:tr><w:tc>" + item + "</w:tc></w:tr>").replace('w:w="4600"', 'w:w="1600"')
+      : item.replace("</w:pPr>", '<w:ind w:right="4000"/></w:pPr>');
+    const { pages } = await convert(block + paragraph("End") + section('<w:pgNumType w:start="28" w:fmt="upperRoman"/>'), {});
+    return pages[0].elements.map(e => e.bounds);
+  };
+  const control = await read(title("XXVIII"));
+  expect(control.at(-1)!.y).toBeGreaterThan(40);
+  expect(await read('<w:fldSimple w:instr="PAGE">' + title("1") + "</w:fldSimple>")).toEqual(control);
+});
+
+it("preserves literal text surrounding two fields in the same run on subsequent sheets", async () => {
+  const code = (name: string) => fieldStart + "<w:instrText>" + name + "</w:instrText>" + separator + "<w:t>99</w:t>" + fieldEnd;
+  const item = bodyFields(fieldRun("<w:t>(</w:t>" + code("PAGE") + "<w:t>/</w:t>" + code("NUMPAGES") + "<w:t>)</w:t>"));
+  const { pages, xml } = await convert(item.repeat(73) + section(""), {});
+  expect(pages).toHaveLength(10);
+  expect(pages.map(pageText)).toEqual(pages.map((_, i) => ("(" + (i + 1) + "/10)").repeat(i === 9 ? 1 : 8)));
+  expect(xml).not.toContain("f2wPageField");
+});

@@ -36,7 +36,7 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
-import { expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
+import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
   wordInlineBaseline, wordLineHeight, wordLinePages, wordMinimumHeight, wordPictureLine, wordRunSlicer,
@@ -1143,6 +1143,7 @@ function wordTableElement(table: WordTableSource, part: WordTableFragment,
 interface PageTotals {
   pages: number;
   sections: number[];
+  bodyFields?: string[];
 }
 
 interface PageStart {
@@ -1371,10 +1372,14 @@ export class DocxCanvasParser {
     // opening sheet with the preceding section, including both running stories.
     const variantOf = (start: PageStart) => start.first && sections[start.index].running.firstPageDifferent
       ? "first" : evenOdd && start.displayed % 2 === 0 ? "even" : "default";
+    const bodyFields = new BodyPageFields(totals?.bodyFields);
+    const fieldsFor = (index: number, displayed: number, counts?: PageTotals) => ({
+      PAGE: displayed, NUMPAGES: counts?.pages ?? 1, SECTION: index + 1, SECTIONPAGES: counts?.sections[index] ?? 1,
+    });
     const layoutPage = (start: PageStart, counts?: PageTotals, page?: CanvasPage) => {
       const { index, displayed, number } = start;
       const { size, running, margin } = sections[index];
-      const fields = { PAGE: displayed, NUMPAGES: counts?.pages ?? 1, SECTION: index + 1, SECTIONPAGES: counts?.sections[index] ?? 1 };
+      const fields = fieldsFor(index, displayed, counts);
       const variant = variantOf(start);
       let top = Math.abs(margin.top);
       let bottom = Math.abs(margin.bottom);
@@ -1489,11 +1494,12 @@ export class DocxCanvasParser {
 
     for (let bIdx = 0; bIdx < bodyBlocks.length; bIdx++) {
       const block = bodyBlocks[bIdx];
+      const content = bodyFields.expand(block.xml, fieldsFor(sectionIndex, pageStart.displayed, totals), section.running.format);
 
       if (block.kind === "tbl") {
         const spec = getActivePageSpec();
         const contentW = Math.max(100, spec.width - spec.margin.left - spec.margin.right);
-        const table = this.parseNativeWordTable(block.xml, spec.margin.left, contentW, styleSheet, numbering, relsMap);
+        const table = this.parseNativeWordTable(content, spec.margin.left, contentW, styleSheet, numbering, relsMap);
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
@@ -1517,7 +1523,7 @@ export class DocxCanvasParser {
         continue;
       }
 
-      const rawParagraph = block.xml;
+      const rawParagraph = content;
       const rawTop = rawParagraph
         .replace(/<v:textbox\b[\s\S]*?<\/v:textbox>/g, "")
         .replace(/<w:drawing\b[\s\S]*?<\/w:drawing>/g, "");
@@ -1772,13 +1778,15 @@ export class DocxCanvasParser {
     // Flush last page
     flushPage(true);
 
-    if (runningParts.size > 0) {
-      const actual = { pages: pages.length, sections: sectionPageCounts };
+    if (runningParts.size > 0 || bodyFields.present) {
+      const actual = { pages: pages.length, sections: sectionPageCounts, bodyFields: bodyFields.values };
       const loaded = new Set<string>();
       let changed = false;
       for (const [i, page] of pages.entries()) {
         const start = pageStarts[i];
         if (!start) continue;
+        if (bodyFields.present) bodyFields.resolve(page, start.displayed, actual);
+        if (!runningParts.size) continue;
         for (const kind of kinds) {
           const part = runningParts.get(sections[start.index].running[kind][variantOf(start)]);
           if (!part || loaded.has(part)) continue;
@@ -1790,11 +1798,12 @@ export class DocxCanvasParser {
         const original = areaFor(start);
         changed ||= area.top !== original.top || area.bottom !== original.bottom;
       }
-      // NUMPAGES / SECTIONPAGES can wrap a line when the final count gains
-      // a digit. Retry only for a geometry change, with a bound for cycles.
-      if (changed) {
+      // Field widths can change a line or table break. Remeasure using the
+      // destination pages, retaining the existing bound for pagination cycles.
+      if (changed || bodyFields.changed) {
         if (pass < 4) return this.layoutDocument(zip, actual, pass + 1);
-        warnings.push("Page count fields changed the running area after repeated pagination.");
+        if (changed) warnings.push("Page count fields changed the running area after repeated pagination.");
+        if (bodyFields.changed) warnings.push("Body page fields changed after repeated pagination.");
       }
     }
 
@@ -2396,7 +2405,15 @@ export class DocxCanvasParser {
       while ((tokenMatch = tokenRegex.exec(rXml)) !== null) {
         hasContent = true;
         if (tokenMatch[1] !== undefined) {
-          text += unescapeXmlEntities(tokenMatch[1]);
+          const field = tokenMatch[0].match(/^<w:t f2wPageField="(\d+)">/);
+          if (field) {
+            const style = wordRunStyle(rXml, paragraphStyle, styleSheet);
+            if (text) out.push({ text, ...style });
+            out.push(bodyFieldRun({ text: tokenMatch[1], ...style }, Number(field[1])));
+            text = "";
+          } else {
+            text += unescapeXmlEntities(tokenMatch[1]);
+          }
         } else if (tokenMatch[0].startsWith("<w:tab")) {
           firstTab ??= { run: out.length, offset: text.length };
           text += tabSpaces;

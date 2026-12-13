@@ -1,5 +1,6 @@
 import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
 import { formatWordCounter } from "./wordNumbering.js";
+import type { CanvasPage, CanvasTextRun } from "../types.js";
 
 export interface RunningContent {
   header: Record<string, string>;
@@ -31,9 +32,10 @@ export function sectionRunningContent(xml: string, previous?: RunningContent): R
 }
 
 type PageFields = Record<"PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES", number>;
+type FieldText = (key: keyof PageFields, format: string, value: string) => string;
 
 /** Resolve page fields once pagination is final. Preserve cached text for other Word fields. */
-export function expandPageFields(xml: string, fields: PageFields, pageFormat: string): string {
+export function expandPageFields(xml: string, fields: PageFields, pageFormat: string, render?: FieldText): string {
   const fieldValue = (instruction: string) => {
     const [name, ...switches] = instruction.trim().split(/\s+/);
     const key = name.toUpperCase() as keyof PageFields;
@@ -44,7 +46,8 @@ export function expandPageFields(xml: string, fields: PageFields, pageFormat: st
     for (let i = 0; i < switches.length - 1; i++) {
       if (switches[i] === "\\*" && Object.hasOwn(formats, switches[i + 1])) format = formats[switches[i + 1]];
     }
-    return "<w:t>" + formatWordCounter(fields[key], format) + "</w:t>";
+    const value = formatWordCounter(fields[key], format);
+    return render ? render(key, format, value) : "<w:t>" + value + "</w:t>";
   };
   if (!/<w:fld(?:Char|Simple)\b/.test(xml)) return xml;
 
@@ -107,4 +110,63 @@ export function expandPageFields(xml: string, fields: PageFields, pageFormat: st
   }
   output.push(xml.slice(offset));
   return output.join("");
+}
+
+// Only present while laying out body content. A run may be copied into a
+// table fragment or moved to the next sheet with its preceding paragraph.
+const fieldIndex = Symbol("Word page field");
+type FieldRun = CanvasTextRun & { [fieldIndex]?: number };
+
+export function bodyFieldRun(run: CanvasTextRun, index: number): FieldRun {
+  return { ...run, [fieldIndex]: index };
+}
+
+export class BodyPageFields {
+  private readonly fields: { key: keyof PageFields; format: string; section: number; measured: string }[] = [];
+  readonly values: string[] = [];
+  changed = false;
+
+  constructor(private readonly previous?: string[]) {}
+
+  get present() { return this.fields.length > 0; }
+
+  expand(xml: string, fields: PageFields, format: string) {
+    return expandPageFields(xml, fields, format, (key, numberFormat, initial) => {
+      const index = this.fields.length;
+      const measured = this.previous?.[index] ?? initial;
+      this.fields.push({ key, format: numberFormat, section: fields.SECTION, measured });
+      // This temporary attribute is consumed by the run parser, never exported.
+      return `<w:t f2wPageField="${index}">${measured}</w:t>`;
+    });
+  }
+
+  resolve(page: CanvasPage, displayed: number, totals: { pages: number; sections: number[] }) {
+    const resolveRun = (run: FieldRun): CanvasTextRun => {
+      const index = run[fieldIndex];
+      if (index === undefined) return run;
+      const field = this.fields[index];
+      if (!field) return run;
+      const { key, section, format, measured } = field;
+      const number = { PAGE: displayed, NUMPAGES: totals.pages, SECTION: section, SECTIONPAGES: totals.sections[section - 1] }[key];
+      const value = formatWordCounter(number, format);
+      // Repeated headers share a single source row. Measure it once, but
+      // materialize the appropriate number separately on each sheet.
+      if (this.values[index] === undefined) {
+        this.values[index] = value;
+        this.changed ||= value !== measured;
+      }
+      const { [fieldIndex]: _, ...copy } = run;
+      if (copy.text.startsWith(measured)) copy.text = value + copy.text.slice(measured.length);
+      return copy;
+    };
+    for (const element of page.elements) {
+      if (element.textRuns) element.textRuns = element.textRuns.map(resolveRun);
+      for (const row of element.tableData?.cells ?? []) {
+        for (const cell of row) {
+          cell.textRuns = cell.textRuns.map(resolveRun);
+          if (cell.paragraphs) cell.paragraphs = cell.paragraphs.map(runs => runs.map(resolveRun));
+        }
+      }
+    }
+  }
 }
