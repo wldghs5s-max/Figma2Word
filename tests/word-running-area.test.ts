@@ -628,3 +628,31 @@ it("uses the new heading height when fitting body rows and advancing to the next
     "Page 8R1R2", "Page 9R3R4", "Page 10R5", "Page 11R6", "Page 12R7", "Page 13R8End",
   ]);
 });
+
+it.each([
+  [60, "Caption", false],
+  [60, "", false],
+  [60.05, "Caption", false],
+  [79.95, "Caption", false],
+  [80, "Caption", true],
+  [80, "", true],
+] as const)("checks the table minimum on the %spt destination before moving '%s'", async (height, label, move) => {
+  // The 40pt first page can hold the heading alone. A taller page can
+  // start the table with both rows, so moving the caption needs 80pt.
+  const refs = reference("headerFirst", "first") + reference("headerEven", "even") + reference("header") + "<w:titlePg/>";
+  const keep = paragraph(label).replace("<w:pPr>", "<w:pPr><w:keepNext/>");
+  const table = '<w:tbl><w:tblGrid><w:gridCol w:w="5600"/></w:tblGrid>' +
+    "<w:tr><w:trPr><w:tblHeader/><w:cantSplit/></w:trPr><w:tc>" + paragraph("Head") + "</w:tc></w:tr>" +
+    "<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc>" + paragraph("Row", 40) + "</w:tc></w:tr></w:tbl>";
+  const { pages, xml } = await convert(paragraph("Prior") + keep + table + section(refs), {
+    headerFirst: paragraph("First", 130), headerEven: paragraph("Even", 170 - height), header: paragraph("Default", 90),
+  }, true);
+  expect(pages).toHaveLength(2);
+  const top = 180 - height;
+  expect(pages.map(p => bodyOf(p).map(b => b.bounds.y))).toEqual([
+    label && !move ? [140, 160] : [140], label && move ? [top, top + 20] : [top + (move ? 20 : 0)],
+  ]);
+  expect(bodyOf(pages[1]).at(-1)!.tableData!.rowHeightsPt).toEqual([20, 40]);
+  expect(xml.match(/pageBreak="1"/g)).toHaveLength(1);
+  expect(xml.match(/<hp:t>Row<\/hp:t>/g)).toHaveLength(1);
+});

@@ -358,7 +358,7 @@ export type WordTableFragment = ReturnType<typeof measure> & { continuation: num
 
 /** Fit complete fragments, so the last row is measured with the frame instead of insideH. */
 export function* wordTableFragments(
-  table: WordTableSource, remaining: number | ((firstGroupHeight: number) => number) = Infinity,
+  table: WordTableSource, remaining: number | ((firstGroupHeight: number, nextMinimum: () => number) => number) = Infinity,
   capacity: number | ((next: boolean) => number) = Infinity
 ) {
   const height = (next: boolean) => typeof capacity === "number" ? capacity : capacity(next);
@@ -429,19 +429,27 @@ export function* wordTableFragments(
       }
       return trialGroup(page, first, 0);
     };
-    const page = height(newPage);
+    const originalGroups = groups;
+    let page = height(newPage);
     let part = prepare(page);
     let space = page;
     if (!newPage) {
-      // Resolving a caption can move it to a different sheet. Measure the
-      // group again if the available running area has changed underneath it.
-      space = typeof remaining === "number" ? remaining : remaining(part.best.extent);
+      // The next sheet can fit a different heading/body group. Check it
+      // before moving a caption, without keeping splits from a shorter sheet.
+      const minimumFor = (target: number) => {
+        if (target !== page) {
+          groups = originalGroups;
+          page = target;
+          part = prepare(page);
+        }
+        return part.best.extent;
+      };
+      space = typeof remaining === "number" ? remaining : remaining(part.best.extent, () => minimumFor(height(true)));
       const current = height(false);
-      if (page !== current) part = prepare(current);
-      if (part.best.extent > space + fitTolerancePt && space < current - fitTolerancePt) {
+      if (minimumFor(current) > space + fitTolerancePt && space < current - fitTolerancePt) {
         newPage = true;
         space = height(true);
-        if (current !== space) part = prepare(space);
+        minimumFor(space);
       }
     }
     const { repeat, slice, candidate } = part;

@@ -2308,7 +2308,7 @@ export class DocxCanvasParser {
       }
     };
 
-    const ensureVerticalSpace = (blockHeightPt: number) => {
+    const ensureVerticalSpace = (blockHeightPt: number, nextMinimum?: () => number) => {
       const maxBottom = bodyArea().bottom;
       if (pageOccupied() && flowCursorY + blockHeightPt > maxBottom + 1e-6) {
         // Move only the measured suffix. Replaying source paragraphs here
@@ -2316,7 +2316,7 @@ export class DocxCanvasParser {
         // A blank inside a kept group is no reason to move the entire
         // group off an otherwise empty page just to drop its leading gap.
         const hasPrefix = kept && (kept.index > 0 || (firstEmptyBottom !== undefined && firstEmptyBottom <= kept.top));
-        if (kept && hasPrefix && flowCursorY - kept.top + blockHeightPt <= nextHeight() + 1e-6) {
+        if (kept && hasPrefix && flowCursorY - kept.top + (nextMinimum?.() ?? blockHeightPt) <= nextHeight() + 1e-6) {
           const { index, top, split } = kept;
           const moving = currentElements.splice(index);
           const tail = split?.();
@@ -2352,9 +2352,9 @@ export class DocxCanvasParser {
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
-        const remaining = (minimum: number) => {
+        const remaining = (minimum: number, nextMinimum: () => number) => {
           if (!kept) return bodyArea().bottom - flowCursorY;
-          ensureVerticalSpace(minimum);
+          ensureVerticalSpace(minimum, nextMinimum);
           kept = undefined;
           // Subtracting a caption in twips can leave the first row a
           // fraction of a twip short even when the group fits exactly.
