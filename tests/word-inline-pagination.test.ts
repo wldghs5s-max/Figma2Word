@@ -208,3 +208,41 @@ it.each([false, true])("keeps text before a manual break in an image paragraph o
     expect(section.match(/<hp:pic\b/g)).toHaveLength(9);
   }
 });
+
+it.each([
+  ["full", 5, 3, 30],
+  ["keep", 5, 3, 50],
+  ["table", 5, 3, 30],
+  ["pageBreakBefore", 3, 3, 30],
+  ["empty", 5, 3, 50],
+  ["fit", 4, 2, 70],
+  ["leadingKeep", 2, 2, 50],
+] as const)("counts manual blank lines around an inline picture at a page boundary (%s)", async (kind, breaks, count, y) => {
+  const pkg = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  const drawing = xml.match(/<w:drawing>[\s\S]*?<\/w:drawing>/)![0];
+  const line = (body: string, props = "") => '<w:p><w:pPr><w:widowControl w:val="0"/>' + props +
+    '<w:spacing w:line="400" w:lineRule="exact" w:before="0" w:after="0"/></w:pPr><w:r>' + body + "</w:r></w:p>";
+  const leading = kind === "leadingKeep";
+  const lines = "<w:br/>".repeat(breaks);
+  const picture = line(leading ? lines + drawing : drawing + lines, leading || kind === "keep" ? "<w:keepNext/>" : "");
+  const tail = line("<w:t>Tail</w:t>", kind === "pageBreakBefore" ? "<w:pageBreakBefore/>" : "");
+  const end = kind === "table" ? "<w:tbl><w:tr><w:tc>" + tail + "</w:tc></w:tr></w:tbl>" : tail;
+  // The 60pt body holds three lines. Only one contains a picture.
+  pkg.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?(?=<w:sectPr>)/,
+    "<w:body>" + picture + (kind === "empty" ? line("") : "") + end).replace('w:bottom="600"', 'w:bottom="8000"'));
+  const pipe = new CanvasPipeline();
+  const direct = await pipe.convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const again = await pipe.convertDocxToHwpx(await new DocxCanvasRenderer().renderToBuffer(direct.canvasDocument));
+  for (const result of [direct, again]) {
+    const pages = result.canvasDocument.pages;
+    expect(pages.map(p => p.elements.length)).toEqual(leading ? [0, 2] : count === 3 ? [1, 0, 1] : [1, 1]);
+    expect(pages[leading ? 1 : 0].elements[0].type).toBe("image");
+    expect(pages.at(-1)!.elements.at(-1)!.bounds.y).toBe(y);
+    const out = await JSZip.loadAsync(result.hwpxBuffer!);
+    const section = await out.file("Contents/section0.xml")!.async("string");
+    expect(section.match(/pageBreak="1"/g)).toHaveLength(count - 1);
+    expect(section.match(/<hp:pic\b/g)).toHaveLength(1);
+    expect(section.match(/<hp:t>Tail<\/hp:t>/g)).toHaveLength(1);
+  }
+});

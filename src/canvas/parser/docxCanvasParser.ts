@@ -2272,7 +2272,7 @@ export class DocxCanvasParser {
     let currentElements: CanvasElement[] = [];
     let currentBgColor: string | undefined;
     let flowCursorY = bodyArea().top;
-    // Empty paragraphs consume body space without producing canvas elements.
+    // Blank lines and paragraphs consume space without producing canvas elements.
     // Keep that space even when a heading at element zero moves to the next page.
     let firstEmptyBottom: number | undefined;
     const pageOccupied = () => firstEmptyBottom !== undefined || currentElements.length > 0;
@@ -2431,6 +2431,7 @@ export class DocxCanvasParser {
               currentElements.push(element);
             }
             flowCursorY += before + height;
+            if (!elements.length && height > 0) firstEmptyBottom ??= flowCursorY;
             before = 0;
             placedInline = true;
           };
