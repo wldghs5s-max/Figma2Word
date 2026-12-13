@@ -577,7 +577,7 @@ function mergeAlignment(
   tracked: ReadonlySet<CanvasTableCell>
 ) {
   if (!frames.some(f => f.part.pieces?.some(p => p.overfull || p.widow || p.splitKeep))) return;
-  if (frames.some(f => f.part.continuation || f.part.carryLastRow)) return;
+  if (frames.some(f => f.part.continuation)) return;
   const begin = frames[0].part.start;
   const limit = frames[frames.length - 1].part.end;
   if (plan.singleRow(begin).continued || (limit < table.cells.length && plan.singleRow(limit).continued)) return;
@@ -706,6 +706,7 @@ function alignMergedRows(
   let cursors = new Map<CanvasTableCell, CellCursor>();
   for (const { part, page, space, repeat, omittedHeader, headingRows } of frames) {
     let deferred: CanvasTableCell | undefined;
+    let preferFirstExtension = false;
     let free = space;
     for (let r = 0; r < repeat; r++) free -= headingRows?.rowHeightsPt[r] ?? table.rowHeightsPt[r];
     const lastCut = (until: number, frame?: ReturnType<typeof measure>) => {
@@ -725,6 +726,9 @@ function alignMergedRows(
           const [height] = gridTrackSizes([frame.bodyTop + body + below]);
           if (frame.above + height + below > space + fitTolerancePt) continue;
         }
+        // If the next sheet already splits this paragraph, leave it as
+        // many rows as possible before its existing line break.
+        if (preferFirstExtension && cut > part.end) return cut;
         end = cut;
       }
       return end;
@@ -742,6 +746,7 @@ function alignMergedRows(
         if (last !== undefined && table.splitParagraphs.get(cell)?.length === 1) {
           deferred = cell;
           until = Math.min(last, following.part.end - 1);
+          preferFirstExtension = following.part.end < limit && !!following.part.nextMerged.get(cell)?.line;
           break;
         }
       }
@@ -773,11 +778,26 @@ function alignMergedRows(
       if (end === start) return;
       next = candidate(end);
     }
-    if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
+    if (next.extent > space + fitTolerancePt || next.carryLastRow !== part.carryLastRow) return;
+    if (part.carryLastRow) {
+      // The remaining sheets reuse the original row. Rejoin it only
+      // at the very same line of the same paragraph in the same cell.
+      if (end !== part.end || part.nextMerged.size !== 1 || next.nextMerged.size !== 1) return;
+      const [[source, cursor]] = part.nextMerged;
+      const resumed = next.nextMerged.get(source);
+      if (!growable?.has(source) || !cursor.line ||
+          resumed?.paragraph !== cursor.paragraph || resumed.line !== cursor.line) return;
+    }
     for (const p of next.pieces ?? []) {
       if (p.widow) return;
       if (existing || growable) {
-        if (p.splitLine || (p.brokenLink && !existing?.has(p.brokenLink))) return;
+        if (p.brokenLink && !existing?.has(p.brokenLink)) return;
+        if (p.splitLine) {
+          // Redistribute lines only where this same paragraph already
+          // crossed the boundary. Check incoming lines at the prior cut.
+          if (existing || !growable?.has(p.source) || table.splitParagraphs.get(p.source)?.length !== 1) return;
+          if (next.nextMerged.get(p.source)?.line && !part.nextMerged.get(p.source)?.line) return;
+        }
       }
       if (growable) {
         if (p.overfull) return;
@@ -830,6 +850,10 @@ function retryMergedRows(
   table: WordTableSource, frames: BufferedPage[], plan: ReturnType<typeof rowGroups>,
   tracked: ReadonlySet<CanvasTableCell>
 ) {
+  // Reflow only the prefix through the first partial last row. The
+  // caller keeps all later sheets, including their exhausted neighbors.
+  const carry = frames.findIndex(f => f.part.carryLastRow);
+  if (carry >= 0) frames = frames.slice(0, carry + 1);
   const context = mergeAlignment(table, frames, plan, tracked);
   if (!context) return;
   const aligned = alignMergedRows(context);
@@ -843,8 +867,10 @@ function retryMergedRows(
   let row = final.end - 1;
   while (row > context.begin && table.fixedRows.has(row)) row--;
   const growable = new Map<CanvasTableCell, number>();
-  for (const { source } of final.pieces ?? []) {
-    if (row > source.row && source.row + (source.rowSpan ?? 1) === final.end) growable.set(source, row);
+  for (const { source, splitLine } of final.pieces ?? []) {
+    const stop = source.row + (source.rowSpan ?? 1);
+    const beforeFixedRows = splitLine && stop === row + 1 && table.splitParagraphs.get(source)?.length === 1;
+    if (row > source.row && (stop === final.end || beforeFixedRows)) growable.set(source, row);
   }
   // A whole merge followed by fixed rows has no fragment in final.pieces.
   // It can still give its leading rows to the preceding sheet if the

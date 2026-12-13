@@ -1164,6 +1164,71 @@ it.each([
   }
 });
 
+// The middle paragraph already spans sheets. Moving the fewest rows
+// possible gives the left label room without adding another split.
+it.each([
+  { rule: "atLeast", pitch: 21.7, counts: [3, 3] },
+  { rule: "atLeast", pitch: 23.65, counts: [3, 3], keep: true },
+  { rule: "atLeast", pitch: 22.05, counts: [3, 3], tail: 2 },
+  { rule: "atLeast", pitch: 29.05, counts: [2, 4], header: 2 },
+  { rule: "atLeast", pitch: 41.65, counts: [2, 3, 1], header: 1 },
+  { rule: "atLeast", pitch: 61.65, counts: [1, 2, 2, 1], header: 2 },
+  { rule: "atLeast", pitch: 23.4, counts: [27, 4], header: 2, lines: 31, tail: 1 },
+  { rule: "auto", pitch: 21.7, counts: [5, 1] },
+  { rule: "auto", pitch: 41.65, counts: [3, 3], header: 1 },
+  { rule: "auto", pitch: 61.65, counts: [2, 2, 2], header: 2, keep: true },
+  { rule: "auto", pitch: 81.65, counts: [1, 1, 1, 1, 1, 1], header: 2 },
+  { rule: "auto", pitch: 23.4, counts: [29, 2], header: 2, lines: 31 },
+  // The smallest extension still fits both parts of this longer merge.
+  { rule: "atLeast", pitch: 21.7, counts: [4, 4], span: 12 },
+  // The available rows would require a third piece. Keep the original 4+3.
+  { rule: "atLeast", pitch: 29, counts: [4, 3], span: 12, blocked: true },
+])("preserves the existing $rule split across sheets at $pitch pt", async ({
+  rule, pitch, counts, header = 0, keep = false, lines = 6, span = lines, tail = 0, blocked = false,
+}) => {
+  const first = lines - 2;
+  const start = 2 * first;
+  const end = start + span;
+  const labels = Array.from({ length: counts.reduce((a, b) => a + b, 0) }, (_, i) => "Part" + i);
+  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const rows = Array.from({ length: end + header + tail }, (_, n) => {
+    const i = n - header;
+    const mid = i === start
+      ? '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' +
+        paragraph(run(labels.join("</w:t><w:br/><w:t>")), (keep ? "<w:keepLines/>" : "") +
+          '<w:widowControl w:val="0"/>', pitch) + "</w:tc>"
+      : linkedCell("Mid", i, start, [span]);
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") +
+      `<w:trHeight w:val="440" w:hRule="${i === end - 1 ? rule : "exact"}"/></w:trPr>` +
+      linkedCell("Left", i, 1, [first - 1, 1, first], i === 1 && lines > 6 ? 21.9 : 20) + mid +
+      "<w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>";
+  }).join("");
+  const room = (lines + header) * 22 + 2;
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, room, props)) {
+    for (const frame of frames) expect(frame.bounds.y + frame.bounds.height + 1).toBeLessThanOrEqual(30 + room + 0.001);
+    for (const name of ["Left", "Side"]) {
+      expect(xml.match(new RegExp(name + "\\d+", "g"))).toEqual(Array.from({ length: end + tail }, (_, i) => name + i));
+    }
+    expect(xml.match(/Part\d+/g)).toEqual(labels);
+    expect(tables.every(t => t.headerRowCount === header)).toBe(true);
+    const body = tables.map(t => t.rowCount - header);
+    if (blocked) {
+      expect(body).toEqual([6, 2, 6, 5, 1]);
+    } else {
+      const lastRows = counts.slice(1).map((_, i) => i === 0 ? 1 + tail : 1);
+      expect(body).toEqual(span > lines ? [4, 5, 5, 5, 1]
+        : [first, rule === "auto" ? lines : first + 1, first, ...lastRows]);
+      const pair = tables[1].cells[header][0];
+      expect(pair.textRuns.map(r => r.text).join("").split("\n"))
+        .toEqual(Array.from({ length: first + 1 }, (_, i) => "Left" + (first + i)));
+    }
+    const pieces = tables.flatMap(t => t.cells.slice(header).flat().filter(c => c.col === 1)
+      .map(c => c.textRuns.map(r => r.text).join("").match(/Part\d+/g)?.length).filter(Boolean));
+    expect(pieces).toEqual(counts);
+  }
+});
+
 function overlappingLabels(
   row: number, rule: string, header: number, pitch: number, room: number,
   { leftLinks = 1, midLinks = 1, stroke = 2 } = {}
