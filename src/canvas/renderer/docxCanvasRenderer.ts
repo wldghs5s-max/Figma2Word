@@ -58,11 +58,11 @@ function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, 
 
 /** Canvas measures the left margin from the outermost line. Word uses the following lines. */
 function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], runs: CanvasTextRun[]) {
-  const ruler = runs.find(r => r.listTabWidthPt && r.wordTabStopsPt)?.wordTabStopsPt;
-  const points = ruler ?? runs.flatMap(r => r.tabStopPt && r.listTabWidthPt ? [r.tabStopPt] : []);
-  const positions = new Set(points.map(pt => ptToTwip(pt + (indent?.leftPt ?? 0))));
-  const stops = positions.size ? "<w:tabs>" + [...positions].sort((a, b) => a - b)
-    .map(pos => '<w:tab w:val="left" w:pos="' + pos + '"/>').join("") + "</w:tabs>" : "";
+  const ruler = runs.find(r => r.listTabWidthPt && r.wordTabStopsPt);
+  const points = ruler?.wordTabStopsPt ?? runs.flatMap(r => r.tabStopPt && r.listTabWidthPt ? [r.tabStopPt] : []);
+  const positions = new Map(points.map((pt, i) => [ptToTwip(pt + (indent?.leftPt ?? 0)), ruler?.wordTabFormats?.[i]]));
+  const stops = positions.size ? "<w:tabs>" + [...positions].sort(([a], [b]) => a - b)
+    .map(([pos, fmt]) => '<w:tab w:val="' + escapeXml(fmt?.alignment ?? "left") + '" w:pos="' + pos + '"/>').join("") + "</w:tabs>" : "";
   if (!indent) return stops;
   const first = ptToTwip(indent.firstLinePt);
   const left = ptToTwip(indent.leftPt) + Math.max(0, -first);

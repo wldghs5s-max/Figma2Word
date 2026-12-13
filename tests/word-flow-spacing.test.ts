@@ -1259,3 +1259,43 @@ it.each(["body", "cell"])("wraps inherited spacing like direct formatting in a %
   expect(direct[0]).toBeGreaterThanOrEqual(40);
   expect(await layout(false)).toEqual(direct);
 });
+
+it.each(["body", "cell"])("measures right, center and decimal fields across runs in the %s", async where => {
+  const props = '<w:tabs><w:tab w:val="right" w:pos="1440"/><w:tab w:val="center" w:pos="2880"/>' +
+    '<w:tab w:val="decimal" w:pos="4320"/></w:tabs><w:ind w:left="240" w:firstLine="120"/>';
+  const font = '<w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>';
+  const p = paragraph("AB" + tabToken + "C</w:t></w:r><w:r>" + font +
+    "<w:t>D" + tabToken + "EF" + tabToken + "123.45</w:t><w:br/><w:t>G" + tabToken + "HI", 0, 0, props)
+    .replace("<w:r>", "<w:r>" + font);
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const result = await convert(body);
+  const widths = (xml: string) => Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]));
+  // The 6pt Courier characters anchor the end of CD, the middle of EF and the point after 123.
+  expect(widths(result.xml)).toEqual([3000, 6600, 4800, 4200]);
+  const kinds = (xml: string) => Array.from(xml.matchAll(/<hp:tab\b[^>]*\btype="(\d+)"/g), m => Number(m[1]));
+  expect(kinds(result.xml)).toEqual([2, 3, 4, 2]);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(result.canvasDocument);
+  const word = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+  expect(word).toContain(props.split("<w:ind")[0]);
+  expect(word.match(/<w:tab\/>/g)).toHaveLength(4);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  const xml = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(widths(xml)).toEqual(widths(result.xml));
+  expect(kinds(xml)).toEqual(kinds(result.xml));
+});
+
+it("keeps skipped non-left stops and realigns decimal fields after a Word edit", async () => {
+  const props = '<w:tabs><w:tab w:val="right" w:pos="240"/><w:tab w:val="decimal" w:pos="1600"/></w:tabs>';
+  const p = paragraph("ABCD" + tabToken + "0123", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr><w:rFonts w:ascii="Courier"/><w:sz w:val="20"/></w:rPr>');
+  const result = await convert(p);
+  expect(result.xml).toContain('<hp:tab width="3200"');
+  const zip = await new DocxCanvasRenderer().buildZip(result.canvasDocument);
+  const xml = await zip.file("word/document.xml")!.async("string");
+  expect(xml).toContain(props);
+  zip.file("word/document.xml", xml.replace("0123", "1.23"));
+  const via = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(section).toContain('<hp:tab width="5000"');
+});

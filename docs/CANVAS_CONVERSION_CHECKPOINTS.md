@@ -2673,3 +2673,19 @@ Mac Word에서 원본 36종과 재출력을 비교했다. 빈 줄 하나를 추�
 | 실제 앱 화면과 대표 프레임 | 미측정 | 미측정 | 화면 잠금 및 원본 부재. 한 칸 폭은 추정치 | NOT_VERIFIED / ASSET_MISSING |
 
 - 기존 Word 940건과 합성 Figma 13종 및 문서 쪽 경계 대조에서 회귀 없음. ZIP 6,658개와 XML 57,500개 검사. 관련 925건과 전체 1,607건 통과, 기존 실패 10건과 건너뜀 2건 유지. 엔진·웹 빌드와 타입 검사 통과.
+
+## 2026-12-13 · 본문과 표의 오른쪽·가운데·소수점 정렬 탭
+
+기준 `7630b78`. 사용자 지정 눈금에 왼쪽 이외의 정렬이 하나라도 있으면 문단 전체의 탭이 공백으로 남았다. 뒤쪽 문구의 시작점뿐 아니라 줄바꿈과 쪽 수도 바뀌었다.
+
+- `wordTabStops`와 `leftTabStops`에서 문단과 스타일의 정렬별 눈금을 합친다. `fieldOffset`이 탭 뒤 여러 글자 구간을 다음 탭이나 개행까지 측정하고 `measureLeftTabs`가 오른쪽 끝, 가운데 또는 소수점에 맞춰 간격을 정한다.
+- `CanvasTextRun.wordTabFormats`와 `paragraphIndentXml`로 건너뛴 눈금까지 DOCX에 남긴다. `inlineTabXml`에 HWPX 간격과 종류를 함께 기록한다. [공개 구현의 인라인 탭 조사](https://github.com/edwardkim/rhwp/blob/main/mydocs/troubleshootings/tab_tac_overlap_142_159.md)와 [읽기 코드](https://github.com/edwardkim/rhwp/blob/main/src/parser/hwpx/section.rs)를 참고했다.
+- `word-flow-spacing.test.ts`의 3건이 수정 전 실패했다. 중간 단계에서 HWPX 정렬이 왼쪽으로 남던 2건도 확인하고 수정했다. 점을 소수점으로 사용하고, 뒤 문구가 가용 간격보다 길면 편집 가능한 탭을 유지하기 위해 최소 0.01pt 간격을 둔다.
+
+| 검사 | 이전 | 이후 | 방법 | 판정 |
+|---|---|---|---|---|
+| 본문·셀 280건 | 200건에서 탭 448개 중 400개 소실 | 448개 모두 유지, 기준점 오차 0pt | 혼합 눈금, 들여쓰기, 개행, 일반 공백 40건 대조. ZIP 1,120개 및 XML 7,560개 | VERIFIED |
+| 같은 위치의 왼쪽 탭과 비교한 96쌍 | 다음 문구 Y 차이 16쌍 최대 20pt. 쪽 수 차이 8쌍 | 차이 0쌍 | 117pt 폭에서 직접·경유 각 108쪽에서 기준 116쪽과 일치. ZIP 768개와 XML 5,184개 | VERIFIED |
+| 실제 Word와 한컴뷰어, 대표 Figma | 미측정 | 미측정 | 화면 잠금 및 원본 부재 | NOT_VERIFIED / ASSET_MISSING |
+
+- 기존 Word 940건과 합성 Figma 13종의 출력 유지. ZIP 6,658개와 XML 57,500개 검사. 관련 시험 928건과 격리 전체 1,610건 통과. 기존 실패 10건과 건너뜀 2건 유지. 엔진·웹 빌드와 타입 검사 통과.

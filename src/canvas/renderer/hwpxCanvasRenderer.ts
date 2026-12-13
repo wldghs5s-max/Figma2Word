@@ -30,6 +30,14 @@ import { renderPageRuns, textFontSize } from "./inlineParagraphs.js";
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
 
+function inlineTabXml(run: CanvasTextRun, widthPt: number) {
+  // hp:tab stores the gap to the following text, not the ruler coordinate.
+  const index = run.tabStopPt !== undefined ? run.wordTabStopsPt?.indexOf(run.tabStopPt) : undefined;
+  const format = index !== undefined && index >= 0 ? run.wordTabFormats?.[index] : undefined;
+  const type = { left: 1, right: 2, center: 3, decimal: 4 }[format?.alignment ?? "left"];
+  return `<hp:tab width="${ptToHwpu(widthPt)}" leader="0" type="${type}"/>`;
+}
+
 /** A blank paragraph has just one mark, so its percentage line height is
  * known without guessing the metrics or wraps of any text. */
 function cellLineHeight(cell: CanvasTableCell, index: number) {
@@ -1993,7 +2001,7 @@ ${paraPrEntries}
         if (pic) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}">${pic}</hp:run>`);
       }
       if (run.listTabWidthPt && run.text.endsWith(" ")) {
-        const tab = `<hp:tab width="${ptToHwpu(run.listTabWidthPt)}" leader="0" type="1"/>`;
+        const tab = inlineTabXml(run, run.listTabWidthPt);
         lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}"><hp:t>${escapeXml(run.text.slice(0, -1))}${tab}</hp:t></hp:run>`);
         continue;
       }

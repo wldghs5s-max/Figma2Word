@@ -212,6 +212,10 @@ export interface CanvasStyle {
   shadow?: CanvasShadow;
 }
 
+export interface CanvasTabFormat {
+  alignment: "left" | "right" | "center" | "decimal";
+}
+
 export interface CanvasTextRun {
   text: string;
   /** Zero-length formatting for the empty line after a terminal Word break. */
@@ -220,12 +224,14 @@ export interface CanvasTextRun {
   shapeParagraphEnd?: CanvasCellParagraph & { wordWrap?: boolean };
   /** A trailing space represents a measured Word tab, including list labels. */
   listTabWidthPt?: number;
-  /** Explicit left tab position relative to the start of following lines, in points. */
+  /** Explicit tab position relative to the start of following lines, in points. */
   tabStopPt?: number;
   /** Distance from Word's default tab ruler to the following line's start. */
   wordTabLeftPt?: number;
   /** Custom stops relative to the following line, including those skipped by the current text. */
   wordTabStopsPt?: readonly number[];
+  /** Same order as wordTabStopsPt. Omitted for a plain left-aligned ruler. */
+  wordTabFormats?: readonly CanvasTabFormat[];
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'

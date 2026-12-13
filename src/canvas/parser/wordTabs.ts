@@ -1,4 +1,4 @@
-import type { CanvasTextRun } from "../types.js";
+import type { CanvasTabFormat, CanvasTextRun } from "../types.js";
 import type { WordIndent } from "./wordIndent.js";
 import { wordLayoutProjection } from "../utils/scriptFonts.js";
 import { wordRunSlicer, wordTextLines, wordTextWidth } from "./wordTextLayout.js";
@@ -7,7 +7,7 @@ import { parseXmlAttributes } from "./wordXml.js";
 /** Word inherits individual stops by position. Keep clears until all style levels are known. */
 export interface WordTabStop {
   twips: number;
-  kind: "left" | "clear" | "other";
+  kind: CanvasTabFormat["alignment"] | "clear" | "other";
 }
 
 export function wordTabStops(pPr: string): WordTabStop[] | undefined {
@@ -15,8 +15,9 @@ export function wordTabStops(pPr: string): WordTabStop[] | undefined {
   return tabs?.match(/<w:tab\b[^>]*>/g)?.map(tag => {
     const attrs = parseXmlAttributes(tag);
     const val = attrs["w:val"], leader = attrs["w:leader"];
-    const left = val === "left" && (!leader || leader === "none");
-    return { twips: Number(attrs["w:pos"]), kind: val === "clear" ? "clear" : left ? "left" : "other" };
+    const known = val === "left" || val === "right" || val === "center" || val === "decimal";
+    const kind = val === "clear" ? "clear" : known && (!leader || leader === "none") ? val : "other";
+    return { twips: Number(attrs["w:pos"]), kind };
   });
 }
 
@@ -28,6 +29,7 @@ export function mergeTabStops(...levels: (WordTabStop[] | undefined)[]) {
 
 interface LeftTabStops {
   positions: number[];
+  formats?: CanvasTabFormat[];
   firstLinePt: number;
   leftPt: number;
   intervalPt?: number;
@@ -47,14 +49,39 @@ export function leftTabStops(style: WordIndent & {
 }): LeftTabStops | undefined {
   const left = style.leftTwips ?? 0, first = style.firstLineTwips ?? 0;
   if (left < 0 || first < 0 || style.numId || (style.align && style.align !== "left")) return;
-  const stops = style.tabStops?.filter(s => s.kind !== "clear") ?? [];
-  if (stops.some(s => s.kind !== "left" || !Number.isSafeInteger(s.twips) || s.twips <= 0)) return;
+  const positions: number[] = [], formats: CanvasTabFormat[] = [];
   // A body box already includes the left indent in its page coordinate.
   // A cell keeps it on the paragraph. Measure relative to the same origin.
-  const positions = stops.filter(s => s.twips > left).map(s => (s.twips - left) / 20);
-  if (positions.length || style.defaultTabPt) {
-    return { positions, firstLinePt: first / 20, leftPt: left / 20, intervalPt: style.defaultTabPt };
+  for (const { kind, twips } of style.tabStops ?? []) {
+    if (kind === "clear") continue;
+    if (kind === "other" || !Number.isSafeInteger(twips) || twips <= 0) return;
+    if (twips <= left) continue;
+    positions.push((twips - left) / 20);
+    formats.push({ alignment: kind });
   }
+  if (positions.length || style.defaultTabPt) {
+    const custom = formats.some(f => f.alignment !== "left");
+    return { positions, formats: custom ? formats : undefined,
+      firstLinePt: first / 20, leftPt: left / 20, intervalPt: style.defaultTabPt };
+  }
+}
+
+/** Measure just the field following this token, across Word run boundaries.
+ * A decimal field without a point aligns at its right edge. */
+function fieldOffset(runs: CanvasTextRun[], tabs: Set<number>, start: number, format?: CanvasTabFormat) {
+  if (!format || format.alignment === "left") return 0;
+  const boundary = format.alignment === "decimal" ? /[\r\n.]/ : /[\r\n]/;
+  let width = 0;
+  for (let i = start; i < runs.length && !tabs.has(i); i++) {
+    const run = runs[i];
+    const end = run.text.search(boundary);
+    if (end >= 0) {
+      width += wordTextWidth([{ ...run, text: run.text.slice(0, end) }]);
+      break;
+    }
+    width += wordTextWidth([run]);
+  }
+  return format.alignment === "center" ? width / 2 : width;
 }
 
 /** Only actual w:tab tokens advance to a stop. Literal spaces stay measurable text. */
@@ -86,7 +113,8 @@ export function measureLeftTabs(
           from = index;
         }
       }
-      const explicit = stops.positions.find(pt => pt > cursor + 1e-6);
+      const stopIndex = stops.positions.findIndex(pt => pt > cursor + 1e-6);
+      const explicit = stops.positions[stopIndex];
       let next = explicit;
       if (next === undefined && stops.intervalPt) {
         // Default stops are multiples from the margin, not from the last
@@ -101,6 +129,13 @@ export function measureLeftTabs(
         run.tabStopPt = explicit;
         if (stops.intervalPt && stops.leftPt) run.wordTabLeftPt = stops.leftPt;
         if (stops.positions.length) run.wordTabStopsPt = stops.positions;
+        if (stops.formats) {
+          run.wordTabFormats = stops.formats;
+          // Preserve an editable tab even if its label outgrows the gap.
+          // One HWP unit is the smallest positive advance in the output.
+          const offset = fieldOffset(runs, tabs, index + 1, stops.formats[stopIndex]);
+          if (offset) next = Math.max(cursor + 0.01, next - offset);
+        }
         run.listTabWidthPt = next - cursor;
         cursor = next;
         continue;
