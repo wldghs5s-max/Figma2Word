@@ -7,11 +7,12 @@ import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 
-async function convert(body: string, styles = "", numbering = "") {
+async function convert(body: string, styles = "", numbering = "", settings = "") {
   const section = '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr>';
   const zip = new JSZip().file("word/document.xml", "<w:document><w:body>" + body + section + "</w:body></w:document>")
     .file("word/styles.xml", "<w:styles>" + styles + "</w:styles>");
   if (numbering) zip.file("word/numbering.xml", numbering);
+  if (settings) zip.file("word/settings.xml", "<w:settings>" + settings + "</w:settings>");
   const result = await new CanvasPipeline().convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
   const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
   return { canvasDocument: result.canvasDocument, pages: result.canvasDocument.pages, xml: await pkg.file("Contents/section0.xml")!.async("string") };
@@ -569,6 +570,36 @@ it("recognizes a left tab after a label in merged and separate Word runs", async
 const leftStops = '<w:tabs><w:tab w:val="left" w:pos="2880"/><w:tab w:pos="1440" w:val="left"/></w:tabs>';
 const tabFont = '<w:rFonts w:ascii="Arial" w:eastAsia="맑은 고딕"/>';
 const tabToken = "</w:t><w:tab/><w:t>";
+
+it.each(["body", "table"])("uses the document tab interval after an exact hit and adjacent tabs in the %s", async where => {
+  const p = paragraph("가나다라" + tabToken + tabToken + "끝", 0, 0)
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const { xml, canvasDocument } = await convert(body, "", "", '<w:defaultTabStop w:val="960"/>');
+  expect(xml.match(/<hp:tab width="4800"/g)).toHaveLength(2);
+  const bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+  const doc = await JSZip.loadAsync(bytes);
+  expect(await doc.file("word/settings.xml")!.async("string")).toContain('<w:defaultTabStop w:val="960"/>');
+  expect((await doc.file("word/document.xml")!.async("string")).match(/<w:tab\/>/g)).toHaveLength(2);
+  const via = await new CanvasPipeline().convertDocxToHwpx(bytes);
+  const section = await (await JSZip.loadAsync(via.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(section.match(/<hp:tab width="4800"/g)).toHaveLength(2);
+});
+
+it("uses a custom stop first and resumes the document grid after it", async () => {
+  const props = '<w:tabs><w:tab w:val="left" w:pos="1060"/></w:tabs><w:ind w:left="160" w:firstLine="80"/>';
+  const p = paragraph("가" + tabToken + "나" + tabToken + "다", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const { xml } = await convert(p, "", "", '<w:defaultTabStop w:val="720"/>');
+  expect(Array.from(xml.matchAll(/<hp:tab width="(\d+)"/g), m => Number(m[1]))).toEqual([2900, 700]);
+});
+
+it.each(["0", "-1", "NaN"])("does not infer a tab grid from an invalid interval of %s", async interval => {
+  const { xml } = await convert(paragraph("A" + tabToken + "B"), "", "", '<w:defaultTabStop w:val="' + interval + '"/>');
+  expect(xml).not.toContain("<hp:tab ");
+  expect(xml).toContain("A    B");
+});
 
 it.each(["body", "cell"])("retains editable left stops and measured gaps in a Word %s", async where => {
   const prefix = '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>';

@@ -28,17 +28,29 @@ export function mergeTabStops(...levels: (WordTabStop[] | undefined)[]) {
 interface LeftTabStops {
   positions: number[];
   firstLinePt: number;
+  leftPt: number;
+  intervalPt?: number;
 }
 
-export function leftTabStops(style: WordIndent & { tabStops?: WordTabStop[]; align?: string; numId?: string }) {
+export function defaultTabStopPt(settings: string) {
+  const tag = settings.match(/<w:defaultTabStop\b[^>]*>/)?.[0];
+  if (!tag) return;
+  const twips = Number(parseXmlAttributes(tag)["w:val"]);
+  if (Number.isSafeInteger(twips) && twips > 0) return twips / 20;
+}
+
+export function leftTabStops(style: WordIndent & {
+  tabStops?: WordTabStop[]; defaultTabPt?: number; align?: string; numId?: string;
+}): LeftTabStops | undefined {
   const left = style.leftTwips ?? 0, first = style.firstLineTwips ?? 0;
   if (left < 0 || first < 0 || style.numId || (style.align && style.align !== "left")) return;
-  const stops = style.tabStops?.filter(s => s.kind !== "clear");
-  if (stops?.length && stops.every(s => s.kind === "left" && Number.isSafeInteger(s.twips) && s.twips > 0)) {
-    // A body box already includes the left indent in its page coordinate.
-    // A cell keeps it on the paragraph. Measure relative to the same origin.
-    const positions = stops.filter(s => s.twips > left).map(s => (s.twips - left) / 20);
-    if (positions.length) return { positions, firstLinePt: first / 20 };
+  const stops = style.tabStops?.filter(s => s.kind !== "clear") ?? [];
+  if (stops.some(s => s.kind !== "left" || !Number.isSafeInteger(s.twips) || s.twips <= 0)) return;
+  // A body box already includes the left indent in its page coordinate.
+  // A cell keeps it on the paragraph. Measure relative to the same origin.
+  const positions = stops.filter(s => s.twips > left).map(s => (s.twips - left) / 20);
+  if (positions.length || style.defaultTabPt) {
+    return { positions, firstLinePt: first / 20, leftPt: left / 20, intervalPt: style.defaultTabPt };
   }
 }
 
@@ -61,7 +73,13 @@ export function measureLeftTabs(
         const last = wordTextLines(prefix, width, firstWidth, splitHangul).at(-1)!;
         cursor = (last.start ? 0 : stops.firstLinePt) + wordTextWidth(wordRunSlicer(prefix)(last.start, last.end));
       }
-      const next = stops.positions.find(pt => pt > cursor + 1e-6);
+      let next = stops.positions.find(pt => pt > cursor + 1e-6);
+      if (next === undefined && stops.intervalPt) {
+        // Default stops are multiples from the margin, not from the last
+        // custom stop. An exact hit advances to the following multiple.
+        const multiple = Math.floor((cursor + stops.leftPt + 1e-6) / stops.intervalPt) + 1;
+        next = multiple * stops.intervalPt - stops.leftPt;
+      }
       if (next !== undefined) {
         run.text = " ";
         run.tabStopPt = next;

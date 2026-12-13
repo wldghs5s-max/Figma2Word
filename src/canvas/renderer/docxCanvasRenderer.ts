@@ -582,7 +582,7 @@ export class DocxCanvasRenderer {
 
     // 7. Settings must describe the chosen layout, including after a fallback.
     const body = doc.pages.length === 1 ? wordBodyXml(doc.pages[0], imageRelMap) : undefined;
-    zip.file("word/settings.xml", this.buildSettingsXml(body?.compatibilityMode));
+    zip.file("word/settings.xml", this.buildSettingsXml(body?.compatibilityMode, doc.wordDefaultTabPt));
     zip.file("word/document.xml", this.buildDocumentXml(doc, imageRelMap, body));
 
     return zip;
@@ -698,13 +698,14 @@ export class DocxCanvasRenderer {
 </w:styles>`.trim();
   }
 
-  private buildSettingsXml(mode?: number): string {
+  private buildSettingsXml(mode?: number, defaultTabPt = 36): string {
+    const tab = ptToTwip(defaultTabPt);
     const compat = mode && Number.isSafeInteger(mode) && mode > 0
       ? `<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="${mode}"/></w:compat>`
       : "";
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:defaultTabStop w:val="720"/>${compat}
+  <w:defaultTabStop w:val="${Number.isSafeInteger(tab) && tab > 0 ? tab : 720}"/>${compat}
 </w:settings>`.trim();
   }
 

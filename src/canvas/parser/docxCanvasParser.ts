@@ -36,7 +36,7 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
-import { leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
+import { defaultTabStopPt, leftTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   clearHangulFit, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
@@ -129,6 +129,7 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
 
 interface PartialParagraphStyle extends WordIndent, WordFonts {
   tabStops?: WordTabStop[];
+  defaultTabPt?: number;
   vanish?: boolean;
   kerningMinPt?: number;
   letterSpacingPt?: number;
@@ -1377,6 +1378,8 @@ export class DocxCanvasParser {
     const styleSheet = parseStylesXml(currentWordProperties(stylesXml ?? ""),
       new WordThemeColors(themeXml ?? "", settings ?? ""),
       new WordThemeFonts(themeXml ?? "", settings ?? "", defaultLanguages.eastAsia));
+    const wordDefaultTabPt = defaultTabStopPt(settings ?? "");
+    if (wordDefaultTabPt) styleSheet.defaults.defaultTabPt = wordDefaultTabPt;
     const numberingXml = await zip.file(numberingPart)?.async("string") ?? "";
     const numbering = new WordNumbering(numberingXml);
     // Diagnostic Scope Checks (F-14):
@@ -1638,7 +1641,7 @@ export class DocxCanvasParser {
             fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
           if (!pending) kept = undefined;
           let indent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
-          const tabTokens = pending && pStyle.tabStops ? new Set<CanvasTextRun>() : undefined;
+          const tabTokens = pending && pStr.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
               element.bounds.y += flowCursorY + before;
@@ -1900,6 +1903,7 @@ export class DocxCanvasParser {
     return {
       title: "Extracted Canvas Document",
       defaultLanguages,
+      wordDefaultTabPt,
       pageSize: {
         name:
           (Math.abs(docWidthPt - 595.28) < 2 && Math.abs(docHeightPt - 841.89) < 2) ||
@@ -2435,7 +2439,7 @@ export class DocxCanvasParser {
     tabTokens?: Set<CanvasTextRun>
   ): CanvasTextRun[] {
     if (!xml.includes("<w:drawing") && !tabTokens) return this.extractRunsFromParagraphXml(xml, style, sheet, width);
-    if (style.tabStops) tabTokens ??= new Set();
+    if (xml.includes("<w:tab")) tabTokens ??= new Set();
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
     for (const part of paragraphParts(xml, style, sheet)) {
@@ -2470,7 +2474,7 @@ export class DocxCanvasParser {
     const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
     const runs = Array.from(pXml.matchAll(rRegex)).map((m) => m[0]);
     const tabSpaces = "    ";
-    const stops = paragraphStyle.tabStops && leftTabStops(paragraphStyle);
+    const stops = pXml.includes("<w:tab") ? leftTabStops(paragraphStyle) : undefined;
     const tabs = stops && new Set<number>();
     let firstTab: { run: number; offset: number } | undefined;
 
@@ -2616,7 +2620,7 @@ export class DocxCanvasParser {
       const fits = inline && fitsInlineLines(block.xml, style);
       const splitLines = fits && hasManualLines(block.xml);
       let indent = fits ? wordIndent(style, label, width) : undefined;
-      const tabTokens = fits && style.tabStops ? new Set<CanvasTextRun>() : undefined;
+      const tabTokens = fits && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
