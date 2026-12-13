@@ -366,8 +366,10 @@ export interface CanvasPadding {
   left?: number;
 }
 
+/** Fractions of the source image, measured inward from each edge.
+ * Negative values extend the viewport beyond that edge. */
 export interface CanvasImageCrop {
-  top: number; // 0.0 ~ 1.0 normalized crop fraction
+  top: number;
   bottom: number;
   left: number;
   right: number;

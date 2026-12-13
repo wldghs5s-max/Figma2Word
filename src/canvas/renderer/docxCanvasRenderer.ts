@@ -14,6 +14,7 @@ import {
   CanvasDocument,
   CanvasPage,
   CanvasElement,
+  CanvasImageCrop,
   CanvasTextRun,
   CanvasTableCell,
   CanvasCellParagraph,
@@ -43,11 +44,29 @@ function pageShapeIds(page: number, firstSpare: number) {
   };
 }
 
+/** Word stores the amount removed at each edge. Round opposing edges
+ * together so that a narrow visible strip survives even in 16.16 VML. */
+function wordCropUnits(crop: CanvasImageCrop, units: 65536 | 100000) {
+  const amount = (n: number) => Math.max(-2147483648, Math.min(units - 1, Math.round(n * units)));
+  const axis = (a: number, b: number) => {
+    let start = amount(a), end = amount(b);
+    if (start + end >= units) {
+      // Relax the edge that rounded farther into the image.
+      if (start - a * units > end - b * units) start = units - 1 - end;
+      else end = units - 1 - start;
+    }
+    return [start, end];
+  };
+  const [left, right] = axis(crop.left, crop.right);
+  const [top, bottom] = axis(crop.top, crop.bottom);
+  return { left, right, top, bottom };
+}
+
 function inlinePictureXml(picture: NonNullable<CanvasTextRun["inlinePicture"]>, relation: string, id: number): string {
   const cx = Math.max(1, Math.round(picture.widthPt * 12700));
   const cy = Math.max(1, Math.round(picture.heightPt * 12700));
-  const crop = picture.crop;
-  const srcRect = crop ? `<a:srcRect l="${Math.round(crop.left * 100000)}" t="${Math.round(crop.top * 100000)}" r="${Math.round(crop.right * 100000)}" b="${Math.round(crop.bottom * 100000)}"/>` : "";
+  const crop = picture.crop && wordCropUnits(picture.crop, 100000);
+  const srcRect = crop ? `<a:srcRect l="${crop.left}" t="${crop.top}" r="${crop.right}" b="${crop.bottom}"/>` : "";
   return `<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">
     <wp:extent cx="${cx}" cy="${cy}"/><wp:docPr id="${id}" name="Picture ${id}"/>
     <a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
@@ -1370,40 +1389,21 @@ export class DocxCanvasRenderer {
         }
       }
 
-      if (elem.imageCrop) {
-        const baseCrop = elem.imageCrop;
-        const spanX = 1 - Math.max(0, Math.min(0.95, (baseCrop.left || 0) + (baseCrop.right || 0)));
-        const spanY = 1 - Math.max(0, Math.min(0.95, (baseCrop.top || 0) + (baseCrop.bottom || 0)));
-        const totalTop = (baseCrop.top || 0) + spanY * clipCropTop;
-        const totalBottom = (baseCrop.bottom || 0) + spanY * clipCropBottom;
-        const totalLeft = (baseCrop.left || 0) + spanX * clipCropLeft;
-        const totalRight = (baseCrop.right || 0) + spanX * clipCropRight;
-
-        const ct = Math.round(Math.max(0, Math.min(0.95, totalTop)) * 65536);
-        const cb = Math.round(Math.max(0, Math.min(0.95, totalBottom)) * 65536);
-        const cl = Math.round(Math.max(0, Math.min(0.95, totalLeft)) * 65536);
-        const cr = Math.round(Math.max(0, Math.min(0.95, totalRight)) * 65536);
+      if (elem.imageCrop || clipCropTop || clipCropBottom || clipCropLeft || clipCropRight) {
+        const base = elem.imageCrop ?? { top: 0, bottom: 0, left: 0, right: 0 };
+        const spanX = 1 - base.left - base.right;
+        const spanY = 1 - base.top - base.bottom;
+        const crop = wordCropUnits({
+          top: base.top + spanY * clipCropTop,
+          bottom: base.bottom + spanY * clipCropBottom,
+          left: base.left + spanX * clipCropLeft,
+          right: base.right + spanX * clipCropRight,
+        }, 65536);
         const parts: string[] = [];
-        if (ct > 0) parts.push(`croptop="${ct}f"`);
-        if (cb > 0) parts.push(`cropbottom="${cb}f"`);
-        if (cl > 0) parts.push(`cropleft="${cl}f"`);
-        if (cr > 0) parts.push(`cropright="${cr}f"`);
-        if (parts.length > 0) {
-          cropAttr = " " + parts.join(" ");
+        for (const side of ["top", "bottom", "left", "right"] as const) {
+          if (crop[side]) parts.push(`crop${side}="${crop[side]}f"`);
         }
-      } else if (clipCropTop > 0 || clipCropBottom > 0 || clipCropLeft > 0 || clipCropRight > 0) {
-        const ct = Math.round(clipCropTop * 65536);
-        const cb = Math.round(clipCropBottom * 65536);
-        const cl = Math.round(clipCropLeft * 65536);
-        const cr = Math.round(clipCropRight * 65536);
-        const parts: string[] = [];
-        if (ct > 0) parts.push(`croptop="${ct}f"`);
-        if (cb > 0) parts.push(`cropbottom="${cb}f"`);
-        if (cl > 0) parts.push(`cropleft="${cl}f"`);
-        if (cr > 0) parts.push(`cropright="${cr}f"`);
-        if (parts.length > 0) {
-          cropAttr = " " + parts.join(" ");
-        }
+        if (parts.length) cropAttr = " " + parts.join(" ");
       } else if (elem.imageScaleMode === "FIT" && imgW > 0 && imgH > 0 && width > 0 && height > 0) {
         const arImg = imgW / imgH;
         const arBox = width / height;

@@ -80,7 +80,7 @@ function vmlPicture(shape: string) {
 /** DrawingML normally counts thousandths of a percent, VML uses a
  * fraction or 16.16 fixed point. An explicit percent sign overrides either
  * convention. Ignore a malformed edge without poisoning the other three. */
-function wordImageCrop(attrs: Record<string, string>, format: "drawing" | "vml") {
+function wordImageCrop(attrs: Record<string, string>, format: "drawing" | "vml", tiled = false) {
   const fraction = (edge: "top" | "bottom" | "left" | "right") => {
     const value = attrs[format === "vml" ? "crop" + edge : edge[0]]?.trim();
     if (!value) return 0;
@@ -90,7 +90,10 @@ function wordImageCrop(attrs: Record<string, string>, format: "drawing" | "vml")
     if (unit === "f" && format !== "vml") return 0;
     const divisor = unit === "%" ? 100 : unit === "f" ? 65536 : format === "drawing" ? 100000 : 1;
     const n = Number(parsed[1]) / divisor;
-    return Number.isFinite(n) ? Math.max(0, Math.min(0.95, n)) : 0;
+    if (!Number.isFinite(n)) return 0;
+    // A negative edge extends the viewport for a non-tiled picture.
+    // Round only when writing each target's integer coordinate system.
+    return tiled ? Math.max(0, n) : n;
   };
   const top = fraction("top"), bottom = fraction("bottom"), left = fraction("left"), right = fraction("right");
   return top || bottom || left || right ? { top, bottom, left, right } : undefined;
@@ -3352,7 +3355,7 @@ export class DocxCanvasParser {
       }
 
       const source = dXml.match(/<a:srcRect\b[^>]*>/)?.[0];
-      const imageCrop = source ? wordImageCrop(parseXmlAttributes(source), "drawing") : undefined;
+      const imageCrop = source ? wordImageCrop(parseXmlAttributes(source), "drawing", /<a:tile\b/.test(dXml)) : undefined;
 
       let xPt = page.margin.left;
       let yPt = cursorY;

@@ -1227,21 +1227,12 @@ ${paraPrEntries}
         let clipTop = 0;
         let clipBottom = dimH;
 
-        if (
-          elem.imageCrop &&
-          (elem.imageCrop.top > 0 ||
-            elem.imageCrop.bottom > 0 ||
-            elem.imageCrop.left > 0 ||
-            elem.imageCrop.right > 0)
-        ) {
-          const cLeft = Math.max(0, Math.min(0.95, elem.imageCrop.left));
-          const cRight = Math.max(0, Math.min(0.95, elem.imageCrop.right));
-          const cTop = Math.max(0, Math.min(0.95, elem.imageCrop.top));
-          const cBottom = Math.max(0, Math.min(0.95, elem.imageCrop.bottom));
-          clipLeft = Math.round(dimW * cLeft);
-          clipRight = Math.round(dimW * (1 - cRight));
-          clipTop = Math.round(dimH * cTop);
-          clipBottom = Math.round(dimH * (1 - cBottom));
+        const crop = elem.imageCrop;
+        if (crop && (crop.top || crop.bottom || crop.left || crop.right)) {
+          clipLeft = Math.round(dimW * crop.left);
+          clipRight = Math.round(dimW * (1 - crop.right));
+          clipTop = Math.round(dimH * crop.top);
+          clipBottom = Math.round(dimH * (1 - crop.bottom));
         } else if (elem.imageScaleMode === "FIT" && imgW > 0 && imgH > 0) {
           const arImg = imgW / imgH;
           const arBox = wHwpu / hHwpu;
@@ -1951,6 +1942,14 @@ ${paraPrEntries}
     strokeWidth?: string;
     strokeStyle?: string;
   }): string {
+    // imgClip uses signed source coordinates. A nonempty crop can round
+    // to one point, especially for small icons. Keep at least one unit.
+    const interval = (start: number, end: number, size: number) => {
+      const lo = Math.max(-2147483648, Math.min(start, size - 1));
+      return [lo, Math.min(2147483647, Math.max(end, lo + 1))];
+    };
+    const [left, right] = interval(p.clipLeft, p.clipRight, p.dimW);
+    const [top, bottom] = interval(p.clipTop, p.clipBottom, p.dimH);
     const transform = shapeRotation(p);
     const safeStrokeColor = cleanHex(p.strokeColorHex, "000000");
     const safeStrokeWidth = /^\d+$/.test(String(p.strokeWidth).trim()) ? String(p.strokeWidth).trim() : "0";
@@ -1975,7 +1974,7 @@ ${paraPrEntries}
     <hc:pt2 x="${p.w}" y="${p.h}"/>
     <hc:pt3 x="0" y="${p.h}"/>
   </hp:imgRect>
-  <hp:imgClip left="${p.clipLeft}" right="${p.clipRight}" top="${p.clipTop}" bottom="${p.clipBottom}"/>
+  <hp:imgClip left="${left}" right="${right}" top="${top}" bottom="${bottom}"/>
   <hp:inMargin left="0" right="0" top="0" bottom="0"/>
   <hp:imgDim dimwidth="${p.dimW}" dimheight="${p.dimH}"/>
   <hc:img binaryItemIDRef="${p.binId}" bright="0" contrast="0" effect="REAL_PIC" alpha="0"/>

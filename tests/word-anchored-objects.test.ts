@@ -312,3 +312,53 @@ it.each([".5%", "bad", "42oops"])("keeps other crop edges finite with left=%s", 
     expect(await output.file("Contents/section0.xml")!.async("string")).not.toMatch(/NaN|Infinity/);
   }
 });
+
+it.each(["anchor", "inline", "vml", "cell"])("preserves signed and narrow crop windows on %s pictures", async kind => {
+  const dml = croppedDrawing('l="-12.5%" t="96.875%" r="25000" b="-25000"');
+  const attrs = 'cropleft="-8192f" croptop=".96875" cropright="25%" cropbottom="-.25"';
+  const image = kind === "anchor" ? dml : kind === "inline" ? asInline(dml) :
+    (kind === "vml" ? vml : inlineVmlImage).replace("r:id=", attrs + " r:id=");
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", image)) {
+    const page = canvasDocument.pages[0].elements;
+    const cell = page.find(e => e.tableData)!.tableData!.cells[0][0];
+    const crop = page.find(e => e.imageRef)?.imageCrop ?? cell.textRuns.find(r => r.inlinePicture)?.inlinePicture?.crop;
+    expect(crop).toEqual({ left: -.125, top: .96875, right: .25, bottom: -.25 });
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    const xml = await output.file("Contents/section0.xml")!.async("string");
+    expect(xml).toContain('<hp:imgClip left="-9" right="56" top="73" bottom="94"/>');
+  }
+});
+
+it.each(["anchor", "inline"])("retains at least one unit when a tiny %s crop rounds closed", async kind => {
+  const dml = croppedDrawing('l="99.9999%" t="49.9999%" b="50%"');
+  for (const { canvasDocument, hwpxBuffer } of await paths("body", kind === "anchor" ? dml : asInline(dml))) {
+    const page = canvasDocument.pages[0].elements;
+    const cell = page.find(e => e.tableData)!.tableData!.cells[0][0];
+    const crop = page.find(e => e.imageRef)?.imageCrop ?? cell.textRuns.find(r => r.inlinePicture)?.inlinePicture?.crop;
+    expect(crop!.left).toBeGreaterThan(.9999);
+    expect(crop!.left).toBeLessThan(1);
+    expect(crop!.top + crop!.bottom).toBeLessThan(1);
+    const output = await JSZip.loadAsync(hwpxBuffer!);
+    const xml = await output.file("Contents/section0.xml")!.async("string");
+    const clip = xml.match(/<hp:imgClip left="(-?\d+)" right="(-?\d+)" top="(-?\d+)" bottom="(-?\d+)"/)!;
+    expect(clip.slice(1, 3).map(Number)).toEqual([74, 75]);
+    expect(Number(clip[4]) - Number(clip[3])).toBe(1);
+  }
+});
+
+it("keeps a single negative source edge for a stretched picture and ignores it for a tile", async () => {
+  for (const tiled of [false, true]) {
+    const image = croppedDrawing('l="-12.5%"').replace("<a:stretch/>", tiled ? "<a:tile/>" : "<a:stretch/>");
+    const results = await paths("body", image);
+    if (tiled) {
+      expect(results[0].canvasDocument.pages[0].elements.find(e => e.imageRef)?.imageCrop).toBeUndefined();
+      continue;
+    }
+    for (const { canvasDocument, hwpxBuffer } of results) {
+      expect(canvasDocument.pages[0].elements.find(e => e.imageRef)?.imageCrop?.left).toBe(-.125);
+      const output = await JSZip.loadAsync(hwpxBuffer!);
+      expect(await output.file("Contents/section0.xml")!.async("string"))
+        .toContain('<hp:imgClip left="-9" right="75" top="0" bottom="75"/>');
+    }
+  }
+});
