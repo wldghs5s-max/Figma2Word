@@ -7,6 +7,18 @@ export class CalibriFallback {
   private balance = 0;
   private overflow = false;
 
+  /** The substitute is shared by the whole document. Check only
+   * this paragraph's overflow, independently of the prose count. */
+  static changesWithWidth(runs: CanvasTextRun[], narrow: number, wide: number, indent?: CanvasParagraphIndent) {
+    if (narrow >= wide) return false;
+    const original = new CalibriFallback();
+    original.observe(runs, narrow, indent);
+    if (!original.overflow) return false;
+    const expanded = new CalibriFallback();
+    expanded.observe(runs, wide, indent);
+    return !expanded.overflow;
+  }
+
   get enabled() {
     return !this.overflow && this.balance > 0;
   }

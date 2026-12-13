@@ -6,7 +6,8 @@ import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { tableCaptionSuffix, tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { lineHeightSuffix } from "../geometry/vmlLineHeight.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
-import { wordParagraphTitle, wordShapeParagraphs } from "../utils/wordParagraph.js";
+import { CalibriFallback } from "./calibriFallback.js";
+import { wordParagraphTitle, wordShapeParagraphs, wordContentWidth, wordWidthAllowance, wordWidthSuffix } from "../utils/wordParagraph.js";
 import { autoFitHint, fontSizeHint } from "../utils/wordFontSize.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
 import { inlineParagraphs, renderPageRuns, textFontSize } from "./inlineParagraphs.js";
@@ -1049,7 +1050,7 @@ export class DocxCanvasRenderer {
       // Only a new label or flow paragraph needs the allowance. A VML or
       // DrawingML shape already has its painted width, including any room
       // added on the previous export. Widening it again moves its edges.
-      buffer = Math.max(2, Math.min(8, width * 0.025));
+      buffer = wordWidthAllowance(width);
     }
 
     // Expanding a centered or right-aligned paragraph moves its ruler.
@@ -1788,7 +1789,18 @@ export class DocxCanvasRenderer {
     // Reserve the marker for Word-saved boxes, even if the title survived.
     const savedBox = elem.wordBoxWrap && elem.unfittedWordWrap === undefined;
     const wrap = tableCaptionSuffix(layouts);
-    const rectId = shapeId(elemIdx, heightHint + inset + wrap + header + gridSuffix + (savedBox ? "_flow" : ""));
+    // Keep Word's full box and its alignment anchor. The extra width
+    // must not make a previously overflowing substitute appear to fit.
+    let widthHint = "";
+    if (flowParagraph && !savedBox && wrapStyle === "mso-wrap-style:none" && elem.textRuns?.length) {
+      const content = wordContentWidth(elem, width + restore);
+      const box = Number(shapeW.toFixed(3));
+      const suffix = wordWidthSuffix(content, box);
+      if (suffix && CalibriFallback.changesWithWidth(elem.textRuns, ptToHwpu(content) / 100, ptToHwpu(box) / 100, boxIndent)) {
+        widthHint = suffix;
+      }
+    }
+    const rectId = shapeId(elemIdx, heightHint + widthHint + inset + wrap + header + gridSuffix + (savedBox ? "_flow" : ""));
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"

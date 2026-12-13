@@ -5,7 +5,7 @@ import { captionContinuation, restoreTableGrid, wordTableId } from "../geometry/
 import { readLineHeightHint } from "../geometry/vmlLineHeight.js";
 import { tableEdges } from "../geometry/tableEdges.js";
 import { wordHangulProjection } from "../utils/scriptFonts.js";
-import { wordParagraphTitle, wordShapeParagraphs } from "../utils/wordParagraph.js";
+import { readWordWidthHint, wordParagraphTitle, wordShapeParagraphs } from "../utils/wordParagraph.js";
 import { readWordFontSize, readWordScale } from "../utils/wordFontSize.js";
 import {
   CanvasDocument,
@@ -25,6 +25,7 @@ import {
   CanvasPadding,
   CanvasBounds,
   inlineParagraphId,
+  ptToHwpu,
   twipToPt,
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
@@ -2586,7 +2587,8 @@ export class DocxCanvasParser {
     const savedRect = tag === "rect" && !!attrs["o:spid"];
     const cellAddress = tag === "rect" ? altText?.match(cellIdPattern) : undefined;
     const heightHint = readLineHeightHint(vmlId);
-    const shapeId = heightHint?.shapeId ?? vmlId;
+    const widthHint = readWordWidthHint(heightHint?.shapeId ?? vmlId);
+    const shapeId = widthHint?.shapeId ?? heightHint?.shapeId ?? vmlId;
     const cellShape = cellAddress
       ? shapeId.match(/^s_\d+_\d+(?:_inset(?<inset>\d+))?(?:_wrap(?<wrap>[nhfum0]{2}))?(?:_hdr(?<header>\d+)(?:_grid_(?<grid>.*))?)?$/)?.groups
       : undefined;
@@ -3014,6 +3016,8 @@ export class DocxCanvasParser {
       hwpxFitSingleLine,
       vmlTextBox: hasText ? vmlTextBox : undefined,
       wordBoxWrap,
+      wordLineWidth: wordBoxWrap === "none" && !savedParagraph && widthHint &&
+        ptToHwpu(width) === ptToHwpu(widthHint.lineWidth.boxPt) ? widthHint.lineWidth : undefined,
       unfittedWordWrap,
       singleLine,
       verticalAlign,

@@ -459,6 +459,8 @@ export interface CanvasElement {
   };
   /** A reimported Word paragraph box already has its final width and VML wrapping mode. */
   wordBoxWrap?: "none" | "square";
+  /** Available line width before Word's single-line allowance, for font substitution. */
+  wordLineWidth?: { contentPt: number; boxPt: number };
   /** Paragraph w:wordWrap before Word fits the box. Independent of VML wrapping. */
   unfittedWordWrap?: boolean;
   textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT" | "TRUNCATE";

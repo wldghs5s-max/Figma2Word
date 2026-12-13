@@ -3,7 +3,7 @@ import { writeXmlPart } from "./xmlPart.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
-import { wordShapeParagraphs } from "../utils/wordParagraph.js";
+import { wordShapeParagraphs, wordContentWidth } from "../utils/wordParagraph.js";
 import { expandHangulRatios, hangulFont, resolveEastAsiaFont, scriptFontRuns } from "../utils/scriptFonts.js";
 import {
   CanvasDocument,
@@ -1478,7 +1478,8 @@ ${paraPrEntries}
           previousAfter = layout.spaceAfterPt;
         }
       } else {
-        characters.calibri.observe(elem.textRuns, shapeW / 100 - padding, elem.paragraphIndent);
+        const contentWidth = wordContentWidth(elem, shapeW / 100);
+        characters.calibri.observe(elem.textRuns, contentWidth - padding, elem.paragraphIndent);
         parasXml = this.renderRunParagraphs(elem.textRuns, paraPrId, 0, characters, renderPicture,
           fixedLine || wrappedLeading !== undefined || measuredAuto);
       }

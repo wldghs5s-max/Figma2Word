@@ -8,6 +8,7 @@ import type { CanvasTextRun } from "../src/canvas/types.js";
 import { expect, it } from "vitest";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
+import { HwpxCanvasRenderer } from "../src/canvas/renderer/hwpxCanvasRenderer.js";
 
 async function convert(body: string, styles = "", numbering = "", settings = "") {
   const section = '<w:sectPr><w:pgSz w:w="8400" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr>';
@@ -1579,3 +1580,54 @@ it.each(["center", "right"])("keeps the ruler origin and editable tabs in %s par
     expect(section.match(/<hp:tab width="3000" leader="3" type="2"\/>/g)).toHaveLength(2);
   }
 });
+
+it.each([["left", 30], ["center", 27.5], ["right", 25]] as const)(
+  "keeps the original Calibri fallback width for an unedited %s heading", async (align, x) => {
+    // 203.27pt in Gill Sans fits only after Word adds its 5pt allowance.
+    const title = "COMPANY TRAINING INFORMATION";
+    const body = paragraph("Please review the training schedule before the event.") +
+      paragraph(title, 0, 0, '<w:contextualSpacing/><w:jc w:val="' + align + '"/>');
+    const section = '<w:sectPr><w:pgSz w:w="5200" w:h="9800"/><w:pgMar w:top="600" w:bottom="600" w:left="600" w:right="600"/></w:sectPr>';
+    const source = new JSZip().file("word/document.xml", "<w:document><w:body>" + body + section + "</w:body></w:document>")
+      .file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri"/>' +
+        '<w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
+    const pipeline = new CanvasPipeline();
+    const writer = new DocxCanvasRenderer();
+    const check = async (bytes: Buffer, substituted = false) => {
+      const result = await pipeline.convertDocxToHwpx(bytes);
+      const pkg = await JSZip.loadAsync(result.hwpxBuffer!);
+      const header = await pkg.file("Contents/header.xml")!.async("string");
+      expect(header.includes('substFont face="Gill Sans"')).toBe(substituted);
+      return result.canvasDocument;
+    };
+    const start = await check(await source.generateAsync({ type: "nodebuffer" }));
+    const bytes = await writer.renderToBuffer(start);
+    let doc = await check(bytes);
+    for (let i = 0; i < 2; i++) {
+      const box = doc.pages[0].elements.find(e => e.textRuns?.some(r => r.text === title))!;
+      expect([box.bounds.x, box.bounds.width]).toEqual([x, 205]);
+      doc = await check(await writer.renderToBuffer(doc));
+    }
+    const pkg = await JSZip.loadAsync(bytes);
+    const xml = await pkg.file("word/document.xml")!.async("string");
+    for (const edited of [
+      xml.replace(/;width:205\.000pt/g, ";width:206pt"),
+      xml.replace(/<v:rect /g, '<v:rect o:spid="_x0000_s1028" '),
+      xml.replace(title, "TRAINING"),
+      // An 8pt allowance cannot be generated for a 197pt paragraph.
+      xml.replace("_cw20000_20500", "_cw19700_20500"),
+    ]) {
+      expect(edited).not.toEqual(xml);
+      const changed = await check(await pkg.file("word/document.xml", edited).generateAsync({ type: "nodebuffer" }), true);
+      await check(await writer.renderToBuffer(changed), true);
+    }
+    const renamed = await check(bytes);
+    renamed.pages[0].elements.find(e => e.textRuns?.some(r => r.text === title))!.name = "Independent shape";
+    const hwpx = await new HwpxCanvasRenderer().buildZip(renamed);
+    expect(await hwpx.file("Contents/header.xml")!.async("string")).toContain('substFont face="Gill Sans"');
+    await check(await writer.renderToBuffer(renamed), true);
+    const resized = doc.pages[0].elements.find(e => e.textRuns?.some(r => r.text === title))!;
+    resized.bounds.width += 1;
+    await check(await writer.renderToBuffer(doc), true);
+  },
+);
