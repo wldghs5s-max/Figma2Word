@@ -93,14 +93,16 @@ export function wordBorderGrid(table: Rules, rows: number, cols: number, rtl: bo
     return widths;
   }
 
+  const outerEdge = (edge: CanvasBorder) => outerEdges.get(edge) ?? edge;
+
   // Resolve fresh sides for each candidate page. Never change a source rule, since a
   // repeated header can have a different neighbour on every page.
   function finish(cells: CanvasTableCell[][]) {
     visitRows(cells, (c, top, left) => {
       const sides = c.borders!;
-      if (c.row === 0) sides.top = { ...(outerEdges.get(sides.top) ?? sides.top) };
+      if (c.row === 0) sides.top = { ...outerEdge(sides.top) };
       if (c.row + (c.rowSpan ?? 1) === cells.length) {
-        sides.bottom = { ...(outerEdges.get(sides.bottom) ?? sides.bottom) };
+        sides.bottom = { ...outerEdge(sides.bottom) };
       }
       if (top) top.borders!.bottom = sides.top = match(top.borders!.bottom, sides.top);
       if (left) left.borders!.right = sides.left = match(left.borders!.right, sides.left);
@@ -112,5 +114,5 @@ export function wordBorderGrid(table: Rules, rows: number, cols: number, rtl: bo
       c.borderWidth = sample?.widthPt ?? 0;
     }
   }
-  return { forCell, finish, topWidths };
+  return { forCell, finish, topWidths, outerEdge };
 }

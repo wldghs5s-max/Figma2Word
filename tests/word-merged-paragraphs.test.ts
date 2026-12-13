@@ -882,3 +882,88 @@ it.each([
     expect(last.heightPt - 2).toBeGreaterThanOrEqual(20 * (linked ? 5 + tail : tail));
   }
 });
+
+function linkedCell(name: string, row: number, start: number, lengths: number[], linePt = 20, border = "") {
+  const span = lengths.reduce((a, b) => a + b, 0);
+  if (row < start || row >= start + span) return "<w:tc>" + paragraph(run(name + row), "", linePt) + "</w:tc>";
+  if (row > start) return "<w:tc><w:tcPr><w:vMerge/>" + border + "</w:tcPr><w:p/></w:tc>";
+  let i = start;
+  const blocks = lengths.map((length, index) => {
+    const values = Array.from({ length }, () => name + i++);
+    return paragraph(run(values.join("</w:t><w:br/><w:t>")),
+      "<w:keepLines/>" + (index === lengths.length - 2 ? "<w:keepNext/>" : ""), linePt);
+  });
+  return '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' + blocks.join("") + "</w:tc>";
+}
+
+// The two merges overlap by one row. Moving the first cut from row 5 to
+// row 4 gives the middle sheet a choice of one or two rows of the second
+// merge. Both cuts preserve the links, but the longer one needs its frame.
+it.each([
+  { header: 0, inside: 2, outer: 2, room: 129, middle: 5 },
+  { header: 0, inside: 2, outer: 2, room: 130, middle: 5 },
+  { header: 0, inside: 2, outer: 2, room: 133.95, middle: 5 },
+  { header: 0, inside: 2, outer: 2, room: 134, middle: 6 },
+  { header: 0, inside: 0.5, outer: 0.5, room: 131.5, middle: 5 },
+  { header: 1, inside: 2, outer: 2, room: 150, middle: 5 },
+  { header: 2, inside: 2, outer: 2, room: 170, middle: 5 },
+  { header: 1, inside: 1, outer: 4, room: 157.95, middle: 5 },
+  { header: 1, inside: 1, outer: 4, room: 158, middle: 6 },
+])("fits overlapping merges with $header headings and $inside/$outer pt rules in $room pt", async ({
+  header, inside, outer, room, middle,
+}) => {
+  const rules = ["top", "insideH", "bottom"].map(edge =>
+    `<w:${edge} w:val="single" w:sz="${8 * (edge === "insideH" ? inside : outer)}"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const rows = Array.from({ length: 14 + header }, (_, n) => {
+    const i = n - header;
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") +
+      '<w:trHeight w:val="440" w:hRule="exact"/></w:trPr>' +
+      linkedCell("Left", i, 1, [3, 1, 4]) + linkedCell("Mid", i, 8, [1, 1, 1, 3]) +
+      "<w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, room, props)) {
+    expect(tables.map(t => t.rowCount - header)).toEqual([4, middle, 10 - middle]);
+    expect(tables.map(t => t.headerRowCount)).toEqual([header, header, header]);
+    for (const frame of frames) {
+      expect(frame.bounds.y + frame.bounds.height + outer / 2).toBeLessThanOrEqual(30 + room + 0.001);
+    }
+    const text = tables.map(t => t.cells.flat().flatMap(c => c.textRuns.map(r => r.text)).join(""));
+    for (const label of ["Left", "Mid", "Side"]) {
+      const values = Array.from({ length: 14 }, (_, i) => label + i);
+      const pattern = new RegExp(label + "\\d+", "g");
+      expect(xml.match(pattern)).toEqual(values);
+      expect(text.map(page => page.match(pattern))).toEqual([
+        values.slice(0, 4), values.slice(4, 4 + middle), values.slice(4 + middle),
+      ]);
+    }
+  }
+});
+
+// A 4 pt bottom override on a continuation makes the five-row cut cost
+// 132 pt. At 131 pt both the six- and five-row candidates must be skipped.
+it.each([
+  { room: 131, counts: [4, 4, 5] },
+  { room: 132, counts: [4, 5, 4] },
+  { room: 134, counts: [4, 6, 3] },
+])("checks the continuation's bottom rule at each shorter cut in $room pt", async ({ room, counts }) => {
+  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const bottom = '<w:tcBorders><w:bottom w:val="single" w:sz="32"/></w:tcBorders>';
+  const rows = Array.from({ length: 13 }, (_, i) => {
+    const height = i === 8 ? 40 : i === 9 ? 4 : 22;
+    const pitch = i === 9 ? 2 : 20;
+    return `<w:tr><w:trPr><w:trHeight w:val="${height * 20}" w:hRule="exact"/></w:trPr>` +
+      linkedCell("Left", i, 1, [3, 1, 3], pitch) +
+      linkedCell("Mid", i, 7, [1, 1, 1, 3], 16, i === 8 ? bottom : "") +
+      "<w:tc>" + paragraph(run("Side" + i), "", pitch) + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, room, props)) {
+    expect(tables.map(t => t.rowCount)).toEqual(counts);
+    const below = counts[1] === 5 ? 2 : 1;
+    expect(frames[1].bounds.y + frames[1].bounds.height + below).toBeLessThanOrEqual(30 + room);
+    expect(xml.match(/Side\d+/g)).toEqual(Array.from({ length: 13 }, (_, i) => "Side" + i));
+    expect(tables[1].cells[0][0].textRuns.map(r => r.text).join("").split("\n"))
+      .toEqual(["Left4", "Left5", "Left6", "Left7"]);
+  }
+});

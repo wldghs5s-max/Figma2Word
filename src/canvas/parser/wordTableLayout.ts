@@ -497,7 +497,8 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
   const height = Math.round(rowHeightsPt.reduce((a, b) => a + b, 0) * 100) / 100;
   const above = tops[0];
   const below = bottoms[bottoms.length - 1];
-  return { data, start, end, above, height, extent: above + height + below, lastRowRoom, nextMerged, carryLastRow, pieces };
+  const bodyTop = heading + (tops[repeat] ?? 0);
+  return { data, start, end, above, bodyTop, height, extent: above + height + below, lastRowRoom, nextMerged, carryLastRow, pieces };
 }
 
 export type WordTableFragment = ReturnType<typeof measure> & { continuation: number };
@@ -664,23 +665,53 @@ function alignMergedRows(
     }
   }
   const replacement: BufferedPage["part"][] = [];
+  // A cut through a merge uses the continuation row's own border, which
+  // can be wider or narrower than either of the neighboring cuts.
+  const bottomInset = (row: number) => {
+    let width = 0;
+    const continued = plan.singleRow(row).continued ?? [];
+    for (const cell of [...table.cells[row], ...continued]) {
+      const borders = table.mergeBorders.get(cell)?.[row - cell.row] ?? cell.borders!;
+      width = Math.max(width, table.borders.outerEdge(borders.bottom).widthPt);
+    }
+    return width / 2;
+  };
   let start = begin;
   let cursors = new Map<CanvasTableCell, CellCursor>();
   for (const { part, page, space, repeat, headingRows } of frames) {
     let free = space;
     for (let r = 0; r < repeat; r++) free -= headingRows?.rowHeightsPt[r] ?? table.rowHeightsPt[r];
-    let end = start;
-    while (end < part.end) {
-      const height = table.rowHeightsPt[end] + (end === start ? 0 : ruleBefore(end));
-      if (height > free + fitTolerancePt) break;
-      free -= height;
-      end++;
-    }
-    while (end > start && (blocked.has(end) ||
-      limits.get(end)?.some(({ cell, maxSpent }) => (spent.get(cell) ?? 0) > maxSpent + fitTolerancePt))) end--;
-    if (end <= Math.max(start, table.headerRowCount)) return;
-    const next = measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
+    const lastCut = (until: number, frame?: ReturnType<typeof measure>) => {
+      let end = start;
+      let body = 0;
+      for (let r = start; r < until; r++) {
+        body += table.rowHeightsPt[r] + (r === start ? 0 : ruleBefore(r));
+        if (body > free + fitTolerancePt) break;
+        const cut = r + 1;
+        if (cut <= table.headerRowCount || blocked.has(cut) ||
+            limits.get(cut)?.some(({ cell, maxSpent }) => (spent.get(cell) ?? 0) > maxSpent + fitTolerancePt)) continue;
+        if (frame) {
+          const below = bottomInset(r);
+          const [height] = gridTrackSizes([frame.bodyTop + body + below]);
+          if (frame.above + height + below > space + fitTolerancePt) continue;
+        }
+        end = cut;
+      }
+      return end;
+    };
+    const candidate = (end: number) => measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
       undefined, headingRows, tracked, existing ? undefined : largest);
+    let end = lastCut(part.end);
+    if (end === start) return;
+    let next = candidate(end);
+    // The optimistic body fit excludes the frame and repeated heading
+    // rules. Reuse their measured top clearance to check shorter prefixes
+    // in one scan, then lay out the text only once more at the chosen cut.
+    if (next.extent > space + fitTolerancePt && part.end < limit) {
+      end = lastCut(end - 1, next);
+      if (end === start) return;
+      next = candidate(end);
+    }
     if (next.extent > space + fitTolerancePt || next.carryLastRow) return;
     for (const p of next.pieces ?? []) {
       if (existing && (p.splitLine || (p.brokenLink && !existing.has(p.brokenLink)))) return;
