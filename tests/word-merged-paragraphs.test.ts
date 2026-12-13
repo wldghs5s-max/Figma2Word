@@ -971,6 +971,12 @@ it.each([
   }
 });
 
+function singleMidCell(row: number, start: number, labels: string[], pitch: number, other = 20) {
+  if (row !== start) return linkedCell("Mid", row, start, [labels.length], other);
+  return '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' +
+    paragraph(run(labels.join("</w:t><w:br/><w:t>")), '<w:widowControl w:val="0"/>', pitch) + "</w:tc>";
+}
+
 // A whole paragraph in the second merge starts on a fresh sheet.
 // The first merge needs some of those rows to keep its last pair together.
 it.each([
@@ -989,10 +995,7 @@ it.each([
   const rows = Array.from({ length: start + lines + header }, (_, n) => {
     const i = n - header;
     const height = i === start + lines - 1 ? "" : '<w:trHeight w:val="440" w:hRule="exact"/>';
-    const mid = i === start
-      ? '<w:tc><w:tcPr><w:vMerge w:val="restart"/></w:tcPr>' +
-        paragraph(run(labels.join("</w:t><w:br/><w:t>")), '<w:widowControl w:val="0"/>', pitch) + "</w:tc>"
-      : linkedCell("Mid", i, start, [lines]);
+    const mid = singleMidCell(i, start, labels, pitch);
     return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") + height + "</w:trPr>" +
       linkedCell("Left", i, 1, [lines - 3, 1, end - lines + 1], i === 1 ? left : 20) + mid +
       (neighbor ? linkedCell("Next", i, end, [1, 3]) : "") +
@@ -1066,6 +1069,76 @@ it.each([
       expect(xml.match(new RegExp(name + "\\d+", "g")))
         .toEqual(Array.from({ length: start + 6 }, (_, i) => name + i));
     }
+  }
+});
+
+// The deferred paragraph ends before the last row of its sheet. Only
+// the last row inside the merge can grow. The rows after it stay fixed.
+it.each([
+  { rule: "atLeast", pitch: 18, repeat: 2 },
+  { rule: "atLeast", pitch: 18.05, repeat: 0 },
+  { rule: "exact", pitch: 18, repeat: 2 },
+  { rule: "atLeast", pitch: 18.3, repeat: 3, tail: 2, height: 10, header: 3 },
+  { rule: "atLeast", pitch: 21.2, repeat: 2, lines: 31, left: 21.9 },
+  { rule: "atLeast", pitch: 21.25, repeat: 0, lines: 31, left: 21.9 },
+  // Too tall for the middle sheet below its headings, but the next
+  // sheet can take the whole paragraph without repeating those headings.
+  { rule: "atLeast", pitch: 21.7, repeat: 0 },
+  { rule: "atLeast", pitch: 21.95, repeat: 0, lines: 31, left: 21.9 },
+  { rule: "atLeast", pitch: 22.05, repeat: 0, header: 1, tail: 0 },
+  { rule: "atLeast", pitch: 29, repeat: 0, nextPage: true },
+  { rule: "atLeast", pitch: 29.05, repeat: 2, split: true },
+])("reserves fixed rows after a merge ending with $rule and $pitch pt lines", async ({
+  rule, pitch, repeat, lines = 6, tail = 1, height = 22, header = 2, left = 20, nextPage = false, split = false,
+}) => {
+  const room = 22 * (lines + header) + 2;
+  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const first = lines - 2;
+  const start = first * 2;
+  const end = start + lines;
+  const labels = Array.from({ length: lines }, (_, i) => "Mid" + (start + i));
+  const rows = Array.from({ length: end + tail + header }, (_, n) => {
+    const i = n - header;
+    const h = i < end ? 22 : height;
+    const mode = i === end - 1 ? rule : "exact";
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") +
+      `<w:trHeight w:val="${20 * h}" w:hRule="${mode}"/></w:trPr>` +
+      linkedCell("Left", i, 1, [first - 1, 1, first], i === 1 ? left : h - 2) +
+      singleMidCell(i, start, labels, pitch, h - 2) +
+      "<w:tc>" + paragraph(run("Side" + i), "", h - 2) + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, room, props)) {
+    for (const frame of frames) {
+      expect(frame.bounds.y + frame.bounds.height + 1).toBeLessThanOrEqual(30 + room + 0.001);
+    }
+    for (const name of ["Left", "Mid", "Side"]) {
+      expect(xml.match(new RegExp(name + "\\d+", "g")))
+        .toEqual(Array.from({ length: end + tail }, (_, i) => name + i));
+    }
+    const body = tables.map(t => t.rowCount - (t.headerRowCount ?? 0));
+    if (rule === "exact") {
+      expect(body).toEqual([6, 2, 6, 1]);
+      expect(tables.every(t => t.rowHeightsPt?.every(h => h === 22))).toBe(true);
+      continue;
+    }
+    if (split) {
+      // A further twip per line exceeds the entire third sheet.
+      expect(body).toEqual([6, 2, 5, 2]);
+      expect(tables.map(t => t.headerRowCount)).toEqual([2, 2, 2, 2]);
+      expect(tables.slice(2).map(t => t.cells[header].find(c => c.col === 1)!
+        .textRuns.map(r => r.text).join("").split("\n").length)).toEqual([3, 3]);
+      continue;
+    }
+    expect(body).toEqual(nextPage ? [first, lines, first, tail] : [first, lines, first + tail]);
+    expect(tables.map(t => t.headerRowCount)).toEqual(nextPage ? [header, header, repeat, header] : [header, header, repeat]);
+    expect(tables[1].cells[header][0].textRuns.map(r => r.text).join("").split("\n"))
+      .toEqual(Array.from({ length: first + 1 }, (_, i) => "Left" + (first + i)));
+    const middle = tables[2].cells[repeat].find(c => c.col === 1)!;
+    expect(middle.rowSpan).toBe(first);
+    expect(middle.textRuns.map(r => r.text).join("").split("\n")).toEqual(labels);
+    expect(middle.heightPt).toBeCloseTo(lines * pitch + 2, 2);
+    if (tail) expect(tables.at(-1)!.rowHeightsPt?.slice(-tail)).toEqual(Array(tail).fill(height));
   }
 });
 

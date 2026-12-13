@@ -158,7 +158,7 @@ interface CellCursor {
  * leave a short band empty and start on the next sheet instead. */
 function cellFragment(
   parts: MeasuredCellParagraph[], cursor: CellCursor | undefined, room: number, page: number, forceFirst: boolean,
-  options?: { nextRoom?: () => number; fillFixed?: boolean }
+  options?: { nextRoom?: () => number; fillFixed?: boolean; keepWhole?: boolean }
 ) {
   let { paragraph, line } = cursor ?? { paragraph: 0, line: 0 };
   const visible: MeasuredCellParagraph[] = [];
@@ -176,7 +176,7 @@ function cellFragment(
     // Preserve intact paragraphs unless the selected fixed cells would
     // overflow. A continuation can always use its remaining lines.
     const limit = options?.fillFixed && !source.keepLines ? room - used : page;
-    const split = line > 0 || (source.heightPt > limit + fitTolerancePt && room < Infinity);
+    const split = line > 0 || (!options?.keepWhole && source.heightPt > limit + fitTolerancePt && room < Infinity);
     const selection = split ? source.takeLines?.(line, room - used) : undefined;
     const part = selection?.part ?? source;
     if ((visible.length || !forceFirst) && (selection?.orphan || used + part.heightPt > room + fitTolerancePt)) break;
@@ -369,7 +369,8 @@ function horizontalInsets(cells: CanvasTableCell[][]) {
 
 function measure(table: WordTableSource, start: number, end: number, repeat: number,
   consumed: ReadonlyMap<CanvasTableCell, CellCursor>, page: number, continued?: CanvasTableCell[], slice?: RowSlice,
-  headingRows?: RepeatedHeader, tracked?: ReadonlySet<CanvasTableCell>, keepRooms?: ReadonlyMap<CanvasTableCell, number>) {
+  headingRows?: RepeatedHeader, tracked?: ReadonlySet<CanvasTableCell>,
+  alignment?: { keepRooms?: ReadonlyMap<CanvasTableCell, number>; deferred?: CanvasTableCell }) {
   let pieces: MergePiece[] | undefined;
   const split: { source: CanvasTableCell; copy: CanvasTableCell; more: boolean }[] = [];
   const nextMerged = new Map<CanvasTableCell, CellCursor>();
@@ -442,8 +443,13 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     }
     // A trial cannot predict the final row cuts, repeated headings or
     // the other column's height. Repack only the selected rectangles.
-    const fragment = cellFragment(paragraphs, cursor, room, capacity, !more,
-      keepRooms && { nextRoom: () => keepRooms.get(source) ?? 0 });
+    // A deferred paragraph can be taller than this sheet's body under
+    // its headings. Leave it intact for the next sheet's actual capacity.
+    const keepRooms = alignment?.keepRooms;
+    const fragment = cellFragment(paragraphs, cursor, room, capacity, !more, alignment && {
+      nextRoom: keepRooms && (() => keepRooms.get(source) ?? 0),
+      keepWhole: more && source === alignment.deferred,
+    });
     if (tracked?.has(source)) {
       // A later piece can receive rows from its predecessor. Evaluate
       // linked groups against the full body below this sheet's repeated
@@ -698,6 +704,7 @@ function alignMergedRows(
   let start = begin;
   let cursors = new Map<CanvasTableCell, CellCursor>();
   for (const { part, page, space, repeat, omittedHeader, headingRows } of frames) {
+    let deferred: CanvasTableCell | undefined;
     let free = space;
     for (let r = 0; r < repeat; r++) free -= headingRows?.rowHeightsPt[r] ?? table.rowHeightsPt[r];
     const lastCut = (until: number, frame?: ReturnType<typeof measure>) => {
@@ -722,12 +729,11 @@ function alignMergedRows(
       return end;
     };
     const candidate = (end: number, headings = repeat) => measure(table, start, end, headings, cursors, page,
-      plan.singleRow(start).continued, undefined, headingRows, tracked, existing ? undefined : largest);
+      plan.singleRow(start).continued, undefined, headingRows, tracked, { keepRooms: existing ? undefined : largest, deferred });
     // A single paragraph may have moved its entire merge to the next
     // sheet. Allow its empty leading rows to finish the overlapping label,
     // leaving the adjustable row and at least one row on the next sheet.
     let until = part.end;
-    let deferred: CanvasTableCell | undefined;
     const following = frames[replacement.length + 1];
     if (growable && following) {
       for (const cell of table.cells[part.end]) {
@@ -817,6 +823,15 @@ function retryMergedRows(
   const growable = new Map<CanvasTableCell, number>();
   for (const { source } of final.pieces ?? []) {
     if (row > source.row && source.row + (source.rowSpan ?? 1) === final.end) growable.set(source, row);
+  }
+  // A whole merge followed by fixed rows has no fragment in final.pieces.
+  // It can still give its leading rows to the preceding sheet if the
+  // deferred paragraph ends on the last adjustable row.
+  if (row > final.start && row + 1 < final.end) {
+    for (const cell of table.cells[final.start]) {
+      if (cell.rowSpan === row + 1 - final.start && tracked.has(cell) &&
+          table.splitParagraphs.get(cell)?.length === 1) growable.set(cell, row);
+    }
   }
   if (growable.size) {
     const expanded = alignMergedRows(context, { growable });
