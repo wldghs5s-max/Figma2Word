@@ -13,6 +13,7 @@ export interface MeasuredCellParagraph {
   heightPt: number;
   firstLineLeadingPt?: number;
   keepHeightPt?: number;
+  keepLines?: boolean;
   repeat?: (offset: number) => MeasuredCellParagraph;
   takeLines?: (first: number, available: number) => {
     part: MeasuredCellParagraph; nextLine: number; orphan: boolean;
@@ -152,7 +153,7 @@ interface CellCursor {
  * leave a short band empty and start on the next sheet instead. */
 function cellFragment(
   parts: MeasuredCellParagraph[], cursor: CellCursor | undefined, room: number, page: number, forceFirst: boolean,
-  nextRoom?: () => number
+  options?: { nextRoom?: () => number; fillFixed?: boolean }
 ) {
   let { paragraph, line } = cursor ?? { paragraph: 0, line: 0 };
   const visible: MeasuredCellParagraph[] = [];
@@ -161,11 +162,12 @@ function cellFragment(
     const source = parts[paragraph];
     // Move the whole group only if a fresh sheet can hold it. Otherwise
     // use the existing paragraph and line cuts to guarantee progress.
-    if (!line && source.keepHeightPt && (visible.length || !forceFirst) && nextRoom &&
-        used + source.keepHeightPt > room + fitTolerancePt && source.keepHeightPt <= nextRoom() + fitTolerancePt) break;
-    // A paragraph that fits an empty page stays intact. Once split, only
-    // the remaining lines are eligible, even when the next page is taller.
-    const split = line > 0 || (source.heightPt > page + fitTolerancePt && room < Infinity);
+    if (!line && source.keepHeightPt && (visible.length || !forceFirst) && options?.nextRoom &&
+        used + source.keepHeightPt > room + fitTolerancePt && source.keepHeightPt <= options.nextRoom() + fitTolerancePt) break;
+    // Preserve intact paragraphs unless the selected fixed cells would
+    // overflow. A continuation can always use its remaining lines.
+    const limit = options?.fillFixed && !source.keepLines ? room - used : page;
+    const split = line > 0 || (source.heightPt > limit + fitTolerancePt && room < Infinity);
     const selection = split ? source.takeLines?.(line, room - used) : undefined;
     const part = selection?.part ?? source;
     if ((visible.length || !forceFirst) && (selection?.orphan || used + part.heightPt > room + fitTolerancePt)) break;
@@ -226,7 +228,7 @@ function sliceRow(
     if (!cursors && parts.some(p => p.heightPt > fullRoom + fitTolerancePt && !p.takeLines)) return;
     original = Math.max(original, cell.heightPt);
     const cursor = cursors?.[i];
-    const fragment = cellFragment(parts, cursor, room, capacity - top - bottom, !partial, nextRoom);
+    const fragment = cellFragment(parts, cursor, room, capacity - top - bottom, !partial, { nextRoom });
     if (partial && !fragment.visible.length && parts.length) return;
     const copy = { ...cell };
     applyFragment(copy, cursor, fragment);
@@ -246,13 +248,38 @@ interface MergePiece {
   room: number;
   more: boolean;
   splitLine: boolean;
+  overfull: boolean;
+}
+
+/** If preserving each paragraph would clip a fixed merge, try the same
+ * line cuts used for oversized cells. Commit only a complete fit without
+ * changing the row cuts or any neighboring column. */
+function fitFixedLines(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
+  let cursor: CellCursor = { paragraph: 0, line: 0 };
+  const page = pieces.reduce((max, p) => Math.max(max, p.room), 0);
+  const placements = pieces.map(({ room }) => {
+    const start = cursor;
+    const fragment = cellFragment(parts, start, room, page, false, { fillFixed: true });
+    cursor = fragment.next;
+    return { start, fragment };
+  });
+  if (cursor.paragraph < parts.length) return;
+  for (const [i, { cell, source }] of pieces.entries()) {
+    const height = cell.heightPt;
+    const { start, fragment } = placements[i];
+    cell.verticalAlign = source.verticalAlign;
+    applyFragment(cell, start, fragment);
+    cell.heightPt = height;
+  }
 }
 
 /** Reserve enough room for the tail before postponing any group. Walking
  * backwards over whole paragraphs finds the earliest safe start per piece
  * in linear time, even when many groups cross a page boundary. */
-function keepMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
-  if (pieces.length < 2 || pieces.some(p => p.splitLine)) return;
+function fitMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece[]) {
+  if (pieces.length < 2) return;
+  if (pieces.some(p => p.overfull)) return fitFixedLines(parts, pieces);
+  if (pieces.some(p => p.splitLine) || !parts.some(p => p.keepHeightPt)) return;
   const earliest = new Array<number>(pieces.length);
   let first = parts.length;
   for (let i = pieces.length - 1; i >= 0; i--) {
@@ -285,7 +312,7 @@ function keepMergedParagraphs(parts: MeasuredCellParagraph[], pieces: MergePiece
 
 function measure(table: WordTableSource, start: number, end: number, repeat: number,
   consumed: ReadonlyMap<CanvasTableCell, CellCursor>, page: number, continued?: CanvasTableCell[], slice?: RowSlice,
-  headingRows?: RepeatedHeader, kept?: ReadonlySet<CanvasTableCell>) {
+  headingRows?: RepeatedHeader, tracked?: ReadonlySet<CanvasTableCell>) {
   let pieces: MergePiece[] | undefined;
   const split: { source: CanvasTableCell; copy: CanvasTableCell; more: boolean }[] = [];
   const nextMerged = new Map<CanvasTableCell, CellCursor>();
@@ -368,9 +395,11 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     // A trial cannot predict the final row cuts, repeated headings or
     // the other column's height. Repack only the selected rectangles.
     const fragment = cellFragment(paragraphs, cursor, room, capacity, !more);
-    if (kept?.has(source)) {
+    if (tracked?.has(source)) {
       (pieces ??= []).push({ source, cell: copy, room: available, more: more || fragment.more,
-        splitLine: !!cursor?.line || !!fragment.next.line });
+        splitLine: !!cursor?.line || !!fragment.next.line,
+        overfull: fragment.used > available + fitTolerancePt &&
+          heights.slice(copy.row, stop).every((_, i) => fixed(copy.row + i)) });
     }
     applyFragment(copy, cursor, fragment);
     copy.heightPt += inset;
@@ -425,9 +454,11 @@ export function* wordTableFragments(
   capacity: number | ((offset: number) => number) = Infinity
 ) {
   // Page and field lookups include sheets waiting for a merge to close.
-  const kept = new Set<CanvasTableCell>();
+  const tracked = new Set<CanvasTableCell>();
   for (const cell of table.mergeBorders.keys()) {
-    if (table.splitParagraphs.get(cell)?.some(p => p.keepHeightPt)) kept.add(cell);
+    const parts = table.splitParagraphs.get(cell);
+    const fixedEnd = table.fixedRows.has(cell.row + (cell.rowSpan ?? 1) - 1);
+    if (parts?.some(p => p.keepHeightPt || (fixedEnd && p.takeLines))) tracked.add(cell);
   }
   const pending = new Map<CanvasTableCell, MergePiece[]>();
   const buffered: (WordTableFragment & { newPage: boolean })[] = [];
@@ -468,7 +499,7 @@ export function* wordTableFragments(
     const trialGroup = (page: number, low: number, repeat: number, space = page, append = false) => {
       let slice: RowSlice | undefined;
       const candidate = (last: number) => measure(table, start, groups[last].end, repeat, consumed, page,
-        groups[first].continued, slice, headingRows, kept);
+        groups[first].continued, slice, headingRows, tracked);
       let best = candidate(low);
       const group = groups[low];
       if ((cursors || best.extent > page + fitTolerancePt) && group.end === group.start + 1) {
@@ -616,14 +647,14 @@ export function* wordTableFragments(
     }
     // Commit each merged cell's paragraph and line only for the selected page.
     consumed = best.nextMerged;
-    // Wait only for open merges with keepNext. The caller emits text,
+    // Wait only for merges that may need reflow. The caller emits text,
     // pictures and anchors together, so finish the cuts before yielding.
     for (const piece of best.pieces ?? []) {
       const list = pending.get(piece.source) ?? [];
       list.push(piece);
       if (piece.more) pending.set(piece.source, list);
       else {
-        keepMergedParagraphs(table.splitParagraphs.get(piece.source)!, list);
+        fitMergedParagraphs(table.splitParagraphs.get(piece.source)!, list);
         pending.delete(piece.source);
       }
     }

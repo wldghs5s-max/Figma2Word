@@ -391,3 +391,50 @@ it.each([
     expect(xml.match(/R\d+/g)).toEqual(neighbors);
   }
 });
+
+it.each([
+  { count: 4, size: 2, page: 60, expected: [3, 1] },
+  { count: 72, size: 3, page: 697.9, expected: [34, 34, 4] },
+  { count: 12, size: 3, page: 80, expected: [4, 4, 4] },
+  { count: 8, size: 2, page: 80, expected: [4, 4] },
+])("keeps all $count lines inside their fixed merged cells at $page pt", async ({ count, size, page, expected }) => {
+  const items = Array.from({ length: count }, (_, i) => "Code" + i);
+  const groups = Array.from({ length: count / size }, (_, i) => items.slice(i * size, (i + 1) * size));
+  const content = groups.map(group => paragraph(run(group.join("</w:t><w:br/><w:t>")),
+    '<w:widowControl w:val="0"/>')).join("");
+  const neighbors = items.map((_, i) => "Item" + i);
+  const rows = neighbors.map((s, i) =>
+    '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') + "</w:tcPr>" + (i ? "<w:p/>" : content) +
+    "</w:tc><w:tc>" + paragraph(run(s)) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, page)) {
+    expect(tables.map(t => t.rowCount)).toEqual(expected);
+    expect(xml.match(/Code\d+/g)).toEqual(items);
+    expect(xml.match(/Item\d+/g)).toEqual(neighbors);
+    for (const table of tables) {
+      const cell = table.cells[0][0];
+      const lines = cell.textRuns.map(r => r.text).join("").split("\n");
+      expect(lines.length * 20).toBe(cell.heightPt);
+      expect(cell.paragraphLayouts?.every(p => p.lineHeightPt === 20)).toBe(true);
+    }
+  }
+});
+
+it.each([
+  { count: 3, props: '<w:widowControl w:val="0"/><w:keepLines/>', expected: [2, 4] },
+  { count: 3, props: "<w:widowControl/>", expected: [2, 4] },
+  { count: 4, props: '<w:widowControl w:val="0"/>', expected: [2, 6] },
+  { count: 2, props: '<w:widowControl w:val="0"/>', expected: [2, 2] },
+])("leaves the original merged cut intact for $count paragraphs with $props", async ({ count, props, expected }) => {
+  const items = Array.from({ length: count * 2 }, (_, i) => "Line" + i);
+  const content = Array.from({ length: count }, (_, i) =>
+    paragraph(run(items.slice(i * 2, i * 2 + 2).join("</w:t><w:br/><w:t>")), props)).join("");
+  const rows = Array.from({ length: 6 }, (_, i) =>
+    '<w:tr><w:trPr><w:trHeight w:val="400" w:hRule="exact"/></w:trPr><w:tc><w:tcPr>' +
+    (i ? "<w:vMerge/>" : '<w:vMerge w:val="restart"/>') + "</w:tcPr>" + (i ? "<w:p/>" : content) +
+    "</w:tc><w:tc>" + paragraph(run("Side" + i)) + "</w:tc></w:tr>").join("");
+  for (const { tables, xml } of await mergedTablePaths(rows, 2, 60)) {
+    expect(xml.match(/Line\d+/g)).toEqual(items);
+    expect(tables.map(t => t.cells[0][0].textRuns.map(r => r.text).join("").split("\n").length)).toEqual(expected);
+  }
+});
