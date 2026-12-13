@@ -1077,3 +1077,68 @@ it("distinguishes a deleted last row from padding when all sparse rows are visib
   expect(read(58, 57)).toBeUndefined();
   expect(read(57, 58)).toBeUndefined();
 });
+
+it.each(["auto", "atLeast", "exact"])("keeps fractional border heights in long %s merged rows", async rule => {
+  const columns = 8, count = 40;
+  const grid = '<w:gridCol w:w="840"/>'.repeat(columns);
+  const border = '<w:tblBorders><w:insideH w:val="single" w:sz="5"/></w:tblBorders>';
+  const rows = Array.from({ length: count }, (_, i) => {
+    const margin = '<w:tcMar><w:top w:type="dxa" w:w="' + (i * 7 % 9) +
+      '"/><w:bottom w:type="dxa" w:w="' + (i * 2 % 5) + '"/></w:tcMar>';
+    const cell = '<w:tc><w:tcPr><w:gridSpan w:val="3"/><w:vMerge w:val="' + (i % 2 ? "continue" : "restart") +
+      '"/>' + margin + '</w:tcPr><w:p><w:r><w:t>' + (i % 2 ? "" : "R" + i) + '</w:t></w:r></w:p></w:tc>';
+    return '<w:tr><w:trPr><w:gridBefore w:val="1"/><w:gridAfter w:val="1"/><w:trHeight w:hRule="' +
+      rule + '" w:val="' + (204 + i * 7 % 11) + '"/></w:trPr>' + cell.repeat(2) + "</w:tr>";
+  });
+  const xml = "<w:document><w:body><w:tbl><w:tblPr>" + border + "</w:tblPr><w:tblGrid>" + grid +
+    "</w:tblGrid>" + rows.join("") + "</w:tbl></w:body></w:document>";
+  const input = await new JSZip().file("word/document.xml", xml).generateAsync({ type: "nodebuffer" });
+  const { source, target, section, word } = await tableRoundtrip(input);
+  expect(source.rowHeightsPt).toHaveLength(count);
+  expect(source.rowHeightsPt?.some(h => Math.round(h * 100) % 5 !== 0)).toBe(true);
+  expect(target.rowHeightsPt).toEqual(source.rowHeightsPt);
+  expect(target.colWidthsPt).toEqual(source.colWidthsPt);
+  const spans = (rows: CanvasTableCell[][]) => rows.map(row => row.map(c => [c.col, c.colSpan, c.rowSpan]));
+  expect(spans(target.cells)).toEqual(spans(source.cells));
+  expect(section).toContain('rowCnt="40" colCnt="8"');
+  expect(word.match(/_grid_(\w+)"/)?.[1].length).toBeLessThanOrEqual(190);
+});
+
+it("checks fractional heights, indices and row count before trusting saved table boundaries", () => {
+  const cells = [{ row: 0, col: 0, bounds: { x: 10, y: 20, width: 40, height: 36.02 } }];
+  const read = (hint: string) => restoreTableGrid(hint, cells, [20, 56.02], [10, 50], 0)?.rows;
+  const prefix = "dz0" + (800).toString(36) + "_";
+  const one = (1201).toString(36).padStart(3, "0"), two = (1200).toString(36).padStart(3, "0");
+  const indexed = prefix + one + two + "_010";
+  expect(read(indexed)).toEqual([20, 32.01, 44.01, 56.02]);
+  expect(read(prefix + "_" + one + two + one)).toEqual(read(indexed));
+  for (const bad of [indexed.slice(0, -1), indexed + "0", prefix + one + "_010", prefix + one.slice(1) + "_000",
+    prefix + one + two + "000_010", prefix + "_000", prefix + "1__00_0", "d" + indexed]) {
+    expect(read(bad)).toBeUndefined();
+  }
+});
+
+it("retains scaled tracks and repeated edge omissions across 66 irregular merged rows", () => {
+  const n = 32, count = 66;
+  const x = [0], y = [0];
+  const sizes = Array.from({ length: n }, (_, i) => (i === 0 ? 2853 : 1085 + (i - 1) * 29 + i % 2));
+  for (const w of sizes) x.push(Math.round(x.at(-1)! * 100 + w) / 100);
+  for (let i = 0; i < count; i++) y.push(Math.round(y.at(-1)! * 100 + 820 + (i * 37) % 161) / 100);
+  const rows = y.slice(1).map((_, row) => {
+    if (row % 2) return [];
+    const col = 1 + (row / 2) % 2, end = n - 1 - Math.floor(row / 4) % 2;
+    return [{ row, col, colSpan: end - col, rowSpan: 2, widthPt: x[end] - x[col],
+      heightPt: y[row + 2] - y[row], textRuns: [] }];
+  });
+  const cells = rows.flat().map(({ row, col, widthPt, heightPt }) =>
+    ({ row, col, bounds: { x: x[col], y: y[row], width: widthPt, height: heightPt } }));
+  const read = (hint: string) => restoreTableGrid(hint, cells, y.filter((_, i) => i % 2 === 0),
+    [x[1], x[2], x[n - 1]], 1);
+  const hint = tableGridSuffix(rows, y, x).slice("_grid_".length);
+  expect(hint.length).toBeGreaterThan(0);
+  expect(hint.length).toBeLessThanOrEqual(190);
+  expect(read(hint)).toEqual({ rows: y, cols: x });
+  for (const bad of [hint.slice(0, -1), hint + "0", hint.slice(0, 5) + hint.slice(6), hint.replace(/_[^_]+$/, "_01z")]) {
+    expect(read(bad)).toBeUndefined();
+  }
+});

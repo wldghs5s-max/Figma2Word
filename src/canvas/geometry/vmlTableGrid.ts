@@ -116,6 +116,36 @@ function packedColumns(x: number[], gaps: number[] | undefined, room: number) {
   return "q" + tracks + pairs;
 }
 
+// A scaled grid may have different widths but only a few distinct steps
+// between them. Keep the first width and index signed steps in 0.01pt.
+const stepOrigin = 36 ** 3 / 2;
+
+function steppedWidths(widths: number[]) {
+  if (widths.some(w => w >= 36 ** 3)) return;
+  const steps = widths.slice(1).map((w, i) => w - widths[i] + stepOrigin);
+  const palette = [...new Set(steps)];
+  if (!steps.length || palette.length > 6 || palette.some(n => n < 0 || n >= 36 ** 3)) return;
+  const codes = [widths[0], ...palette].map(n => n.toString(36).padStart(3, "0")).join("");
+  return "g" + (widths.length - 1).toString(36) + codes + packPairs(steps.map(n => palette.indexOf(n)));
+}
+
+function readSteppedWidths(header: string, count: number) {
+  const length = Math.ceil((count - 1) / 2);
+  const raw = header.slice(2, header.length - length);
+  if (!length || raw.length % 3 || raw.length < 6 || raw.length > 21) return;
+  const [first, ...steps] = raw.match(/.../g)!.map(s => parseInt(s, 36));
+  const indices = unpackPairs(header.slice(-length));
+  if (count % 2 === 0 && indices.pop() !== 0) return;
+  if (indices.some(i => i >= steps.length)) return;
+  const widths = [first];
+  for (const i of indices) widths.push(widths.at(-1)! + steps[i] - stepOrigin);
+  if (widths.every(w => w >= 100 && w < 36 ** 3)) return widths;
+}
+
+function periodLength<T>(values: T[]) {
+  return values.findIndex((_, i) => values.every((v, j) => v === values[j % (i + 1)])) + 1;
+}
+
 // Last resort for a long mixed-height table. The column count lets a short
 // pattern repeat through a partial final period. Store exact twips in two
 // (z) or three (y) digits, or hundredths of a point (v) after scaling.
@@ -123,17 +153,27 @@ function compactGrid(x: number[], y: number[], gaps?: number[]) {
   if (x.length < 2 || x.length > 37 || y.length > maxGridLength + 1) return "";
   const sizes = (axis: number[]) => axis.slice(1).map((v, i) => Math.round(v * 100) - Math.round(axis[i] * 100));
   const widths = sizes(x);
-  const heights = sizes(y).map(h => h / 5);
+  // Half of a shared border can land between twips. In that case use
+  // hundredths of a point, in two digits (e) or three (d) as needed.
+  const steps = sizes(y);
+  const precise = steps.some(h => h % 5 !== 0 || h / 5 >= 36 ** 2);
+  const heights = precise ? steps : steps.map(h => h / 5);
+  const rowDigits = precise && steps.some(h => h >= 36 ** 2) ? 3 : 2;
   const exact = widths.every(w => w % 5 === 0);
   const tracks = exact ? widths.map(w => w / 5) : widths;
   if (widths.some(w => w < 100) || tracks.some(w => w >= 36 ** 3) ||
-      heights.some(h => !Number.isInteger(h) || h < 20 || h >= 36 ** 2)) return "";
-  const period = tracks.findIndex((_, i) => tracks.every((w, j) => w === tracks[j % (i + 1)])) + 1;
+      steps.some(h => h < 100 || h >= 36 ** 3)) return "";
+  const period = periodLength(tracks);
   const format = !exact ? "v" : tracks.some(w => w >= 36 ** 2) ? "y" : "z";
   const encode = (n: number) => n.toString(36);
-  const pair = (n: number) => encode(n).padStart(2, "0");
+  const heightCode = (n: number) => encode(n).padStart(rowDigits, "0");
   let grid = format + encode(tracks.length - 1);
   grid += tracks.slice(0, period).map(w => encode(w).padStart(format === "z" ? 2 : 3, "0")).join("");
+  if (precise) {
+    const stepped = steppedWidths(widths);
+    if (stepped && stepped.length < grid.length) grid = stepped;
+    grid = (rowDigits === 3 ? "d" : "e") + grid;
+  }
 
   // Empty dictionary means literal heights. Empty row indices mean all
   // boundaries are visible, so retain the row count to detect deletions.
@@ -141,17 +181,24 @@ function compactGrid(x: number[], y: number[], gaps?: number[]) {
   if (!heights.length) {
     if (!gaps) return "";
     grid += "_" + encode(gaps.length / 2) + "_";
-  } else if (unique.length > 36 || 2 * unique.length >= heights.length) {
-    grid += "__" + heights.map(pair).join("");
+  } else if (unique.length > 36 || rowDigits * unique.length + heights.length >= rowDigits * heights.length) {
+    grid += "__" + heights.map(heightCode).join("");
   } else {
-    grid += "_" + unique.map(pair).join("") + "_" + heights.map(h => encode(unique.indexOf(h))).join("");
+    grid += "_" + unique.map(heightCode).join("") + "_" + heights.map(h => encode(unique.indexOf(h))).join("");
   }
   if (gaps) {
     if (gaps.some(g => g < 0 || g >= tracks.length)) return "";
     const pairs = gaps.map(encode).join("").match(/../g)!;
     const patterns = [...new Set(pairs)];
     if (patterns.length > 6) return "";
-    grid += "_" + patterns.join("") + "_" + packPairs(pairs.map(p => patterns.indexOf(p)));
+    let packed = packPairs(pairs.map(p => patterns.indexOf(p)));
+    if (precise) {
+      // Row count comes from the heights. Store the period explicitly
+      // so a truncated sequence cannot be mistaken for a shorter cycle.
+      const length = periodLength([...packed]);
+      packed = encode(length).padStart(2, "0") + packed.slice(0, length);
+    }
+    grid += "_" + patterns.join("") + "_" + packed;
   }
   return grid;
 }
@@ -159,16 +206,25 @@ function compactGrid(x: number[], y: number[], gaps?: number[]) {
 // Expand bounded fields to the same cumulative grid used by older hints.
 // Geometry, omissions and complete cell coverage are still checked below.
 function expandCompactGrid(grid: string, visibleRows: number) {
-  const parts = grid.split("_");
+  const precise = /^[de]/.test(grid);
+  const parts = (precise ? grid.slice(1) : grid).split("_");
   if ((parts.length !== 3 && parts.length !== 5) || /[^0-9a-z_]/.test(grid)) return;
   const [header, values, keys, patterns, packed] = parts;
   const decode = (s: string) => parseInt(s, 36);
-  const digits = header[0] === "z" ? 2 : 3;
-  const unit = header[0] === "v" ? 1 : 5;
-  if (header.length < 2 + digits || (header.length - 2) % digits) return;
+  if (header.length < 4) return;
   const count = decode(header[1]) + 1;
-  const widths = header.slice(2).match(digits === 2 ? /../g : /.../g)!.map(s => decode(s) * unit);
-  if (widths.length > count || widths.some(w => w < 100)) return;
+  let widths: number[];
+  if (header[0] === "g") {
+    const expanded = readSteppedWidths(header, count);
+    if (!expanded) return;
+    widths = expanded;
+  } else {
+    const digits = header[0] === "z" ? 2 : 3;
+    const unit = header[0] === "v" ? 1 : 5;
+    if ((header.length - 2) % digits) return;
+    widths = header.slice(2).match(digits === 2 ? /../g : /.../g)!.map(s => decode(s) * unit);
+    if (widths.length > count || widths.some(w => w < 100)) return;
+  }
   const offsets = (sizes: number[]) => {
     let end = 0;
     return sizes.map(v => end += v).join("_");
@@ -177,20 +233,29 @@ function expandCompactGrid(grid: string, visibleRows: number) {
   let rows = visibleRows;
   if (keys) {
     const raw = values || keys;
-    if (raw.length % 2 || values.length > 72) return;
-    const heights = raw.match(/../g)!.map(s => decode(s) * 5);
+    const rowDigits = grid[0] === "d" ? 3 : 2;
+    if (raw.length % rowDigits || values.length > 36 * rowDigits) return;
+    const heights = raw.match(rowDigits === 3 ? /.../g : /../g)!.map(s => decode(s) * (precise ? 1 : 5));
     if (heights.some(h => h < 100)) return;
     const sequence = values ? Array.from(keys, k => heights[decode(k)]) : heights;
     if (sequence.some(h => h === undefined)) return;
     rows = sequence.length;
     result = "r" + offsets(sequence) + "_" + result;
-  } else if (!patterns || rows < 1 || rows.toString(36) !== values) return;
+  } else if (precise || !patterns || rows < 1 || rows.toString(36) !== values) return;
 
   if (parts.length === 5) {
-    if (!patterns || patterns.length % 2 || patterns.length > 12 || packed.length !== Math.ceil(rows / 2)) return;
+    if (!patterns || patterns.length % 2 || patterns.length > 12) return;
+    const length = Math.ceil(rows / 2);
+    let codes = packed;
+    if (precise) {
+      const pattern = packed.slice(2);
+      if (!pattern || pattern.length !== decode(packed.slice(0, 2)) || pattern.length > length) return;
+      codes = pattern.repeat(Math.ceil(length / pattern.length)).slice(0, length);
+    }
+    if (codes.length !== length) return;
     const pairs = patterns.match(/../g)!.map(pair => Array.from(pair, decode));
     if (pairs.some(([left, right]) => left + right >= count)) return;
-    const indices = unpackPairs(packed);
+    const indices = unpackPairs(codes);
     if (rows % 2 && indices.pop() !== 0) return;
     if (indices.some(i => i >= pairs.length)) return;
     result += "_" + decimalGaps(indices.flatMap(i => pairs[i]), count);
@@ -253,7 +318,7 @@ interface GridCell {
  * Reject the entire hint if a resize, insertion or deletion no longer fits. */
 export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[], cols: number[], firstCol: number) {
   if (grid.length > maxGridLength) return;
-  if (/^[vyz]/.test(grid)) {
+  if (/^(?:[vyz]|[de][gvyz])/.test(grid)) {
     const expanded = expandCompactGrid(grid, rows.length - 1);
     if (!expanded) return;
     grid = expanded;
