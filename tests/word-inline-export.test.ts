@@ -2350,3 +2350,85 @@ it.each([
     expect(boxes.map(x => x.match(/<hp:pic\b/g)!.length)).toEqual(perPage);
   }
 });
+
+async function splitCaption(line: number, placement: string, room: number) {
+  const repeat = placement === "head" || placement === "tail";
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const xml = await zip.file("word/document.xml")!.async("string");
+  const picture = xml.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0].replaceAll('cx="152400"', 'cx="660400"');
+  const text = (s: string) => '<w:r><w:t xml:space="preserve">' + s + '</w:t></w:r>';
+  const caption = (placement === "head" && line === 180) || placement === "latin"
+    ? "Please check in at the  front desk and collect your name card and the revised agenda."
+    : "Please check your ticket and badge.  강의실에서 이름표와 자료를 받아 주세요.";
+  const rows = Array.from({ length: repeat ? 6 : 1 }, (_, i) => {
+    const prefix = "Row" + (100 + i) + " ";
+    const tall = repeat ? (placement === "head" ? i % 2 : !(i % 2)) : placement === "large";
+    const image = "<w:r>" + picture.replaceAll('cy="152400"', 'cy="' + (tall ? 24 : 5) * 12700 + '"')
+      .replace(/<wp:docPr id="\d+"/, '<wp:docPr id="' + (i + 1) + '"') + "</w:r>";
+    return placement === "head" || placement === "latin" ? text(prefix) + image + text(caption)
+      : text(prefix + caption) + image + (placement === "tail" ? text(" 끝") : "");
+  });
+  const table = '<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/>' +
+    '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:pPr>' +
+    '<w:widowControl w:val="0"/><w:spacing w:line="' + line + '" w:lineRule="auto" w:before="0" w:after="0"/>' +
+    '</w:pPr>' + rows.join("<w:r><w:br/></w:r>") + '</w:p></w:tc></w:tr></w:tbl>';
+  zip.file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr>' +
+    '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="맑은 고딕"/><w:sz w:val="20"/>' +
+    '</w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
+  zip.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?<w:sectPr>/,
+    '<w:body>' + table + '<w:p><w:r><w:t>Next</w:t></w:r></w:p><w:sectPr>')
+    .replace('w:h="9800"', 'w:h="' + (1200 + room * 20) + '"'));
+  return roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+}
+
+it.each([
+  [180, "head", 95, [87, 78, 42], 90],
+  [180, "tail", 95, [89.99, 89.99, 51.09], 130],
+  [240, "head", 120, [110, 98, 50], 120],
+  [300, "head", 150, [149, 148, 15], 150],
+] as const)("keeps the original pitch across a page cut in a %i twip caption, picture at %s",
+  async (line, placement, room, heights, pitch) => {
+    const { direct, via, word, hwpx } = await splitCaption(line, placement, room);
+    expect(word.match(/<wp:inline\b/g)).toHaveLength(6);
+    for (const doc of [direct, via]) {
+      expect(doc.pages).toHaveLength(3);
+      const cells = doc.pages.map(p => p.elements.find(e => e.tableData)!.tableData!.cells[0][0]);
+      cells.forEach((cell, i) => expect(cell.heightPt).toBeCloseTo(heights[i], 1));
+      const metrics = cells.map(c => c.paragraphLayouts![0].autoLines?.metrics);
+      // The last fragment at 300 twips contains only the final Korean word.
+      const edge = placement === "tail" ? metrics[0]!.spacingPct.at(-1) : metrics[line === 300 ? 2 : 1]!.spacingPct[0];
+      expect(edge).toBe(pitch);
+      expect(doc.pages[2].elements.at(-1)!.bounds.y).toBeCloseTo(30 + heights[2], 1);
+    }
+    for (const bytes of hwpx) {
+      const pkg = await JSZip.loadAsync(bytes);
+      const section = await pkg.file("Contents/section0.xml")!.async("string");
+      expect(section.match(/<hp:pic\b/g)).toHaveLength(6);
+      expect(section.match(/<hp:tc\b/g)).toHaveLength(3);
+    }
+  }
+);
+
+it.each([
+  ["latin", 24.41, 12.21, 122],
+  ["large", 24, 26, 120],
+  ["small", 34.58, 17.29, 346],
+] as const)("retains the pitch of a detached %s caption fragment", async (kind, first, second, pct) => {
+  const { direct, via, hwpx } = await splitCaption(240, kind, 35);
+  for (const doc of [direct, via]) {
+    const cells = doc.pages.flatMap(p => p.elements.flatMap(e => e.tableData?.cells[0] ?? []));
+    expect(cells).toHaveLength(2);
+    expect(cells[0].heightPt).toBeCloseTo(first, 1);
+    expect(cells[1].heightPt).toBeCloseTo(second, 1);
+    expect(cells[1].textRuns.some(r => r.inlinePicture)).toBe(kind !== "latin");
+  }
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const last = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)!.at(-1)!;
+    const id = last.match(/paraPrIDRef="(\d+)"/)![1];
+    const style = header.match(/<hh:paraPr\b[\s\S]*?<\/hh:paraPr>/g)!.find(p => p.includes('id="' + id + '"'))!;
+    expect(style).toContain('<hh:lineSpacing type="PERCENT" value="' + pct + '"');
+  }
+});

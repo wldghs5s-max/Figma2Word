@@ -1,6 +1,25 @@
-import type { CanvasBounds, CanvasTableCell } from "../types.js";
+import type { CanvasBounds, CanvasTableCell, CaptionContinuation, CaptionPitch } from "../types.js";
 
 export const wordTableId = /^flow_tbl_\d+(?:_row_\d+)?(?:_part_\d+)?$/;
+
+// Page breaks split a caption into separate rectangles. Only their
+// outside paragraphs can continue on another page. Save the measurement
+// rule, never the old font size, line height or character positions.
+const pitchCode: Record<CaptionPitch, string> = { nominal: "n", hangul: "h", flow: "f", unmeasured: "u" };
+
+export function tableCaptionSuffix(layouts?: CanvasTableCell["paragraphLayouts"]) {
+  const start = layouts?.[0]?.captionContinuation?.start;
+  const end = layouts?.at(-1)?.captionContinuation?.end;
+  return start || end ? "_wrap" + (start ? pitchCode[start] : "0") + (end ? pitchCode[end] : "0") : "";
+}
+
+export function captionContinuation(code: string | undefined, first: boolean, last: boolean): CaptionContinuation | undefined {
+  if (!code) return;
+  const decode = (c: string) => (Object.keys(pitchCode) as CaptionPitch[]).find(key => pitchCode[key] === c);
+  const start = first ? decode(code[0]) : undefined;
+  const end = last ? decode(code[1]) : undefined;
+  return start || end ? { start, end } : undefined;
+}
 
 // Leave room in the shape id for its original name, inset and header markers.
 const maxGridLength = 190;

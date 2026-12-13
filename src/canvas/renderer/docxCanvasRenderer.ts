@@ -3,7 +3,7 @@ import JSZip from "jszip";
 import { writeXmlPart } from "./xmlPart.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
-import { tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
+import { tableCaptionSuffix, tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
 import { lineHeightSuffix } from "../geometry/vmlLineHeight.js";
 import { needsBorderLines, tableEdges } from "../geometry/tableEdges.js";
 import { wordParagraphTitle, wordShapeParagraphs } from "../utils/wordParagraph.js";
@@ -1787,7 +1787,8 @@ export class DocxCanvasRenderer {
     const header = headerRowCount !== undefined && headerRowCount >= 0 && Number.isSafeInteger(headerRowCount) ? `_hdr${headerRowCount}` : "";
     // Reserve the marker for Word-saved boxes, even if the title survived.
     const savedBox = elem.wordBoxWrap && elem.unfittedWordWrap === undefined;
-    const rectId = shapeId(elemIdx, heightHint + inset + header + gridSuffix + (savedBox ? "_flow" : ""));
+    const wrap = tableCaptionSuffix(layouts);
+    const rectId = shapeId(elemIdx, heightHint + inset + wrap + header + gridSuffix + (savedBox ? "_flow" : ""));
     return `<w:r>
   <w:pict>
     <${tag} id="${rectId}"

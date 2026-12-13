@@ -290,6 +290,13 @@ export interface CanvasCellLineBox {
   hasPicture?: boolean;
 }
 
+/** How to measure a caption when its drawing or part of its text is on another page. */
+export type CaptionPitch = "nominal" | "hangul" | "flow" | "unmeasured";
+export interface CaptionContinuation {
+  start?: CaptionPitch;
+  end?: CaptionPitch;
+}
+
 export interface CanvasCellParagraph {
   /** A picture-only Word paragraph takes its font from the paragraph mark. */
   pictureFonts?: Pick<CanvasTextRun, "fontFamily" | "eastAsiaFontFamily" | "highAnsiFontFamily">;
@@ -300,6 +307,8 @@ export interface CanvasCellParagraph {
   singleLineOffsetPt?: number;
   /** Measured multi-line paragraph with exact spacing. Soft wraps stay editable. */
   wrappedLines?: { count: number; firstLineLeadingPt: number; boxes?: CanvasCellLineBox[] };
+  /** A soft-wrapped caption continues across this cell's page boundary. */
+  captionContinuation?: CaptionContinuation;
   /** Text with automatic spacing. heightPt is the last line's pitch. */
   autoLines?: {
     count: number;

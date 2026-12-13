@@ -1,7 +1,7 @@
 import { gridTrackSizes } from "../geometry/gridTrackSizes.js";
 import JSZip from "jszip";
 import { lineFromEndpoints } from "../geometry/lineGeometry.js";
-import { restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
+import { captionContinuation, restoreTableGrid, wordTableId } from "../geometry/vmlTableGrid.js";
 import { readLineHeightHint } from "../geometry/vmlLineHeight.js";
 import { tableEdges } from "../geometry/tableEdges.js";
 import { wordHangulProjection } from "../utils/scriptFonts.js";
@@ -18,6 +18,7 @@ import {
   CanvasTableCell,
   CanvasBorder,
   CanvasCellParagraph,
+  CaptionContinuation,
   CanvasParagraphIndent,
   CanvasResource,
   CanvasStyle,
@@ -674,7 +675,8 @@ function measureParagraphTabs(
 /** Measure pictures as one character each in both cells and textboxes. */
 function measurePictureParagraph(
   runs: CanvasTextRun[], style: PartialParagraphStyle, width: number, indent: CanvasParagraphIndent,
-  target: "cell" | "flow" = "cell", pictureMark?: CanvasTextRun
+  target: "cell" | "flow" = "cell", pictureMark?: CanvasTextRun,
+  continuation?: CaptionContinuation
 ) {
   const box = wordTextBox(0, width, indent);
   // The enclosing run can carry an arbitrary editing font. Measure the
@@ -695,8 +697,12 @@ function measurePictureParagraph(
   const measuredFixed = fixed && tallest && (tallest <= fixed || !runs.some(r => r.inlinePicture));
   const wrappedLines: CanvasCellParagraph["wrappedLines"] = measuredFixed && lines.length > 1
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
-  const autoLines = pictureMark ? wordBarePictureLines(pictureMark, measured, lines)
-    : style.lineHeightRule === "auto" ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split) : undefined;
+  const unmeasured = continuation?.start === "unmeasured" || continuation?.end === "unmeasured";
+  const autoLines = unmeasured ? undefined
+    : pictureMark ? wordBarePictureLines(pictureMark, measured, lines)
+    : style.lineHeightRule === "auto"
+      ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split, continuation)
+      : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
     const onlyPictures = runs.some(r => r.inlinePicture) && runs.every(r => !/[^\r\n]/.test(r.text));
@@ -2562,7 +2568,8 @@ export class DocxCanvasParser {
     const heightHint = readLineHeightHint(vmlId);
     const shapeId = heightHint?.shapeId ?? vmlId;
     const cellShape = cellAddress
-      ? shapeId.match(/^s_\d+_\d+(?:_inset(\d+))?(?:_hdr(\d+)(?:_grid_(.*))?)?$/) : undefined;
+      ? shapeId.match(/^s_\d+_\d+(?:_inset(?<inset>\d+))?(?:_wrap(?<wrap>[nhfu0]{2}))?(?:_hdr(?<header>\d+)(?:_grid_(?<grid>.*))?)?$/)?.groups
+      : undefined;
     const savedCell = savedRect && cellShape && cellAddress;
     const exportedShapeId = /^s_\d+_\d+$/.test(shapeId);
     // Use the story position in alt only for exported shapes, including
@@ -2652,11 +2659,11 @@ export class DocxCanvasParser {
     // separate lines. Read the current VML, including edits made in Word.
     // Older exports have no header marker. Leave generic canvas cells alone.
     const wordCell = cellShape && cellAddress && (wordStory || wordTableId.test(cellAddress[1])) &&
-      (savedRect || cellShape[2] !== undefined || /_Cell_\d+_\d+$/.test(titleText ?? ""));
+      (savedRect || cellShape.header !== undefined || /_Cell_\d+_\d+$/.test(titleText ?? ""));
     const cellInfo: Pick<VmlElement, "tableHeaderRows" | "tableGrid" | "cellOutline"> = {};
-    if (cellShape?.[2] !== undefined) cellInfo.tableHeaderRows = Number(cellShape[2]);
+    if (cellShape?.header !== undefined) cellInfo.tableHeaderRows = Number(cellShape.header);
     if (wordCell) {
-      if (cellShape[3]) cellInfo.tableGrid = cellShape[3];
+      if (cellShape.grid) cellInfo.tableGrid = cellShape.grid;
       cellInfo.cellOutline = strokeWidth && strokeWidth > 0
         ? readGridBorder(frame, strokeColor ?? "#000000", strokeWidth)
         : { color: "#000000", widthPt: 0, style: "NONE" };
@@ -2796,8 +2803,8 @@ export class DocxCanvasParser {
       }
       // Restore the Word grid margin before measuring soft wraps. Older
       // exports use unadjusted insets and have no correction in their id.
-      if (innerPaddingPt && cellShape?.[1]) {
-        const correction = twipToPt(Number(cellShape[1]));
+      if (innerPaddingPt && cellShape?.inset) {
+        const correction = twipToPt(Number(cellShape.inset));
         if (correction <= width) {
           innerPaddingPt.right = Math.round(((innerPaddingPt.right ?? 0) + correction) * 10000) / 10000;
         }
@@ -2820,10 +2827,11 @@ export class DocxCanvasParser {
     // Older canvas exports use a single flat label with manual breaks.
     // Preserve those while retaining true cell paragraphs and paragraph marks.
     if (tag === "rect" && cellIdPattern.test(elementId) && paragraphs.length &&
-        (savedCell || paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
+        (savedCell || (wordCell && cellShape.wrap) || paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
           /<w:rPr\b/.test(paragraphProperties(paragraphs[0])))) {
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
-      const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap);
+      const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap, undefined,
+        wordCell ? cellShape.wrap : undefined);
       if (authored) {
         for (const run of content.textRuns) Object.assign(run, authored);
         for (const layout of content.paragraphLayouts) Object.assign(layout, authored);
@@ -3583,7 +3591,8 @@ export class DocxCanvasParser {
       inline?: WordCellTextBoxes;
       tableTextStyle?: PartialParagraphStyle;
       repeatRun?: (run: CanvasTextRun) => CanvasTextRun;
-    }
+    },
+    wrap?: string
   ) {
     const parts: MeasuredCellParagraph[] = [];
     let previous: PartialParagraphStyle | undefined;
@@ -3609,28 +3618,47 @@ export class DocxCanvasParser {
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
       // Inline text boxes reserve transparent pictures but have their own
       // baseline. Use the mark only for actual picture paragraphs.
-      const bare = !label && pRuns.some(r => r.inlinePicture) && pRuns.every(r => !/[^\r\n]/.test(r.text)) &&
+      const saved = pStyle.lineHeightRule === "auto"
+        ? captionContinuation(wrap, pIdx === 0, pIdx === tcParaXmls.length - 1) : undefined;
+      const bare = !saved && !label && pRuns.some(r => r.inlinePicture) && pRuns.every(r => !/[^\r\n]/.test(r.text)) &&
         !pXml.includes("<w:txbxContent");
       const auto = pStyle.lineHeightRule === "auto";
       const explicitFonts = /<w:(?:rFonts|rStyle)\b/.test(markXml ?? "");
       const pictureMark = bare && (auto || explicitFonts)
         ? { ...wordRunStyle(markXml ?? "", pStyle, styleSheet), text: "" } : undefined;
-      let pictureFonts: WordFonts | undefined;
-      if (pictureMark && (explicitFonts || pStyle.fontFamily || pStyle.eastAsiaFontFamily || pStyle.highAnsiFontFamily)) {
-        const { fontFamily, eastAsiaFontFamily, highAnsiFontFamily } = pictureMark;
-        pictureFonts = { fontFamily, eastAsiaFontFamily, highAnsiFontFamily };
-      }
       // A final blank line inherits the paragraph defaults, not the font of
       // the break above it. Only materialize this mark for a measured caption.
       const captionMark = auto && !mark && !bare && /[\r\n]$/.test(pRuns.at(-1)?.text ?? "") &&
         pRuns.some(r => r.inlinePicture) && !pXml.includes("<w:txbxContent")
         ? { ...wordRunStyle(markXml ?? "", pStyle, styleSheet), text: "", paragraphMark: true } : undefined;
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
-      const measure = (runs: CanvasTextRun[], first: boolean, last: boolean, target: "cell" | "flow" = "cell") => {
+      const measure = (
+        runs: CanvasTextRun[], first: boolean, last: boolean, target: "flow" | "cell" = "cell",
+        continuation?: CaptionContinuation
+      ) => {
         const measuredRuns = !pRuns.length && mark && auto ? [mark] : last && captionMark ? [...runs, captionMark] : runs;
         const fragmentIndent = first ? indent : continuedIndent(indent)!;
+        // When a small picture ends up alone, its line still uses the
+        // caption's text face. Store that face on the editable Word mark.
+        let lineMark: CanvasTextRun | undefined = pictureMark;
+        if (target === "flow" && native && runs.length && runs.every(r => r.inlinePicture) &&
+            !pRuns.some(r => /[\r\n]/.test(r.text))) {
+          const text = pRuns.find(r => !r.inlinePicture && r.text);
+          if (text) {
+            const fontFamily = /\p{Script=Hangul}/u.test(text.text)
+              ? text.eastAsiaFontFamily ?? text.fontFamily : text.fontFamily;
+            lineMark = { ...text, fontFamily, text: "" };
+            continuation = undefined;
+          }
+        }
+        let pictureFonts: WordFonts | undefined;
+        if (lineMark && (lineMark !== pictureMark || explicitFonts ||
+            pStyle.fontFamily || pStyle.eastAsiaFontFamily || pStyle.highAnsiFontFamily)) {
+          const { fontFamily, eastAsiaFontFamily, highAnsiFontFamily } = lineMark;
+          pictureFonts = { fontFamily, eastAsiaFontFamily, highAnsiFontFamily };
+        }
         const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent, target,
-          auto ? pictureMark : undefined);
+          auto ? lineMark : undefined, continuation);
         if (last && captionMark && layout.autoLines?.metrics) runs = measuredRuns;
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;
@@ -3643,18 +3671,19 @@ export class DocxCanvasParser {
             breakHangulWords: native || tcParaXmls.length > 1 || layout.multiline ? layout.breakHangulWords : undefined,
             singleLineOffsetPt: layout.singleLineOffsetPt,
             autoLines: layout.autoLines,
+            captionContinuation: auto ? continuation : undefined,
             wrappedLines: layout.wrappedLines,
             align: pStyle.align ?? "left", spaceBeforePt: before, spaceAfterPt: after,
             lineHeightPt: pStyle.lineHeightPt, lineHeightRule: pStyle.lineHeightRule,
             lineHeightPct: pStyle.lineHeightPct, pictureFonts,
-            fontSizePt: pictureFonts ? pictureMark?.fontSizePt : markSize > 0 ? markSize : pStyle.fontSizePt,
+            fontSizePt: pictureFonts ? lineMark?.fontSizePt : markSize > 0 ? markSize : pStyle.fontSizePt,
           },
         };
         if (native && boxes?.length && first && last) native.boxes.set(part.layout, boxes);
         native?.inline?.measure(part, layout.lines, innerWidth, fragmentIndent);
         return { part, lines: layout.lines };
       };
-      const { part, lines } = measure(pRuns, true, true);
+      const { part, lines } = measure(pRuns, true, true, saved ? "flow" : "cell", saved);
       if (repeat) {
         // The displayed PAGE can move past a stop or make it reachable again.
         // Keep the original tokens, including tabs that fell back to spaces.
@@ -3678,11 +3707,27 @@ export class DocxCanvasParser {
           .reduce((n, run) => n + run.text.length, 0));
         // A cut can leave the picture on another page. Its text-only lines
         // still need the same font metrics as in the unsplit paragraph.
-        const mixed = !bare && part.layout.autoLines?.metrics && pRuns.some(r => r.inlinePicture);
+        const caption = auto && !bare && pRuns.some(r => r.inlinePicture);
+        const mixed = caption && !!part.layout.autoLines?.metrics;
+        const unmeasured = caption && !mixed && !boxes?.length && !pRuns.some(r => /[\r\n]/.test(r.text));
         part.takeLines = cellLineFragments(lines.length, pStyle.widowControl ?? true, (first, end) => {
           const { textRuns } = wordTextRange(wordRunSlicer(tokens), lines, first, end);
           for (const run of textRuns) if (run.inlinePicture) run.text = run.text.slice(1);
-          const fragment = measure(textRuns, first === 0, end === lines.length, mixed ? "flow" : "cell").part;
+          let continuation: CaptionContinuation | undefined;
+          if (unmeasured) {
+            // Keep the original line boxes if the complete caption could
+            // not be measured. A single-script slice may look measurable.
+            continuation = first ? { start: "unmeasured" } : { end: "unmeasured" };
+          } else if (mixed) {
+            const start = lines[first].captionPitch;
+            const tail = lines[end]?.captionPitch;
+            if (start || tail) continuation = { start, end: tail };
+            else if (!textRuns.some(r => r.inlinePicture)) {
+              continuation = first ? { start: "flow" } : { end: "flow" };
+            }
+          }
+          const fragment = measure(textRuns, first === 0, end === lines.length,
+            mixed ? "flow" : "cell", continuation).part;
           if (boxes?.length && offsets) {
             const anchored = boxes.filter((_, i) => offsets[i] >= lines[first].start &&
               offsets[i] < (lines[end]?.start ?? Infinity));

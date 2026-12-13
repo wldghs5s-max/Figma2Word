@@ -1,4 +1,4 @@
-import type { CanvasCellParagraph, CanvasTextRun } from "../types.js";
+import type { CaptionContinuation, CaptionPitch, CanvasCellParagraph, CanvasTextRun } from "../types.js";
 import { composeModernHangul, hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontMetrics, wordHangulProjection, wordLayoutProjection } from "../utils/scriptFonts.js";
 
 interface PageLine {
@@ -14,6 +14,7 @@ interface TextLine extends PageLine {
   hangulFit?: { width: number; syllables: number; fixedEm: number; next?: { syllables: number; gapEm: number } };
   fitSingleLine?: boolean;
   breakBeforePicture?: boolean;
+  captionPitch?: CaptionPitch;
   auto?: { size: number; spacingPct: number; leadingPt: number; hardStart: boolean; refitHangul?: boolean };
 }
 
@@ -241,9 +242,9 @@ function latinLine(face?: string) {
   }
 }
 
-function runLineMetrics(run: CanvasTextRun, empty: boolean, useLatin: boolean) {
+function runLineMetrics(run: CanvasTextRun, empty: boolean, useLatin: boolean, continuedHangul = false) {
   const face = run.eastAsiaFontFamily ?? run.fontFamily;
-  const hangul = !empty && /\p{Script=Hangul}/u.test(run.text);
+  const hangul = continuedHangul || (!empty && /\p{Script=Hangul}/u.test(run.text));
   const east = hangul ? wordFontMetrics(face) : undefined;
   // Word can save punctuation and its following space separately from
   // the Hangul it follows. ASCII punctuation uses the same face as spaces.
@@ -258,7 +259,7 @@ function runLineMetrics(run: CanvasTextRun, empty: boolean, useLatin: boolean) {
   if (useLatin && (empty || /^[\p{Script=Latin}\p{M}\x20-\x7e\t]+$/u.test(run.text))) return latinLine(run.fontFamily);
 }
 
-function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "flow") {
+function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "flow", continuedHangul = false) {
   const size = runs.reduce((max, run) => Math.max(max, run.fontSizePt ?? 10), 0);
   const mixed = runs.some(run => (run.fontSizePt ?? 10) !== size);
   let ascent = 0, descent = 0, leading = 0, pitch = 0, unmeasured = 0;
@@ -266,7 +267,7 @@ function autoLineBox(runs: CanvasTextRun[], empty: boolean, target: "cell" | "fl
     const pt = run.fontSizePt ?? 10;
     // Retain the cell default for unmeasured, uniform Latin rows.
     const useLatin = mixed || target === "flow";
-    let metrics = runLineMetrics(run, empty, useLatin);
+    let metrics = runLineMetrics(run, empty, useLatin, continuedHangul);
     if (!metrics) {
       unmeasured = Math.max(unmeasured, pt * 1.2);
       // An unknown symbol still needs its fallback height. Also account
@@ -517,11 +518,13 @@ function pictureSpacing(lines: PictureLine[], pct: number, lift: number) {
 
 /** An inline drawing sits on the text baseline. A Word line multiple
  * scales the text pitch, but not the part of the drawing above the font. */
-export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: number, lines?: TextLine[]) {
+export function wordPictureLine(
+  runs: CanvasTextRun[], picturePt: number, pct: number, lines?: TextLine[], continuedHangul = false
+) {
   const count = lines?.length ?? 1;
   const text = scriptFontRuns(runs.filter(r => !r.inlinePicture && r.text));
-  if (!text.length || !picturePt) return;
-  const { size, ascent, descent, leading, unmeasured } = autoLineBox(text, false, "flow");
+  if (!text.length || (!picturePt && !continuedHangul)) return;
+  const { size, ascent, descent, leading, unmeasured } = autoLineBox(text, false, "flow", continuedHangul);
   if (!ascent || unmeasured) return;
   const pitch = ascent + descent;
   const extra = pitch * (pct / 120 - 1);
@@ -530,10 +533,10 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
     const mixed = text.some(r => (r.fontSizePt ?? 10) !== size);
     // A compressed picture line can still hold its original drawing if
     // the descent absorbs the reduction and ordinary lines fit the em.
-    if (pct < 120 && (mixed || picturePt <= size || descent + extra < 0 || pitch + extra < size)) return;
+    if (pct < 120 && (mixed || (!continuedHangul && picturePt <= size) || descent + extra < 0 || pitch + extra < size)) return;
     for (const run of text) {
       if (/[\r\n]/.test(run.text)) return;
-      const font = runLineMetrics(run, false, true);
+      const font = runLineMetrics(run, false, true, continuedHangul);
       // Scale each line only when the measured font ratios agree.
       if (!font || Math.abs(size * font.pitch - pitch) > 1e-6 || Math.abs(size * font.descent - descent) > 1e-6) return;
     }
@@ -568,8 +571,8 @@ export function wordPictureLine(runs: CanvasTextRun[], picturePt: number, pct: n
 
 /** Keep the existing line boxes when compressed text or different script
  * metrics prevent scaling a whole wrap from a common ascent and descent. */
-export function nominalPictureWrap(runs: CanvasTextRun[], lines: TextLine[], pct: number) {
-  if (pct <= 0 || lines.length < 2 || lines.some(line => line.breakBeforePicture)) return;
+export function nominalPictureWrap(runs: CanvasTextRun[], lines: TextLine[], pct: number, continued = false) {
+  if (pct <= 0 || (!continued && lines.length < 2) || lines.some(line => line.breakBeforePicture)) return;
   const text = scriptFontRuns(runs.filter(r => !r.inlinePicture && r.text));
   const font = text[0]?.fontSizePt;
   if (!font) return;
@@ -581,7 +584,7 @@ export function nominalPictureWrap(runs: CanvasTextRun[], lines: TextLine[], pct
     if (!metrics || run.fontSizePt !== font) return;
     different ||= metrics.pitch !== first.pitch || metrics.descent !== first.descent;
   }
-  if (pct >= 120 && !different) return;
+  if (!continued && pct >= 120 && !different) return;
   const rows = pictureRowSizes(runs, lines, font, false);
   if (!rows) return;
   // Match positionInlineRow: text keeps the space below its baseline
@@ -596,7 +599,8 @@ export function nominalPictureWrap(runs: CanvasTextRun[], lines: TextLine[], pct
   // the middle is taller than the nominal text advance.
   const totalHeightPt = boxes.reduce((sum, line) => sum + line.heightPt, 0);
   const beforeLast = boxes.slice(0, -1).reduce((sum, line) => sum + line.em, 0);
-  const percent = Math.max(1, Math.round(100 * (totalHeightPt - last.heightPt) / beforeLast));
+  const advance = beforeLast ? (totalHeightPt - last.heightPt) / beforeLast : last.heightPt / last.em;
+  const percent = Math.max(1, Math.round(100 * advance));
   return { boxes, autoLines: { metrics: {
     spacingPct: [percent], firstLeadingPt: 0, lastTrailingPt: last.heightPt - last.em,
     // With a taller picture, a constant gap preserves each line's advance.
@@ -786,8 +790,18 @@ export function emptyWordLineHeight(run: CanvasTextRun) {
   return markPitch(run, autoLineBox([run], true, "flow"));
 }
 
+// A single run containing both scripts can give its Latin lines the
+// pitch of the taller Hangul face, even on a different page.
+function mixedCaptionPitch(runs: CanvasTextRun[]): CaptionPitch | undefined {
+  return runs.some(r => /\p{Script=Hangul}/u.test(r.text) && /[\p{Script=Latin}0-9]/u.test(r.text))
+    ? "hangul" : undefined;
+}
+
 /** Measure the hard lines of an editable picture paragraph, including cell captions. */
-function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: number, splitHangul: boolean) {
+function manualPictureLines(
+  runs: CanvasTextRun[], lines: TextLine[], pct: number, splitHangul: boolean,
+  continuation?: CaptionContinuation
+) {
   // The zero-width paragraph mark belongs to the last empty line, not
   // to the slice ending at the break immediately before it.
   const lastRun = runs.at(-1);
@@ -810,9 +824,16 @@ function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: numbe
     const span = terminal ? [mark!] : take(start, empty ? lines[end].start : lines[end - 1].end);
     const picture = span.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
     const group = lines.slice(i, end).map(line => ({ ...line, start: line.start - start, end: line.end - start }));
-    if (picture) {
-      const wrap = wordPictureLine(span, picture, pct, group) ?? nominalPictureWrap(span, group, pct);
+    // A page can contain just one script or just the text of a caption.
+    // Retain the original pitch only on the cut side of the hard break.
+    const continued = (!i && continuation?.start) || (end === lines.length && continuation?.end);
+    if (picture || continued) {
+      const measured = continued === "nominal" ? undefined
+        : wordPictureLine(span, picture, pct, group, continued === "hangul");
+      const wrap = measured ?? nominalPictureWrap(span, group, pct, continued === "nominal");
       if (!wrap || wrap.autoLines.metrics.breakBeforePicture) return;
+      const pitch = measured ? mixedCaptionPitch(span) : "nominal";
+      if (pitch) for (let j = i + 1; j < end; j++) lines[j].captionPitch = pitch;
       const layout = wrap.autoLines.metrics;
       for (const box of wrap.boxes) {
         metrics.push({ height: box.heightPt, leading: layout.firstLeadingPt, em: box.em, picture: layout });
@@ -848,16 +869,25 @@ function manualPictureLines(runs: CanvasTextRun[], lines: TextLine[], pct: numbe
  * intact and translate to percentages of the em only for HWPX. Apply the
  * heights to the visual lines before widow control and page splitting. */
 export function measureWordAutoLines(
-  runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow", breakHangulWords = false
+  runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow", breakHangulWords = false,
+  continuation?: CaptionContinuation
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length) return;
   clearHangulFit(runs);
+  if (continuation && continuation.start !== "flow" && continuation.end !== "flow") {
+    const fragment = manualPictureLines(runs, lines, pct, breakHangulWords, continuation);
+    if (fragment) return fragment;
+  }
   if (runs.some(r => r.inlinePicture)) {
     if (lines.length > 1 && runs.some(r => /[\r\n]/.test(r.text))) {
       return manualPictureLines(runs, lines, pct, breakHangulWords);
     }
     const picture = runs.reduce((h, r) => Math.max(h, r.inlinePicture?.heightPt ?? 0), 0);
-    return wordPictureLine(runs, picture, pct, lines)?.autoLines;
+    const wrap = wordPictureLine(runs, picture, pct, lines);
+    if (wrap && lines.length > 1 && mixedCaptionPitch(runs)) {
+      for (let i = 1; i < lines.length; i++) lines[i].captionPitch = "hangul";
+    }
+    return wrap?.autoLines;
   }
   const uniform = runs.every(r => r.fontSizePt === runs[0].fontSizePt) &&
     lines.every(line => line.height === lines[0].height);
