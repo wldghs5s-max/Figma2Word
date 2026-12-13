@@ -103,6 +103,95 @@ it("uses the table layer between back and front text boxes without leaking hidde
   }
 });
 
+function inlineBox(label: string) {
+  return textBox("drawing", label).replace(/<wp:anchor[\s\S]*?<wp:extent/, "<wp:inline><wp:extent")
+    .replace("</wp:anchor>", "</wp:inline>");
+}
+
+it("reserves space inside cells and keeps inline box contents separately editable", async () => {
+  const centered = paragraph("</w:t>" + inlineBox("First") + "<w:t>", 40)
+    .replace("<w:pPr>", '<w:pPr><w:jc w:val="center"/>');
+  const second = paragraph("A</w:t>" + inlineBox("Second") + "<w:t>B", 40);
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(row(centered, second))) {
+    const elements = canvasDocument.pages[0].elements;
+    const grid = elements.find(e => e.tableData)!;
+    const [a, b] = grid.tableData!.cells[0];
+    const pictures = [a, b].flatMap(cell => cell.textRuns.flatMap(r => r.inlinePicture ?? []));
+    expect(pictures).toHaveLength(2);
+    expect(new Set(pictures.map(p => p.imageRef)).size).toBe(1);
+    expect(b.textRuns.map(r => r.text).join("")).toBe("AB");
+    const first = elements.find(e => e.textRuns?.[0].text === "First")!;
+    expect(first.bounds).toEqual({ x: 72, y: 38, width: 96, height: 24 });
+    expect(first.zIndex).toBeGreaterThan(grid.zIndex);
+    expect(elements.find(e => e.textRuns?.[0].text === "Second")!.bounds.x).toBeGreaterThan(210);
+    const out = await JSZip.loadAsync(hwpxBuffer!);
+    const section = await out.file("Contents/section0.xml")!.async("string");
+    expect(section.match(/<hp:t>(First|Second)<\/hp:t>/g)).toHaveLength(2);
+    expect(section.match(/<hp:tbl\b[\s\S]*?<\/hp:tbl>/)![0]).not.toMatch(/First|Second/);
+  }
+});
+
+it("keeps a cell's inline box with its own line through a row cut", async () => {
+  const values = labels(29);
+  values[22] = "</w:t>" + inlineBox("Later") + "<w:t>";
+  const cell = paragraph(values.join("</w:t><w:br/><w:t>"));
+  for (const { canvasDocument } of await bothPaths(row(cell, paragraph("B")))) {
+    const labels = canvasDocument.pages.map(p => p.elements.filter(e => e.textRuns?.[0].text === "Later"));
+    expect(labels.map(list => list.length)).toEqual([0, 1]);
+    // Left page margin plus Word's default cell inset of 5.4 pt.
+    expect(labels[1][0].bounds).toMatchObject({ x: 35.4, y: 50 });
+  }
+});
+
+it("resolves page fields inside each repeated inline text box on its own sheet", async () => {
+  const field = '<w:fldSimple w:instr="PAGE"><w:r><w:t>0</w:t></w:r></w:fldSimple>';
+  const number = inlineBox("Page").replace("<w:r><w:t>Page</w:t></w:r>", field);
+  const first = paragraph("</w:t>" + number + "<w:t>", 30);
+  const rows = row(first, paragraph("Header"), "<w:tblHeader/>") + row(lines(24), paragraph("B"));
+  for (const { canvasDocument } of await bothPaths(rows)) {
+    const values = canvasDocument.pages.map(page => page.elements
+      .filter(e => !e.tableData && e.textRuns?.[0]?.text !== "End")
+      .map(e => e.textRuns?.map(r => r.text).join("")));
+    expect(values).toEqual([["1"], ["2"]]);
+  }
+});
+
+it("keeps in-front anchors above the inline layer even when relativeHeight is zero", async () => {
+  const front = textBox("drawing", "Front").replace('relativeHeight="15"', 'relativeHeight="0" behindDoc="0"');
+  const cell = paragraph("</w:t>" + front + inlineBox("Inline") + "<w:t>", 30);
+  for (const { canvasDocument } of await bothPaths(row(cell, paragraph("B")))) {
+    const elements = canvasDocument.pages[0].elements;
+    expect(elements.map(e => e.tableData ? "Table" : e.textRuns?.[0].text)).toEqual(["Table", "Inline", "Front", "End"]);
+  }
+});
+
+it.each([true, false])("keeps inner drawings from closing the outer cell box early (hidden %s)", async hidden => {
+  const icon = '<w:drawing><wp:inline><wp:extent cx="12700" cy="12700"/>' +
+    '<a:graphic><a:graphicData><pic:pic/></a:graphicData></a:graphic></wp:inline></w:drawing>';
+  const nested = inlineBox("Inner").replace("<w:t>Inner", icon + "</w:r><w:r><w:t>Inner")
+    .replace("<a:graphic>", '<wp:docPr hidden="' + (hidden ? 1 : 0) + '"/><a:graphic>');
+  const cell = paragraph("L</w:t>" + nested + "<w:t>R", 30);
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(row(cell, paragraph("B")))) {
+    const { elements } = canvasDocument.pages[0];
+    const runs = elements.find(e => e.tableData)!.tableData!.cells[0][0].textRuns;
+    expect(runs.map(r => r.text).join("")).toBe("LR");
+    expect(runs.some(r => r.inlinePicture)).toBe(!hidden);
+    const out = await JSZip.loadAsync(hwpxBuffer!);
+    const xml = await out.file("Contents/section0.xml")!.async("string");
+    expect(xml.match(/Inner/g) ?? []).toHaveLength(hidden ? 0 : 1);
+  }
+});
+
+it("ignores hidden inline shapes and leaves no empty space for them", async () => {
+  const hidden = inlineBox("Private").replace("<a:graphic>", '<wp:docPr hidden="1"/><a:graphic>');
+  const { canvasDocument } = await convert(row(paragraph("L</w:t>" + hidden + "<w:t>R"), paragraph("B")));
+  const { elements } = canvasDocument.pages[0];
+  const runs = elements.find(e => e.tableData)!.tableData!.cells[0][0].textRuns;
+  expect(runs.some(r => r.inlinePicture)).toBe(false);
+  expect(runs.map(r => r.text).join("")).toBe("LR");
+  expect(elements.some(e => e.textRuns?.[0].text === "Private")).toBe(false);
+});
+
 it("continues the columns of an oversized row independently and places subsequent rows after the final part", async () => {
   const rows = row(lines(46), lines(24, "B")) + row(paragraph("Last"), paragraph("Cell"));
   for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {

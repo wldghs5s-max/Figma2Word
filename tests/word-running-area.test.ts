@@ -192,6 +192,29 @@ it.each(["header", "footer"])("does not move a page-relative text box with its %
   }
 });
 
+it.each(["header", "footer"])("moves inline boxes with the repeated %s table", async kind => {
+  const box = '<w:drawing><wp:inline><wp:extent cx="762000" cy="254000"/><a:graphic><a:graphicData>' +
+    '<wps:wsp><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent>' +
+    paragraph("Badge", 12) + '</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>';
+  const table = '<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>' +
+    paragraph("</w:t>" + box + "<w:t>", 30) + '</w:tc></w:tr></w:tbl>';
+  const input = paragraph("Body").repeat(10) + section(reference(kind));
+  const result = await convert(input, { [kind]: table });
+  const writer = new DocxCanvasRenderer();
+  const via = await new CanvasPipeline().convertDocxToHwpx(await writer.renderToBuffer(result.doc));
+  for (const pages of [result.pages, via.canvasDocument.pages]) {
+    expect(pages).toHaveLength(2);
+    for (const page of pages) {
+      const badges = page.elements.filter(e => e.textRuns?.[0].text === "Badge");
+      expect(badges).toHaveLength(1);
+      expect(badges[0]).toMatchObject({
+        bounds: { x: 25.4, y: kind === "header" ? 14 : 164, width: 60, height: 20 },
+        wordStory: { kind },
+      });
+    }
+  }
+});
+
 it("does not reserve body space for an anchored header drawing", async () => {
   const fixed = '<w:p><w:r><w:drawing><wp:anchor><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
     '<wp:positionV relativeFrom="page"><wp:posOffset>381000</wp:posOffset></wp:positionV><wp:extent cx="381000" cy="762000"/>' +

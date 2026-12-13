@@ -29,6 +29,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMarkup } from "./wordXml.js";
 import { wordDocumentTitle } from "./wordDocumentTitle.js";
+import { WordCellTextBoxes } from "./wordCellTextBoxes.js";
 import { currentWordProperties, visibleWordContent } from "./wordVisibleContent.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
@@ -430,8 +431,10 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
 function* paragraphParts(xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet) {
   let cursor = 0;
   let runPrefix = "";
-  for (const object of xml.matchAll(/<w:(pict|drawing)\b[^>]*>[\s\S]*?<\/w:\1>/g)) {
-    const chunk = runPrefix + xml.slice(cursor, object.index);
+  // A text box may contain another drawing. Keep its whole story inside
+  // the outer object, including when the outer object is hidden.
+  for (const object of outerWordElements<"pict" | "drawing">(xml, /<\/?w:(pict|drawing)(?:\s[^>]*?)?\/?>/g)) {
+    const chunk = runPrefix + xml.slice(cursor, object.start);
     const lastRun = [...chunk.matchAll(/<\/?w:r(?:\s[^>]*)?\/?>/g)].at(-1);
     const open = lastRun && !lastRun[0].startsWith("</") && !lastRun[0].endsWith("/>");
     runPrefix = "";
@@ -442,10 +445,10 @@ function* paragraphParts(xml: string, style: PartialParagraphStyle, sheet: WordS
       runPrefix = lastRun[0] + (properties ?? "");
     }
     yield { kind: "text" as const, xml: open ? chunk + "</w:r>" : chunk };
-    const inlinePictureStyle = properties && object[1] === "drawing" && object[0].includes("<wp:inline")
+    const inlinePictureStyle = properties && object.kind === "drawing" && object.xml.includes("<wp:inline")
       ? wordRunStyle(properties, style, sheet) : undefined;
-    yield { kind: object[1] as "pict" | "drawing", xml: object[0], inlinePictureStyle };
-    cursor = object.index + object[0].length;
+    yield { kind: object.kind, xml: object.xml, inlinePictureStyle };
+    cursor = object.start + object.xml.length;
   }
   yield { kind: "text" as const, xml: runPrefix + xml.slice(cursor) };
 }
@@ -1481,7 +1484,12 @@ function anchorPosition(
 
 type CellBox = { xml: string; run: number; behind: boolean };
 type CellBoxes = WeakMap<CanvasCellParagraph, CellBox[]>;
-type NativeTable = WordTableSource & { boxes: CellBoxes };
+type NativeTable = WordTableSource & { boxes: CellBoxes; inline?: WordCellTextBoxes };
+
+function hiddenDrawing(xml: string) {
+  const props = parseXmlAttributes(xml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
+  return /^(1|true|on)$/i.test(props.hidden ?? "");
+}
 
 /** Only detach floating text boxes with page coordinates. A VML picture
  * can contain several shapes, including ones that still belong to the run. */
@@ -1502,8 +1510,7 @@ function collectCellBoxes(xml: string, kind: "pict" | "drawing", run: number, bo
   const h = xml.match(/<wp:positionH\b[^>]*>/)?.[0];
   const v = xml.match(/<wp:positionV\b[^>]*>/)?.[0];
   if (!h || !v || parseXmlAttributes(h).relativeFrom !== "page" || parseXmlAttributes(v).relativeFrom !== "page") return xml;
-  const props = parseXmlAttributes(xml.match(/<wp:docPr\b[^>]*>/)?.[0] ?? "");
-  if (!/^(1|true|on)$/i.test(props.hidden ?? "")) {
+  if (!hiddenDrawing(xml)) {
     boxes.push({ xml, run, behind: /^(1|true|on)$/i.test(parseXmlAttributes(anchor).behindDoc ?? "") });
   }
   return "";
@@ -1603,6 +1610,8 @@ export class DocxCanvasParser {
 
     // 1. Load relationships for images with attribute-order agnostic XML parsing
     const resources: Record<string, CanvasResource> = Object.create(null);
+    const inlineBoxes = new WordCellTextBoxes(resources);
+    const trialBoxes = new WordCellTextBoxes({});
     const resourcesByPart = new Map<string, string>();
     const partTypes = new Map<string, string>();
     const extensionTypes = new Map<string, string>();
@@ -1786,7 +1795,8 @@ export class DocxCanvasParser {
         }
         const blocks = story.blocks.map(b => ({ ...b, xml: expandPageFields(b.xml, fields, running.format) }));
         const { elements, extent } = this.layoutRunningContent(
-          blocks, number, size, margin, kind, running, styleSheet, numberingXml, story.images
+          blocks, number, size, margin, kind, running, styleSheet, numberingXml, story.images,
+          page ? inlineBoxes : trialBoxes
         );
         page?.elements.push(...elements);
         // Negative Word margins specify an exact inset and permit overlap.
@@ -1885,7 +1895,7 @@ export class DocxCanvasParser {
       if (block.kind === "tbl") {
         const spec = getActivePageSpec();
         const contentW = Math.max(100, spec.width - spec.margin.left - spec.margin.right);
-        const table = this.parseNativeWordTable(content, spec.margin.left, contentW, styleSheet, numbering, relsMap,
+        const table = this.parseNativeWordTable(content, spec.margin.left, contentW, styleSheet, numbering, relsMap, inlineBoxes,
           bodyFields.present ? run => bodyFields.repeatedRun(run, pageStart.displayed + 1) : undefined);
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
@@ -2780,7 +2790,7 @@ export class DocxCanvasParser {
 
   private paragraphRunsWithPictures(
     xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>,
-    tabTokens?: Set<CanvasTextRun>, boxes?: CellBox[]
+    tabTokens?: Set<CanvasTextRun>, boxes?: CellBox[], inline?: WordCellTextBoxes
   ): CanvasTextRun[] {
     if (!xml.includes("<w:drawing") && !tabTokens && !boxes) return this.extractRunsFromParagraphXml(xml, style, sheet, width);
     if (xml.includes("<w:tab")) tabTokens ??= new Set();
@@ -2792,15 +2802,18 @@ export class DocxCanvasParser {
       if (part.kind !== "drawing") {
         runs.push(...this.extractRunsFromParagraphXml(content, style, sheet, width, tabTokens));
       } else if (content.includes("<wp:inline")) {
+        const textBox = inline && content.includes("<wps:txbx") && !content.includes("<wpg:wgp");
+        if (textBox && hiddenDrawing(content)) continue;
         for (const picture of this.parseDrawingElements(content, box, 0, images, 0, 0, sheet)) {
-          if (!picture.imageRef) continue;
+          const inlinePicture = picture.imageRef ? {
+            imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
+          } : textBox && picture.textRuns?.some(r => r.text) ? inline.reserve(picture) : undefined;
+          if (!inlinePicture) continue;
           runs.push({
             text: "", fontSizePt: style.fontSizePt, lineHeightRule: style.lineHeightRule,
             lineHeightPct: style.lineHeightPct, lineHeightPt: style.lineHeightPt,
             ...part.inlinePictureStyle,
-            inlinePicture: {
-              imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
-            },
+            inlinePicture,
           });
         }
       }
@@ -2937,7 +2950,8 @@ export class DocxCanvasParser {
   private layoutRunningContent(
     blocks: BodyBlock[], pageNumber: number, size: { width: number; height: number },
     margin: Required<CanvasPadding>, kind: "header" | "footer",
-    running: RunningContent, styles: WordStyleSheet, numberingXml: string, images: Map<string, string>
+    running: RunningContent, styles: WordStyleSheet, numberingXml: string, images: Map<string, string>,
+    inlineBoxes: WordCellTextBoxes
   ) {
     const elements: CanvasElement[] = [];
     const width = Math.max(24, size.width - margin.left - margin.right);
@@ -2951,13 +2965,10 @@ export class DocxCanvasParser {
       if (block.kind === "tbl") {
         cursor += previous?.spaceAfterPt ?? 0;
         previous = undefined;
-        const table = this.parseNativeWordTable(block.xml, margin.left, width, styles, numbering, images);
+        const table = this.parseNativeWordTable(block.xml, margin.left, width, styles, numbering, images, inlineBoxes);
         if (!table) continue;
         for (const part of wordTableFragments(table)) {
-          for (const element of this.tableElements(table, part, i, cursor, 0, pageNumber, spec, images, styles)) {
-            elements.push(element);
-            if (!element.tableData) fixed.add(element);
-          }
+          elements.push(...this.tableElements(table, part, i, cursor, 0, pageNumber, spec, images, styles, fixed));
           cursor += part.extent;
           bottom = cursor;
         }
@@ -3125,7 +3136,7 @@ export class DocxCanvasParser {
     sheet: WordStyleSheet,
     inlinePictureStyle?: CanvasElement["inlinePictureStyle"]
   ): CanvasElement[] {
-    const drawings = Array.from(pXml.matchAll(/<w:drawing\b[\s\S]*?<\/w:drawing>/g)).map((m) => m[0]);
+    const drawings = outerWordElements(pXml, /<\/?w:(drawing)(?:\s[^>]*?)?\/?>/g).map(d => d.xml);
     const elements: CanvasElement[] = [];
     const contentWidthPt = page.width - page.margin.left - page.margin.right;
 
@@ -3240,7 +3251,7 @@ export class DocxCanvasParser {
   private tableElements(
     table: NativeTable, part: WordTableFragment, block: number, y: number, z: number,
     pageNumber: number, page: { width: number; height: number; margin: Required<CanvasPadding> },
-    images: Map<string, string>, sheet: WordStyleSheet
+    images: Map<string, string>, sheet: WordStyleSheet, fixed?: Set<CanvasElement>
   ) {
     const grid = wordTableElement(table, part, block, y, z);
     const behind: CanvasElement[] = [];
@@ -3254,12 +3265,17 @@ export class DocxCanvasParser {
           : this.parseDrawingElements(box.xml, page, 0, images, 0, block, sheet)[0];
         if (!element) continue;
         element.id = id;
+        fixed?.add(element);
         (box.behind ? behind : front).push(element);
       }
     }
-    if (!front.length && !behind.length) return [grid];
+    const inline = table.inline?.place(part.data, grid.bounds) ?? [];
+    for (const [i, element] of inline.entries()) {
+      element.id = grid.id + "_box_" + pageNumber + "_" + (behind.length + front.length + i);
+    }
+    if (!front.length && !behind.length && !inline.length) return [grid];
     const byLayer = (a: CanvasElement, b: CanvasElement) => a.zIndex - b.zIndex;
-    const elements = [...behind.sort(byLayer), grid, ...front.sort(byLayer)];
+    const elements = [...behind.sort(byLayer), grid, ...inline, ...front.sort(byLayer)];
     elements.forEach((element, i) => { element.zIndex = z + i; });
     return elements;
   }
@@ -3270,6 +3286,7 @@ export class DocxCanvasParser {
     native?: {
       numbering: WordNumbering;
       boxes: CellBoxes;
+      inline?: WordCellTextBoxes;
       tableTextStyle?: PartialParagraphStyle;
       repeatRun?: (run: CanvasTextRun) => CanvasTextRun;
     }
@@ -3293,13 +3310,14 @@ export class DocxCanvasParser {
       const stops = repeat && leftTabStops(pStyle);
       const tabTokens = stops && new Set<CanvasTextRun>();
       const boxes: CellBox[] | undefined = native && pXml.includes("<w:txbxContent") ? [] : undefined;
-      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens, boxes);
+      const pRuns = this.paragraphRunsWithPictures(pXml, pStyle, styleSheet, box.followingWidth, images, tabTokens, boxes, native?.inline);
       prependListLabel(pRuns, label, indent.firstLinePt, () => wordRunStyle(markXml ?? "", pStyle, styleSheet));
       const mark = endMarkRun(pXml, pRuns, pStyle, styleSheet);
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
       const measure = (runs: CanvasTextRun[], first: boolean, last: boolean) => {
         const measuredRuns = !pRuns.length && mark && pStyle.lineHeightRule === "auto" ? [mark] : runs;
-        const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, first ? indent : continuedIndent(indent)!);
+        const fragmentIndent = first ? indent : continuedIndent(indent)!;
+        const layout = measurePictureParagraph(measuredRuns, measuredStyle, innerWidth, fragmentIndent);
         const before = first ? spaceBeforePt : 0;
         const after = last ? spaceAfterPt : 0;
         const part: MeasuredCellParagraph = {
@@ -3318,6 +3336,7 @@ export class DocxCanvasParser {
           },
         };
         if (native && boxes?.length && first && last) native.boxes.set(part.layout, boxes);
+        native?.inline?.measure(part, layout.lines, innerWidth, fragmentIndent);
         return { part, lines: layout.lines };
       };
       const { part, lines } = measure(pRuns, true, true);
@@ -3366,6 +3385,7 @@ export class DocxCanvasParser {
     styleSheet: WordStyleSheet,
     numbering: WordNumbering,
     images: Map<string, string>,
+    inlineBoxes: WordCellTextBoxes,
     repeatRun?: (run: CanvasTextRun) => CanvasTextRun
   ): NativeTable | null {
     const grid = wordTableGrid(tblXml);
@@ -3388,6 +3408,7 @@ export class DocxCanvasParser {
     const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();
     const splitParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const boxes: CellBoxes = new WeakMap();
+    const inline = tblXml.includes("<wp:inline") && tblXml.includes("<wps:txbx") ? inlineBoxes : undefined;
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
     const firstBodyRow = rows.findIndex(row => !isWordToggleEnabled(row.trPr, "w:tblHeader"));
@@ -3454,7 +3475,7 @@ export class DocxCanvasParser {
         const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
         const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, {
-          numbering, boxes, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
+          numbering, boxes, inline, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
         });
         const neededCellH = Math.max(1, height);
         if (!fixedRows.has(r) && !vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH);
@@ -3508,7 +3529,7 @@ export class DocxCanvasParser {
     }
 
     return {
-      x: tableX, width: tableTotalW, boxes,
+      x: tableX, width: tableTotalW, boxes, inline,
       headerRowCount,
       repeatHeader: !dynamicCells.size ? undefined : () => {
         const heights = rowHeightsPt.slice(0, headerRowCount);

@@ -326,14 +326,14 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
       : rowHeightsPt[cell.row];
     cell.heightPt = Math.round(total * 100) / 100;
   }
-  const data: CanvasTableData = {
+  const data = {
     rowCount: cells.length,
     headerRowCount: repeat || Math.max(0, Math.min(end, table.headerRowCount) - start),
     colCount: table.colWidthsPt.length,
     colWidthsPt: table.colWidthsPt,
     rowHeightsPt,
     cells,
-  };
+  } satisfies CanvasTableData;
   const height = Math.round(rowHeightsPt.reduce((a, b) => a + b, 0) * 100) / 100;
   const above = tops[0];
   const below = bottoms[bottoms.length - 1];

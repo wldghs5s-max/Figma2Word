@@ -17,6 +17,10 @@ export function decodeBase64(b64: string): Uint8Array {
   return bytes;
 }
 
+export function transparentPixelPng(): Uint8Array {
+  return decodeBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=");
+}
+
 export function decodeDataUrl(source: string): { mime?: string; bytes: Uint8Array } | null {
   if (!source.startsWith("data:")) return null;
   const comma = source.indexOf(",");

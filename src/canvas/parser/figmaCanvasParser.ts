@@ -20,7 +20,7 @@ import {
 import { isA4Ratio } from "../../pipeline/index.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
 import { clipLine } from "../geometry/lineGeometry.js";
-import { decodeBase64, decodeDataUrl } from "../utils/binaryUtils.js";
+import { decodeDataUrl, transparentPixelPng } from "../utils/binaryUtils.js";
 import { layoutText } from "../utils/scriptFonts.js";
 import { imageFormat } from "../utils/imageMetadata.js";
 import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine.js";
@@ -1834,10 +1834,7 @@ export class FigmaCanvasParser {
         data = new Uint8Array(0);
       }
     } else {
-      // 1x1 transparent placeholder
-      data = decodeBase64(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
-      );
+      data = transparentPixelPng();
     }
 
     const format = imageFormat(data, mimeType);
