@@ -37,6 +37,11 @@ export function leftTabStops(style: WordIndent & { tabStops?: WordTabStop[]; ali
 export function measureLeftTabs(
   runs: CanvasTextRun[], tabs: Set<number>, stops: number[], width?: number, splitHangul = false
 ) {
+  // Match the object offsets used by wordTextLines without putting a
+  // replacement character into the editable text of a picture run.
+  if (runs.some(r => r.inlinePicture)) {
+    runs = runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" + r.text } : r);
+  }
   let cursor = 0;
   for (const [index, run] of runs.entries()) {
     if (tabs.has(index)) {

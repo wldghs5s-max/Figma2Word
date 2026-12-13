@@ -27,6 +27,41 @@ it("preserves an explicit kerning reset beside a size threshold in body text", a
   }
 });
 
+async function tabbedPicture(table: boolean, secondStop: boolean, lineBreak = false) {
+  const zip = await JSZip.loadAsync(await makeInlineReport());
+  const source = await zip.file("word/document.xml")!.async("string");
+  const image = source.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0]
+    .replaceAll('cx="152400"', 'cx="304800"').replaceAll('cy="152400"', 'cy="101600"');
+  const tab = (pt: number) => '<w:tab w:val="left" w:pos="' + pt * 20 + '"/>';
+  const p = '<w:p><w:pPr><w:tabs>' + (secondStop ? tab(24) : "") + tab(72) +
+    '</w:tabs><w:spacing w:line="400" w:lineRule="exact" w:before="0" w:after="0"/></w:pPr>' +
+    '<w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New"/><w:sz w:val="24"/></w:rPr>' +
+    '<w:t>A</w:t>' + image + (lineBreak ? "<w:br/>" : "") + '<w:t>B</w:t><w:tab/><w:t>XYZ</w:t></w:r></w:p>';
+  const body = table ? '<w:tbl><w:tblPr><w:tblCellMar><w:left w:type="dxa" w:w="0"/><w:right w:type="dxa" w:w="0"/>' +
+    '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="2080"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>' : p;
+  zip.file("word/document.xml", source.replace(/<w:body>[\s\S]*?<w:sectPr>/,
+    '<w:body>' + body + '<w:p><w:r><w:t>Next</w:t></w:r></w:p><w:sectPr>').replace('w:w="8400"', 'w:w="3280"'));
+  return roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+}
+
+it.each([[false, false], [true, false], [false, true], [true, true]])(
+  "advances to the next stop from text and a picture in the same run, cell=%s multiple=%s", async (cell, multiple) => {
+    const { word, hwpx, direct } = await tabbedPicture(cell, multiple);
+    for (const bytes of hwpx) {
+      const xml = await (await JSZip.loadAsync(bytes)).file("Contents/section0.xml")!.async("string");
+      expect(xml.match(/<hp:tab width="3360"/g)).toHaveLength(1);
+      expect(xml.match(/<hp:pic\b/g)).toHaveLength(1);
+    }
+    expect(word).toContain('<w:tab w:val="left" w:pos="1440"/>');
+    expect(direct.pages[0].elements.at(-1)!.bounds.y).toBe(50);
+  }
+);
+
+it("resets the tab origin on a hard break after a picture", async () => {
+  const { section } = await tabbedPicture(false, false, true);
+  expect(section).toContain('<hp:tab width="6480"');
+});
+
 it("uses actual text advances for left, centered and right-aligned inline rows", async () => {
   const { canvasDocument } = await new CanvasPipeline().convertDocxToHwpx(await makeInlineAlignmentReport());
   const elements = canvasDocument.pages[0].elements;

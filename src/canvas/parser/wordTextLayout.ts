@@ -155,6 +155,7 @@ function runAdvances(run: CanvasTextRun) {
 }
 
 function advancePt(ch: string, run: CanvasTextRun, widths: ReturnType<typeof runAdvances>, wide: boolean) {
+  if (ch === "\uFFFC" && run.inlinePicture) return run.inlinePicture.widthPt;
   if (ch === "\u00ad" || /^\p{M}$/u.test(ch)) return 0;
   if (ch === "\u2011") ch = "-";
   if (ch === "\u00a0") ch = " ";

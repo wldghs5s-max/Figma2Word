@@ -465,6 +465,16 @@ function breakHangulWords(style: PartialParagraphStyle, runs: CanvasTextRun[]) {
   return undefined;
 }
 
+/** A drawing splits the XML into text chunks, but the tab ruler spans the entire line. */
+function measureParagraphTabs(
+  runs: CanvasTextRun[], tokens: Set<CanvasTextRun>, style: PartialParagraphStyle, width: number
+) {
+  const stops = leftTabStops(style);
+  if (!stops) return;
+  const tabs = new Set(runs.flatMap((r, i) => tokens.has(r) ? [i] : []));
+  if (tabs.size) measureLeftTabs(runs, tabs, stops, width, breakHangulWords(style, runs));
+}
+
 /** Measure pictures as one character each in both cells and textboxes. */
 function measurePictureParagraph(
   runs: CanvasTextRun[], style: PartialParagraphStyle, width: number, indent: CanvasParagraphIndent,
@@ -589,6 +599,7 @@ function objectRows(parts: CanvasElement[], width: number, firstWidth: number) {
 }
 
 interface InlineLayout {
+  tabTokens?: Set<CanvasTextRun>;
   id?: string;
   indent?: CanvasParagraphIndent;
   reflow: boolean;
@@ -740,6 +751,24 @@ function* measureInlineRows(
     return;
   }
   const box = wordTextBox(left, width, layout.indent);
+  const { tabTokens } = layout;
+  if (tabTokens?.size) {
+    const runs: CanvasTextRun[] = [];
+    for (const part of parts) {
+      if (part.type === "image" && part.imageRef) {
+        runs.push({ text: "", inlinePicture: {
+          imageRef: part.imageRef, widthPt: part.bounds.width, heightPt: part.bounds.height,
+        } });
+      } else if (part.textRuns) runs.push(...part.textRuns);
+    }
+    measureParagraphTabs(runs, tabTokens, style, box.followingWidth);
+    for (const part of parts) {
+      if (!part.textRuns?.some(r => tabTokens.has(r))) continue;
+      const w = Math.min(width, Math.max(1, wordTextWidth(part.textRuns)));
+      part.bounds.width = w;
+      part.bounds.height = wordTextHeight(wordTextLines(part.textRuns, w, w, style.wordWrap === false));
+    }
+  }
   // The renderer joins these fragments into one paragraph, even when its
   // first Korean run appears after a picture or a soft wrap.
   const splitHangul = parts.some(p => p.textRuns && breakHangulWords(style, p.textRuns));
@@ -1592,6 +1621,7 @@ export class DocxCanvasParser {
             fits && !/<wp:anchor\b|<w:pict\b/.test(pStr) ? [] : undefined;
           if (!pending) kept = undefined;
           let indent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
+          const tabTokens = pending && pStyle.tabStops ? new Set<CanvasTextRun>() : undefined;
           const appendRow = (elements: CanvasElement[], height: number) => {
             for (const element of elements) {
               element.bounds.y += flowCursorY + before;
@@ -1604,7 +1634,7 @@ export class DocxCanvasParser {
           };
           const finishRow = (emptyHeight = 0, breakRun?: CanvasTextRun) => {
             const rows = measureInlineRows(row, spec.margin.left, contentW, pStyle, {
-              id: hasInlineVml ? undefined : row[0]?.id, indent, reflow: !!pending, manual: splitLines, emptyHeight,
+              id: hasInlineVml ? undefined : row[0]?.id, indent, reflow: !!pending, manual: splitLines, emptyHeight, tabTokens,
             });
             for (const line of rows) {
               if (pending && !line.elements.length && breakRun) {
@@ -1626,7 +1656,7 @@ export class DocxCanvasParser {
             rowWidth += element.bounds.width;
           };
           const label = segIdx === 0 ? listLabel : undefined;
-          for (const part of this.inlineParts(pStr, pStyle, styleSheet, label, contentW, splitLines, !!pending, indent?.firstLinePt)) {
+          for (const part of this.inlineParts(pStr, pStyle, styleSheet, label, contentW, splitLines, !!pending, indent?.firstLinePt, tabTokens)) {
             if (part.kind === "break") {
               finishRow(part.height, part.breakRun);
             } else if (part.kind === "text") {
@@ -2330,7 +2360,7 @@ export class DocxCanvasParser {
   /** Keep paragraph spacing outside manual lines, including the empty line after a final break. */
   private *inlineParts(
     xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, label: WordListLabel | undefined,
-    width: number, splitLines: boolean, reflow: boolean, firstLinePt = 0
+    width: number, splitLines: boolean, reflow: boolean, firstLinePt = 0, tabTokens?: Set<CanvasTextRun>
   ) {
     const textPart = (runs: CanvasTextRun[]) => {
       // Only independent boxes need extra room. On an editable line the
@@ -2350,7 +2380,7 @@ export class DocxCanvasParser {
         yield part;
         continue;
       }
-      const runs = this.extractRunsFromParagraphXml(part.xml, style, sheet, width);
+      const runs = this.extractRunsFromParagraphXml(part.xml, style, sheet, width, tabTokens);
       prependListLabel(runs, label, firstLinePt);
       label = undefined;
       if (!runs.length) continue;
@@ -2394,7 +2424,8 @@ export class DocxCanvasParser {
     xml: string, style: PartialParagraphStyle, sheet: WordStyleSheet, width: number, images: Map<string, string>,
     tabTokens?: Set<CanvasTextRun>
   ): CanvasTextRun[] {
-    if (!xml.includes("<w:drawing")) return this.extractRunsFromParagraphXml(xml, style, sheet, width, tabTokens);
+    if (!xml.includes("<w:drawing") && !tabTokens) return this.extractRunsFromParagraphXml(xml, style, sheet, width);
+    if (style.tabStops) tabTokens ??= new Set();
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
     for (const part of paragraphParts(xml, style, sheet)) {
@@ -2414,6 +2445,7 @@ export class DocxCanvasParser {
         }
       }
     }
+    if (tabTokens?.size) measureParagraphTabs(runs, tabTokens, style, width);
     return runs;
   }
 
@@ -2476,7 +2508,7 @@ export class DocxCanvasParser {
       out.push({ text, ...wordRunStyle(rXml, paragraphStyle, styleSheet) });
     }
 
-    if (tabs?.size && stops) measureLeftTabs(out, tabs, stops, width, breakHangulWords(paragraphStyle, out));
+    if (!tabTokens && tabs?.size && stops) measureLeftTabs(out, tabs, stops, width, breakHangulWords(paragraphStyle, out));
     // Word can split the tab into a separate run or join it with the body.
     if (firstTab) {
       const { run, offset } = firstTab;
@@ -2574,11 +2606,12 @@ export class DocxCanvasParser {
       const fits = inline && fitsInlineLines(block.xml, style);
       const splitLines = fits && hasManualLines(block.xml);
       let indent = fits ? wordIndent(style, label, width) : undefined;
+      const tabTokens = fits && style.tabStops ? new Set<CanvasTextRun>() : undefined;
       let y = top;
       let line = 0;
       const placeRow = (emptyHeight = 0) => {
         const rows = [...measureInlineRows(row, margin.left, width, style, {
-          id: `${kind}_${i}_${line++}`, indent, reflow: fits, manual: splitLines, emptyHeight,
+          id: `${kind}_${i}_${line++}`, indent, reflow: fits, manual: splitLines, emptyHeight, tabTokens,
         })];
         setPageSpacing(rows, 0, rows.length);
         for (const measured of rows) {
@@ -2592,7 +2625,7 @@ export class DocxCanvasParser {
         indent = continuedIndent(indent);
         row.length = 0;
       };
-      for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines, fits, indent?.firstLinePt)) {
+      for (const part of this.inlineParts(block.xml, style, styles, label, width, splitLines, fits, indent?.firstLinePt, tabTokens)) {
         if (part.kind === "drawing") {
           const pictures = this.parseDrawingElements(part.xml, spec, cursor, images, 0, i, styles, part.inlinePictureStyle);
           if (part.xml.includes("<wp:inline")) row.push(...pictures);
