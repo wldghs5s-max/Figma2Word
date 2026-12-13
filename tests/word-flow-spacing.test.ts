@@ -617,6 +617,20 @@ it.each([
   }
 });
 
+it.each(["body", "table"])("keeps unused stops without document settings in the %s", async where => {
+  const props = '<w:tabs><w:tab w:val="left" w:pos="600"/><w:tab w:val="left" w:pos="1760"/>' +
+    '<w:tab w:val="left" w:pos="2560"/></w:tabs>';
+  const p = paragraph("가나다라마" + tabToken + "끝", 0, 0, props)
+    .replace("<w:r>", '<w:r><w:rPr>' + tabFont + '<w:sz w:val="24"/></w:rPr>');
+  const body = where === "body" ? p :
+    '<w:tbl><w:tblGrid><w:gridCol w:w="7200"/></w:tblGrid><w:tr><w:tc>' + p + '</w:tc></w:tr></w:tbl>';
+  const { canvasDocument } = await convert(body);
+  const pkg = await JSZip.loadAsync(await new DocxCanvasRenderer().renderToBuffer(canvasDocument));
+  const xml = await pkg.file("word/document.xml")!.async("string");
+  expect(Array.from(xml.matchAll(/<w:tab w:val="left" w:pos="(\d+)"/g), m => Number(m[1])))
+    .toEqual([600, 1760, 2560]);
+});
+
 it("uses a custom stop first and resumes the document grid after it", async () => {
   const props = '<w:tabs><w:tab w:val="left" w:pos="1060"/></w:tabs><w:ind w:left="160" w:firstLine="80"/>';
   const p = paragraph("가" + tabToken + "나" + tabToken + "다", 0, 0, props)

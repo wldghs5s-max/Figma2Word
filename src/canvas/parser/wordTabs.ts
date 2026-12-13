@@ -86,10 +86,8 @@ export function measureLeftTabs(
         // Editing can reveal a skipped stop. Keep the custom ruler separate
         // from a default grid line used only by the current text.
         run.tabStopPt = explicit;
-        if (stops.intervalPt) {
-          if (stops.leftPt) run.wordTabLeftPt = stops.leftPt;
-          if (stops.positions.length) run.wordTabStopsPt = stops.positions;
-        }
+        if (stops.intervalPt && stops.leftPt) run.wordTabLeftPt = stops.leftPt;
+        if (stops.positions.length) run.wordTabStopsPt = stops.positions;
         run.listTabWidthPt = next - cursor;
         cursor = next;
         continue;
