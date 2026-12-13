@@ -25,3 +25,13 @@ export function unescapeXmlEntities(s: string): string {
     return valid ? String.fromCodePoint(code) : reference;
   });
 }
+
+export function isWordToggleEnabled(xml: string, tagName: string): boolean | undefined {
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?\\/?>`);
+  const m = xml.match(re);
+  if (!m) return undefined;
+  const attrs = parseXmlAttributes(m[0]);
+  const val = attrs["w:val"]?.toLowerCase();
+  if (val === "0" || val === "false" || val === "off" || val === "none") return false;
+  return true;
+}

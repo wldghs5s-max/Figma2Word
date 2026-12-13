@@ -25,7 +25,8 @@ import {
 } from "../types.js";
 import { SvgPath } from "../geometry/svgPathParser.js";
 
-import { parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities } from "./wordXml.js";
+import { currentWordProperties, visibleWordContent } from "./wordVisibleContent.js";
 import { WordTableStyles, wordCellAlign, wordCellFill, wordCellLayout, wordCellMargins, type WordCellLayout } from "./wordTableStyles.js";
 import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCellParagraph, type WordTableFragment, type WordTableSource } from "./wordTableLayout.js";
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
@@ -125,6 +126,7 @@ function flatCellContent(elem: CanvasElement): WordCellContent {
 }
 
 interface PartialParagraphStyle extends WordIndent, WordFonts {
+  vanish?: boolean;
   kerningMinPt?: number;
   numId?: string;
   listLevel?: number;
@@ -155,16 +157,6 @@ function kerningThreshold(xml: string) {
   if (!tag) return;
   const value = Number(parseXmlAttributes(tag)["w:val"]);
   if (Number.isInteger(value) && value >= 0) return value / 2;
-}
-
-function isWordToggleEnabled(xml: string, tagName: string): boolean | undefined {
-  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?\\/?>`);
-  const m = xml.match(re);
-  if (!m) return undefined;
-  const attrs = parseXmlAttributes(m[0]);
-  const val = attrs["w:val"]?.toLowerCase();
-  if (val === "0" || val === "false" || val === "off" || val === "none") return false;
-  return true;
 }
 
 function resolveWordAlign(pXml: string): "left" | "center" | "right" | "justify" | undefined {
@@ -946,6 +938,8 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
       const color = theme.resolve(parseXmlAttributes(colorTag), "val");
       if (color) out.color = color;
     }
+    const vanish = isWordToggleEnabled(rPr, "w:vanish");
+    if (vanish !== undefined) out.vanish = vanish;
     const b = isWordToggleEnabled(rPr, "w:b");
     if (b !== undefined) out.bold = b;
     const it = isWordToggleEnabled(rPr, "w:i");
@@ -1023,8 +1017,9 @@ interface BodyBlock {
   xml: string;
 }
 
-function extractTopLevelBodyBlocks(bodyContent: string): BodyBlock[] {
-  return outerWordElements<BodyBlock["kind"]>(selectWordShapeChoices(bodyContent), /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
+function extractTopLevelBodyBlocks(bodyContent: string, styles: WordStyleSheet): BodyBlock[] {
+  const visible = visibleWordContent(selectWordShapeChoices(bodyContent), styles);
+  return outerWordElements<BodyBlock["kind"]>(visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
 }
 
 function sectionStartType(xml: string): string {
@@ -1303,7 +1298,7 @@ export class DocxCanvasParser {
       zip.file(settingsPart)?.async("string"),
     ]);
     const defaultLanguages = wordDefaultLanguages(stylesXml ?? "");
-    const styleSheet = parseStylesXml(stylesXml ?? "",
+    const styleSheet = parseStylesXml(currentWordProperties(stylesXml ?? ""),
       new WordThemeColors(themeXml ?? "", settings ?? ""),
       new WordThemeFonts(themeXml ?? "", settings ?? "", defaultLanguages.eastAsia));
     const numberingXml = await zip.file(numberingPart)?.async("string") ?? "";
@@ -1328,7 +1323,7 @@ export class DocxCanvasParser {
       warnings.push("DrawingML (<w:drawing>) processed for Canvas IR; embedded raster images are preserved while non-image DrawingML diagrams remain outside shape scope.");
     }
 
-    const bodyBlocks = extractTopLevelBodyBlocks(bodyContent);
+    const bodyBlocks = extractTopLevelBodyBlocks(bodyContent, styleSheet);
 
     // A section's paper and margins are declared at its end, after the text they govern.
     const defaultSize = { width: 595.28, height: 841.89 };
@@ -1365,7 +1360,7 @@ export class DocxCanvasParser {
           if (!part || stories.has(part)) continue;
           const file = zip.file(part);
           if (file) stories.set(part, {
-            blocks: extractTopLevelBodyBlocks(await file.async("string")), images: await readRelationships(part, true),
+            blocks: extractTopLevelBodyBlocks(await file.async("string"), styleSheet), images: await readRelationships(part, true),
           });
         }
       }

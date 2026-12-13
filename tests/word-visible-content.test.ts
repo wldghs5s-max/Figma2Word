@@ -1,0 +1,113 @@
+import JSZip from "jszip";
+import { expect, it } from "vitest";
+import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+
+const run = (content: string, props = "") =>
+  "<w:r>" + (props ? "<w:rPr>" + props + "</w:rPr>" : "") + content + "</w:r>";
+const text = (value: string, props = "") => run("<w:t>" + value + "</w:t>", props);
+const paragraph = (xml: string, props = "") =>
+  '<w:p><w:pPr><w:spacing w:lineRule="exact" w:line="320"/>' + props + "</w:pPr>" + xml + "</w:p>";
+const row = (xml: string, props = "") => "<w:tr>" + props + "<w:tc>" + xml + "</w:tc></w:tr>";
+const table = (rows: string) => '<w:tbl><w:tblGrid><w:gridCol w:w="4800"/></w:tblGrid>' + rows + "</w:tbl>";
+const styles = '<w:styles><w:style w:type="character" w:styleId="Secret"><w:rPr><w:vanish/></w:rPr></w:style>' +
+  '<w:style w:type="character" w:styleId="Child"><w:basedOn w:val="Secret"/></w:style>' +
+  '<w:style w:type="paragraph" w:styleId="Draft"><w:rPr><w:vanish/></w:rPr></w:style></w:styles>';
+
+async function read(body: string, story = "") {
+  const pkg = new JSZip();
+  const refs = story ? '<w:headerReference w:type="default" r:id="h"/><w:footerReference w:type="default" r:id="f"/>' : "";
+  const section = "<w:sectPr>" + refs + '<w:pgSz w:w="9000" w:h="8000"/><w:pgMar w:top="800" w:bottom="800" ' +
+    'w:left="500" w:right="500" w:header="180" w:footer="180"/></w:sectPr>';
+  pkg.file("word/document.xml", "<w:document><w:body>" + body + section + "</w:body></w:document>");
+  pkg.file("word/styles.xml", styles);
+  if (story) {
+    pkg.file("word/header1.xml", "<w:hdr>" + story + "</w:hdr>");
+    pkg.file("word/footer1.xml", "<w:ftr>" + story + "</w:ftr>");
+    const rel = (id: string, type: string) => '<Relationship Id="' + id + '" Target="' + type +
+      '1.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/' + type + '"/>';
+    pkg.file("word/_rels/document.xml.rels", "<Relationships>" + rel("h", "header") + rel("f", "footer") + "</Relationships>");
+  }
+  const result = await new CanvasPipeline().convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  const zip = await JSZip.loadAsync(result.hwpxBuffer!);
+  const xml = await zip.file("Contents/section0.xml")!.async("string");
+  const pages = result.canvasDocument.pages;
+  return {
+    text: [...xml.matchAll(/<hp:t>([^<]*)<\/hp:t>/g)].map(m => m[1]).join(""),
+    layout: pages.map(p => p.elements.map(e => [e.type, e.bounds, e.wordStory])),
+  };
+}
+
+const hidden = '<w:t>Discard</w:t><w:br/>';
+const pageBreak = '<w:br w:type="page"/>';
+const secret = '<w:rStyle w:val="Child"/>';
+const wrap = (kind: string, content: string) => '<w:' + kind + ' w:id="2">' + content + '</w:' + kind + '>';
+
+it.each([
+  ["hidden run", run(hidden, "<w:vanish/>")],
+  ["inherited character style", run(hidden, secret)],
+  ["hidden page break", run(pageBreak, '<w:vanish w:val="on"/>')],
+  ["tracked deletion", wrap("del", run("<w:delText>Old</w:delText><w:cr/>"))],
+  ["deleted page break", wrap("del", run(pageBreak))],
+  ["moved source", wrap("moveFrom", run(hidden))],
+  ["nested changes", wrap("moveFrom", wrap("del", run(pageBreak)) + text("Old"))],
+])("removes %s before measuring stories, tables and the body", async (_, omitted) => {
+  const convert = (middle: string) => {
+    const item = paragraph(text("가") + middle + text("나"));
+    return read(item + table(row(item)) + paragraph(text("End")), item);
+  };
+  const control = await convert("");
+  expect(control.text.match(/가나/g)).toHaveLength(4);
+  expect(await convert(omitted)).toEqual(control);
+});
+
+it("keeps inserted and moved-to material and direct visibility overrides", async () => {
+  const content = wrap("ins", text("A")) + wrap("moveTo", text("B")) +
+    text("C", secret + '<w:vanish w:val="off"/>') + text("D", '<w:vanish w:val="0"/>');
+  expect((await read(paragraph(content))).text).toBe("ABCD");
+});
+
+it("honors a paragraph style without applying paragraph-mark properties to its text", async () => {
+  const draft = paragraph(text("Old") + text("New", '<w:vanish w:val="false"/>'), '<w:pStyle w:val="Draft"/>');
+  const marked = paragraph(text("Shown"), '<w:rPr><w:vanish/><w:del w:id="3"/></w:rPr>');
+  expect((await read(draft + marked)).text).toBe("NewShown");
+});
+
+it("discards an old formatting snapshot without hiding its current run", async () => {
+  const prev = wrap("rPrChange", "<w:rPr><w:vanish/></w:rPr>");
+  const result = await read(paragraph(text("Live", prev) + text("Gone", "<w:vanish/>" + prev)));
+  expect(result.text).toBe("Live");
+});
+
+it("removes a deleted row, retaining an inserted row and the current cell text", async () => {
+  const current = row(paragraph(text("Current")), '<w:trPr><w:ins w:id="6"/></w:trPr>');
+  const removed = row(paragraph(text("Old")), '<w:trPr><w:del w:id="7"/></w:trPr>');
+  expect(await read(table(removed + current) + paragraph(text("End"))))
+    .toEqual(await read(table(current) + paragraph(text("End"))));
+});
+
+it("does not remove a VML container with a hidden run inside its textbox", async () => {
+  const label = paragraph(text("Keep") + run(hidden, "<w:vanish/>") + text("Box"));
+  const shape = '<w:pict><v:rect id="box" style="position:absolute;width:120pt;height:35pt"><v:textbox>' +
+    '<w:txbxContent>' + label + '</w:txbxContent></v:textbox></v:rect></w:pict>';
+  expect((await read(paragraph(run(shape)))).text).toBe("KeepBox");
+});
+
+it("ignores an earlier page break and paragraph spacing stored in formatting history", async () => {
+  const old = wrap("pPrChange", '<w:pPr><w:pageBreakBefore/><w:spacing w:before="960"/></w:pPr>');
+  const intro = paragraph(text("Start"));
+  expect(await read(intro + paragraph(text("Next"), old))).toEqual(await read(intro + paragraph(text("Next"))));
+});
+
+it("excludes hidden and deleted drawings without dropping their neighboring text", async () => {
+  const shape = '<w:pict><v:rect id="old" style="position:absolute;width:90pt;height:10pt"/></w:pict>';
+  const live = paragraph(text("Keep"));
+  for (const removed of [run(shape, "<w:vanish/>"), wrap("del", run(shape))]) {
+    expect(await read(paragraph(removed + text("Keep")))).toEqual(await read(live));
+  }
+});
+
+it("keeps the visible run after a deletion marker in paragraph properties", async () => {
+  const marker = '<w:rPr><w:del w:id="9"/></w:rPr>';
+  const content = '<w:moveFromRangeStart w:id="4"/>' + text("Live") + '<w:moveFromRangeEnd w:id="4"/>';
+  expect((await read(paragraph(content, marker) + paragraph(text("Next")))).text).toBe("LiveNext");
+});
