@@ -24,6 +24,15 @@ import { analyzeFigmaImageTransform } from "../../fidelity/affineTransformEngine
 import { figmaTextRuns, figmaColorToHex } from "./figmaTextRuns.js";
 import { detectSemanticTable } from "./semanticTableDetector.js";
 
+function lineDimensions(width: number, height: number, rotation = 0) {
+  const angle = Math.abs(rotation) <= Math.PI * 2 + 0.01 ? -rotation : rotation * Math.PI / 180;
+  // Legacy inputs can give a vertical divider an unrotated horizontal box.
+  if (width > 0 && !height && Math.abs(Math.cos(angle)) < 1e-8) {
+    return { width: 0, height: width, angle };
+  }
+  return { width, height, angle };
+}
+
 export interface FigmaCanvasParserOptions {
   imageMap?: Record<string, string>;
   selectedFrameIds?: string[];
@@ -1019,12 +1028,23 @@ export class FigmaCanvasParser {
     notices: string[],
     warnings: string[],
   ): CanvasPage {
-    const frameBox = frame.absoluteBoundingBox || {
+    let frameBox = frame.absoluteBoundingBox || {
       x: 0,
       y: 0,
       width: 794,
       height: 1123,
     };
+    if (frame.type === "LINE" && (!frameBox.width || !frameBox.height)) {
+      // Centre a zero-area segment on a strip as thick as its stroke.
+      // Keep the segment endpoints, including direction, on the original node.
+      const { width, height } = lineDimensions(frameBox.width, frameBox.height, frame.rotation);
+      const thickness = Math.max(1, frame.strokeWeight ?? 1);
+      frameBox = {
+        x: frameBox.x - (width ? 0 : thickness / 2),
+        y: frameBox.y - (height ? 0 : thickness / 2),
+        width: width || thickness, height: height || thickness,
+      };
+    }
     const frameClips = frame.clipsContent !== false;
 
     // Synthesize bounds for Auto-Layout child nodes that omit explicit absoluteBoundingBox
@@ -1036,6 +1056,20 @@ export class FigmaCanvasParser {
       this.scalePolicy,
     );
     const { scaleX, scaleY, targetWidthPt, targetHeightPt } = resolved;
+
+    // A selected drawing is itself the content. Only its enclosing page
+    // should be neutral, otherwise text ink also becomes the paper colour.
+    const source = frame;
+    const table = source.children?.length && ["FRAME", "COMPONENT", "INSTANCE", "GROUP", "TABLE"].includes(source.type)
+      ? detectSemanticTable(source, scaleX, scaleY, frameBox) : undefined;
+    const drawing = ["TEXT", "LINE", "RECTANGLE", "ELLIPSE", "VECTOR", "STAR", "POLYGON", "BOOLEAN_OPERATION", "IMAGE"].includes(source.type);
+    const image = source.fills?.some(fill => fill.type === "IMAGE" && fill.visible !== false && fill.imageRef);
+    if (drawing || image || (table?.isTable && table.confidence === "HIGH")) {
+      frame = {
+        id: source.id, name: source.name, type: "FRAME", absoluteBoundingBox: frameBox,
+        children: [source.absoluteBoundingBox ? source : { ...source, absoluteBoundingBox: frameBox }],
+      };
+    }
 
     // Check background color
     let backgroundColor: string | undefined;
@@ -1133,15 +1167,17 @@ export class FigmaCanvasParser {
           ? intersectBounds(activeClip, origBounds)
           : activeClip;
 
-        // Check if element is completely outside active clipping boundary
+        // Zero-area and rotated line boxes can touch the boundary even
+        // when the segment lies inside it. clipLine checks the endpoints.
         const isCompletelyOutside =
           activeClip !== undefined &&
           (activeClip.width <= 0 ||
             activeClip.height <= 0 ||
-            origXPt + origWPt <= activeClip.x ||
-            origYPt + origHPt <= activeClip.y ||
-            origXPt >= activeClip.x + activeClip.width ||
-            origYPt >= activeClip.y + activeClip.height);
+            (child.type !== "LINE" &&
+              (origXPt + origWPt <= activeClip.x ||
+                origYPt + origHPt <= activeClip.y ||
+                origXPt >= activeClip.x + activeClip.width ||
+                origYPt >= activeClip.y + activeClip.height)));
 
         if (isCompletelyOutside) {
           // If child container has clipsContent !== true (clipsContent: false or omitted),
@@ -1268,7 +1304,7 @@ export class FigmaCanvasParser {
           child.type === "GROUP" ||
           child.type === "TABLE"
         ) {
-          const tableDetection = detectSemanticTable(child, scaleX, scaleY, frameBox);
+          const tableDetection = child === source && table ? table : detectSemanticTable(child, scaleX, scaleY, frameBox);
           if (
             tableDetection.isTable &&
             tableDetection.confidence === "HIGH" &&
@@ -1463,15 +1499,8 @@ export class FigmaCanvasParser {
           });
         } else if (child.type === "LINE") {
           // The absolute box already includes rotation. Only use the angle to select corners.
-          const rawRot = child.rotation ?? 0;
-          const angle = Math.abs(rawRot) <= Math.PI * 2 + 0.01 ? -rawRot : rawRot * Math.PI / 180;
+          const { width: lineW, height: lineH, angle } = lineDimensions(origWPt, origHPt, child.rotation);
           const reverseX = Math.cos(angle) < -1e-8, reverseY = Math.sin(angle) < -1e-8;
-          let lineW = origWPt, lineH = origHPt;
-          // Legacy inputs can supply an unrotated horizontal box for a vertical divider.
-          if (lineW > 0 && !lineH && Math.abs(Math.cos(angle)) < 1e-8) {
-            lineH = lineW;
-            lineW = 0;
-          }
           const geometry = clipLine(
             origXPt + (reverseX ? lineW : 0), origYPt + (reverseY ? lineH : 0),
             origXPt + (reverseX ? 0 : lineW), origYPt + (reverseY ? 0 : lineH), activeClip,

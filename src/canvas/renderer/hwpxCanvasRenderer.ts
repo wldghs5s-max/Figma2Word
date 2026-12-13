@@ -1315,13 +1315,16 @@ ${paraPrEntries}
 
         const lineW = isHorizontal ? wHwpu : strokeHwpu;
         const lineH = isHorizontal ? strokeHwpu : hHwpu;
+        // Endpoints locate the centre of a stroke. Legacy border rectangles
+        // already store the top-left of the strip and have no lineDirection.
+        const half = elem.lineDirection ? Math.round(strokeHwpu / 2) : 0;
 
         return [
           this.renderRectXml({
             id: rectId,
             zOrder,
-            x: xHwpu,
-            y: yHwpu,
+            x: isVertical ? xHwpu - half : xHwpu,
+            y: isHorizontal ? yHwpu - half : yHwpu,
             w: lineW,
             h: lineH,
             fillColorHex: strokeColor,
