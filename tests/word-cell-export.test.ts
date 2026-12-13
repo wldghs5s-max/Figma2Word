@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { expect, it } from "vitest";
+import { restoreTableGrid, tableGridSuffix } from "../src/canvas/geometry/vmlTableGrid.js";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
 import type { CanvasTableCell } from "../src/canvas/types.js";
@@ -992,16 +993,24 @@ it.each(["q", "t"])("checks packed %s widths, sparse edge counts and moved ancho
   }
 });
 
-it.each([[1, 57], [12, 58], [36, 57]])(
-  "recovers hidden mixed-height rows of a %i-column table across %i rows", async (columns, count) => {
-    const widths = Array.from({ length: columns }, (_, i) => 150 + 3 * i);
+it.each([
+  { columns: 1, count: 57 }, { columns: 12, count: 58 }, { columns: 36, count: 57, singleMerge: true },
+  { columns: 1, count: 57, distinct: 10, width: () => 7200 },
+  { columns: 8, count: 49, distinct: 49 },
+  { columns: 36, count: 57, distinct: 12, sparse: true, width: (i: number) => 150 + 3 * (i % 9) },
+  { columns: 12, count: 45, distinct: 7, width: (i: number) => 1200 + 11 * i },
+])("recovers hidden mixed-height rows across $columns columns and $count rows (case %$)",
+  async ({ columns, count, distinct, singleMerge, sparse, width }) => {
+    const widths = Array.from({ length: columns }, (_, i) => width ? width(i) : 150 + 3 * i);
     const grid = widths.map(w => '<w:gridCol w:w="' + w + '"/>').join("");
-    const omitted = columns > 1 ? 1 : 0;
-    const span = columns - 2 * omitted;
-    const heights = Array.from({ length: count }, (_, i) => [161, 199, 221, 273, 161, 221][i % 6]);
+    const heights = Array.from({ length: count }, (_, i) => !distinct
+      ? [161, 199, 221, 273, 161, 221][i % 6] : 161 + i % distinct);
     const rows = heights.map((height, r) => {
-      const first = columns === 36 ? !r : r % 3 === 0;
-      return '<w:tr><w:trPr><w:gridBefore w:val="' + omitted + '"/><w:gridAfter w:val="' + omitted +
+      const first = singleMerge ? !r : r % 3 === 0;
+      const before = sparse ? 6 + Math.floor(r / 3) % 2 : Number(columns > 1);
+      const after = sparse ? 7 : Number(columns > 1);
+      const span = columns - before - after;
+      return '<w:tr><w:trPr><w:gridBefore w:val="' + before + '"/><w:gridAfter w:val="' + after +
         '"/><w:trHeight w:hRule="exact" w:val="' + height + '"/></w:trPr><w:tc><w:tcPr>' +
         '<w:gridSpan w:val="' + span + '"/><w:vMerge w:val="' + (first ? "restart" : "continue") +
         '"/></w:tcPr><w:p><w:r><w:t>' + (first ? "R" : "") + '</w:t></w:r></w:p></w:tc></w:tr>';
@@ -1013,7 +1022,8 @@ it.each([[1, 57], [12, 58], [36, 57]])(
     expect(source.rowHeightsPt).toEqual(heights.map(h => h / 20));
     expect(target.rowHeightsPt).toEqual(source.rowHeightsPt);
     expect(target.colWidthsPt).toEqual(source.colWidthsPt);
-    expect(target.cells.map(r => r[0]?.rowSpan)).toEqual(source.cells.map(r => r[0]?.rowSpan));
+    const spans = (rows: CanvasTableCell[][]) => rows.map(row => row.map(c => [c.col, c.colSpan, c.rowSpan]));
+    expect(spans(target.cells)).toEqual(spans(source.cells));
     expect(section).toContain('rowCnt="' + count + '" colCnt="' + columns + '"');
     expect(word.match(/_grid_(\w+)"/)?.[1].length).toBeLessThanOrEqual(190);
   });
@@ -1030,4 +1040,40 @@ it("rejects invalid height indices, nonzero padding and stale height totals on s
     heights + "1z", heights + "10", "h3_000" + values.slice(3) + "_1c"]) {
     expect(await read(bad)).toEqual([90]);
   }
+});
+
+it("checks width periods, height references, gap padding and stale totals on long table hints", async () => {
+  const read = async (hint: string) => {
+    const { source } = await tableRoundtrip(await savedBoxes(savedGrid(0, "_hdr0_grid_" + hint)));
+    return source.rowHeightsPt;
+  };
+  const width = (7200).toString(36);
+  const height = (600).toString(36);
+  const prefix = "y0" + width;
+  const rows = prefix + "_" + height + "_";
+  expect(await read(rows + "000")).toEqual([30, 30, 30]);
+  expect(await read(prefix + "__" + height.repeat(3))).toEqual([30, 30, 30]);
+  for (const bad of [rows + "00", rows + "010", rows + "000_00_01", rows + "000_0011_00",
+    rows + "000_00_0", prefix + "_0_000", prefix + "__000000", prefix + width + "_" + height + "_000",
+    "y0000_" + height + "_000", "v0001_" + height + "_000"]) {
+    expect(await read(bad)).toEqual([90]);
+  }
+});
+
+it("distinguishes a deleted last row from padding when all sparse rows are visible", () => {
+  const x = Array.from({ length: 37 }, (_, i) => 10 * i);
+  const y = Array.from({ length: 59 }, (_, i) => 10 * i);
+  const rows = y.slice(1).map((_, row) => [{ row, col: 6, colSpan: 23, widthPt: 230, heightPt: 10, textRuns: [] }]);
+  const cells = rows.map(([{ row, col }]) => ({ row, col, bounds: { x: 85, y: y[row], width: 230, height: 10 } }));
+  const read = (count: number, keep: number) => {
+    const hint = tableGridSuffix(rows.slice(0, count), y.slice(0, count + 1), x).slice("_grid_".length);
+    expect(hint.length).toBeGreaterThan(0);
+    expect(hint.length).toBeLessThanOrEqual(190);
+    return restoreTableGrid(hint, cells.slice(0, keep), y.slice(0, keep + 1), [85, 315], 6);
+  };
+  for (const n of [57, 58]) {
+    expect(read(n, n)).toEqual({ rows: y.slice(0, n + 1), cols: x.map(v => v + 25) });
+  }
+  expect(read(58, 57)).toBeUndefined();
+  expect(read(57, 58)).toBeUndefined();
 });

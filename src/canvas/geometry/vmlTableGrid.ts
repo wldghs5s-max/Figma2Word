@@ -116,6 +116,88 @@ function packedColumns(x: number[], gaps: number[] | undefined, room: number) {
   return "q" + tracks + pairs;
 }
 
+// Last resort for a long mixed-height table. The column count lets a short
+// pattern repeat through a partial final period. Store exact twips in two
+// (z) or three (y) digits, or hundredths of a point (v) after scaling.
+function compactGrid(x: number[], y: number[], gaps?: number[]) {
+  if (x.length < 2 || x.length > 37 || y.length > maxGridLength + 1) return "";
+  const sizes = (axis: number[]) => axis.slice(1).map((v, i) => Math.round(v * 100) - Math.round(axis[i] * 100));
+  const widths = sizes(x);
+  const heights = sizes(y).map(h => h / 5);
+  const exact = widths.every(w => w % 5 === 0);
+  const tracks = exact ? widths.map(w => w / 5) : widths;
+  if (widths.some(w => w < 100) || tracks.some(w => w >= 36 ** 3) ||
+      heights.some(h => !Number.isInteger(h) || h < 20 || h >= 36 ** 2)) return "";
+  const period = tracks.findIndex((_, i) => tracks.every((w, j) => w === tracks[j % (i + 1)])) + 1;
+  const format = !exact ? "v" : tracks.some(w => w >= 36 ** 2) ? "y" : "z";
+  const encode = (n: number) => n.toString(36);
+  const pair = (n: number) => encode(n).padStart(2, "0");
+  let grid = format + encode(tracks.length - 1);
+  grid += tracks.slice(0, period).map(w => encode(w).padStart(format === "z" ? 2 : 3, "0")).join("");
+
+  // Empty dictionary means literal heights. Empty row indices mean all
+  // boundaries are visible, so retain the row count to detect deletions.
+  const unique = [...new Set(heights)];
+  if (!heights.length) {
+    if (!gaps) return "";
+    grid += "_" + encode(gaps.length / 2) + "_";
+  } else if (unique.length > 36 || 2 * unique.length >= heights.length) {
+    grid += "__" + heights.map(pair).join("");
+  } else {
+    grid += "_" + unique.map(pair).join("") + "_" + heights.map(h => encode(unique.indexOf(h))).join("");
+  }
+  if (gaps) {
+    if (gaps.some(g => g < 0 || g >= tracks.length)) return "";
+    const pairs = gaps.map(encode).join("").match(/../g)!;
+    const patterns = [...new Set(pairs)];
+    if (patterns.length > 6) return "";
+    grid += "_" + patterns.join("") + "_" + packPairs(pairs.map(p => patterns.indexOf(p)));
+  }
+  return grid;
+}
+
+// Expand bounded fields to the same cumulative grid used by older hints.
+// Geometry, omissions and complete cell coverage are still checked below.
+function expandCompactGrid(grid: string, visibleRows: number) {
+  const parts = grid.split("_");
+  if ((parts.length !== 3 && parts.length !== 5) || /[^0-9a-z_]/.test(grid)) return;
+  const [header, values, keys, patterns, packed] = parts;
+  const decode = (s: string) => parseInt(s, 36);
+  const digits = header[0] === "z" ? 2 : 3;
+  const unit = header[0] === "v" ? 1 : 5;
+  if (header.length < 2 + digits || (header.length - 2) % digits) return;
+  const count = decode(header[1]) + 1;
+  const widths = header.slice(2).match(digits === 2 ? /../g : /.../g)!.map(s => decode(s) * unit);
+  if (widths.length > count || widths.some(w => w < 100)) return;
+  const offsets = (sizes: number[]) => {
+    let end = 0;
+    return sizes.map(v => end += v).join("_");
+  };
+  let result = "c" + offsets(Array.from({ length: count }, (_, i) => widths[i % widths.length]));
+  let rows = visibleRows;
+  if (keys) {
+    const raw = values || keys;
+    if (raw.length % 2 || values.length > 72) return;
+    const heights = raw.match(/../g)!.map(s => decode(s) * 5);
+    if (heights.some(h => h < 100)) return;
+    const sequence = values ? Array.from(keys, k => heights[decode(k)]) : heights;
+    if (sequence.some(h => h === undefined)) return;
+    rows = sequence.length;
+    result = "r" + offsets(sequence) + "_" + result;
+  } else if (!patterns || rows < 1 || rows.toString(36) !== values) return;
+
+  if (parts.length === 5) {
+    if (!patterns || patterns.length % 2 || patterns.length > 12 || packed.length !== Math.ceil(rows / 2)) return;
+    const pairs = patterns.match(/../g)!.map(pair => Array.from(pair, decode));
+    if (pairs.some(([left, right]) => left + right >= count)) return;
+    const indices = unpackPairs(packed);
+    if (rows % 2 && indices.pop() !== 0) return;
+    if (indices.some(i => i >= pairs.length)) return;
+    result += "_" + decimalGaps(indices.flatMap(i => pairs[i]), count);
+  }
+  return result;
+}
+
 /** Keep hidden boundaries in hundredths of a point on the first actual
  * rectangle. An omitted outer column can hide the table origin itself. */
 export function tableGridSuffix(rows: CanvasTableCell[][], y: number[], x: number[]): string {
@@ -157,6 +239,7 @@ export function tableGridSuffix(rows: CanvasTableCell[][], y: number[], x: numbe
     const packed = packedColumns(x, gaps, maxGridLength - (rowData ? rowData.length + 1 : 0));
     if (packed) grid = join(rowData, packed);
   }
+  if (grid.length > maxGridLength) grid = compactGrid(x, hidden ? y : [], gaps);
   return grid && grid.length <= maxGridLength ? "_grid_" + grid : "";
 }
 
@@ -170,6 +253,11 @@ interface GridCell {
  * Reject the entire hint if a resize, insertion or deletion no longer fits. */
 export function restoreTableGrid(grid: string, cells: GridCell[], rows: number[], cols: number[], firstCol: number) {
   if (grid.length > maxGridLength) return;
+  if (/^[vyz]/.test(grid)) {
+    const expanded = expandCompactGrid(grid, rows.length - 1);
+    if (!expanded) return;
+    grid = expanded;
+  }
   if (grid.startsWith("h")) {
     const expanded = expandRows(grid);
     if (!expanded) return;
