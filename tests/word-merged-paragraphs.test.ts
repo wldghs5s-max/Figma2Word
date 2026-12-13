@@ -1032,6 +1032,43 @@ it.each([
   }
 });
 
+// The original six-row group fits only without the headings. After
+// moving one or two rows, the last sheet may have room for all three.
+it.each([
+  { start: 8, minimum: 1279, repeat: 3 },
+  { start: 8, minimum: 1280, repeat: 3 },
+  { start: 8, minimum: 1281, repeat: 0 },
+  { start: 9, minimum: 840, repeat: 3 },
+  { start: 9, minimum: 841, repeat: 0 },
+])("rechecks headings after shortening a merge at $start with a $minimum twip minimum", async ({
+  start, minimum, repeat,
+}) => {
+  const rules = ["top", "insideH", "bottom"].map(k => `<w:${k} w:val="single" w:sz="16"/>`).join("");
+  const props = "<w:tblPr><w:tblBorders>" + rules + "</w:tblBorders></w:tblPr>";
+  const field = '<w:fldSimple w:instr="PAGE">' + run("95") + "</w:fldSimple>";
+  const rows = Array.from({ length: start + 9 }, (_, n) => {
+    const i = n - 3;
+    const height = i === start + 5 ? `<w:trHeight w:val="${minimum}" w:hRule="atLeast"/>`
+      : '<w:trHeight w:val="440" w:hRule="exact"/>';
+    return "<w:tr><w:trPr>" + (i < 0 ? "<w:tblHeader/>" : "") + height + "</w:trPr>" +
+      linkedCell("Left", i, 1, [3, 1, start - 4]) +
+      linkedCell("Mid", i, start, [6], i === start ? 21.65 : 20) +
+      "<w:tc>" + paragraph(i === -1 ? field : run("Side" + i)) + "</w:tc></w:tr>";
+  }).join("");
+  for (const { tables, frames, xml } of await mergedTablePaths(rows, 3, 200, props)) {
+    expect(tables.map(t => t.rowCount - (t.headerRowCount ?? 0))).toEqual([4, 6, start - 4]);
+    expect(tables.map(t => t.headerRowCount)).toEqual([3, 3, repeat]);
+    for (const [i, table] of tables.entries()) {
+      if (table.headerRowCount) expect(table.cells[2][2].textRuns[0].text).toBe(String(i + 1));
+      expect(frames[i].bounds.y + frames[i].bounds.height + 1).toBeLessThanOrEqual(230.001);
+    }
+    for (const name of ["Left", "Mid", "Side"]) {
+      expect(xml.match(new RegExp(name + "\\d+", "g")))
+        .toEqual(Array.from({ length: start + 6 }, (_, i) => name + i));
+    }
+  }
+});
+
 function overlappingLabels(
   row: number, rule: string, header: number, pitch: number, room: number,
   { leftLinks = 1, midLinks = 1, stroke = 2 } = {}

@@ -508,6 +508,7 @@ interface BufferedPage {
   page: number;
   space: number;
   repeat: number;
+  omittedHeader: number;
   headingRows?: RepeatedHeader;
 }
 
@@ -696,7 +697,7 @@ function alignMergedRows(
   };
   let start = begin;
   let cursors = new Map<CanvasTableCell, CellCursor>();
-  for (const { part, page, space, repeat, headingRows } of frames) {
+  for (const { part, page, space, repeat, omittedHeader, headingRows } of frames) {
     let free = space;
     for (let r = 0; r < repeat; r++) free -= headingRows?.rowHeightsPt[r] ?? table.rowHeightsPt[r];
     const lastCut = (until: number, frame?: ReturnType<typeof measure>) => {
@@ -720,8 +721,8 @@ function alignMergedRows(
       }
       return end;
     };
-    const candidate = (end: number) => measure(table, start, end, repeat, cursors, page, plan.singleRow(start).continued,
-      undefined, headingRows, tracked, existing ? undefined : largest);
+    const candidate = (end: number, headings = repeat) => measure(table, start, end, headings, cursors, page,
+      plan.singleRow(start).continued, undefined, headingRows, tracked, existing ? undefined : largest);
     // A single paragraph may have moved its entire merge to the next
     // sheet. Allow its empty leading rows to finish the overlapping label,
     // leaving the adjustable row and at least one row on the next sheet.
@@ -770,6 +771,22 @@ function alignMergedRows(
       if (p.used > p.room + fitTolerancePt ||
           empty > (spare.get(p.source) ?? 0) + fitTolerancePt) return;
       spent.set(p.source, empty);
+    }
+    // A group that needed the whole page can now be shorter. Retry its
+    // page-specific headings only on the closed tail. Keep the accepted
+    // body if a rule, line break or minimum height would displace it.
+    if (omittedHeader && growable && end === limit && start > part.start) {
+      const headed = candidate(end, omittedHeader);
+      const pieces = next.pieces;
+      if (pieces && headed.extent <= space + fitTolerancePt && !headed.carryLastRow &&
+          next.data.rowHeightsPt.every((height, r) => headed.data.rowHeightsPt[omittedHeader + r] === height) &&
+          headed.pieces?.length === pieces.length && headed.pieces.every((p, i) => {
+            const body = pieces[i];
+            return body.source === p.source && body.room === p.room && body.used === p.used &&
+              !p.overfull && !p.splitLine && !p.widow && !p.more;
+          })) {
+        next = headed;
+      }
     }
     replacement.push({ ...next, newPage: part.newPage, continuation: 0 });
     cursors = next.nextMerged;
@@ -1051,7 +1068,8 @@ export function* wordTableFragments(
     }
     const selected = { ...best, newPage, continuation };
     if (pending.size || buffered.length) {
-      buffered.push({ part: selected, page, space, repeat, headingRows });
+      const omittedHeader = !repeat && header === marked && body > 0 && first >= body ? header : 0;
+      buffered.push({ part: selected, page, space, repeat, omittedHeader, headingRows });
       if (newPage) ahead++;
       if (!pending.size) {
         // A partial final row has a cursor on the following page. Replaying
