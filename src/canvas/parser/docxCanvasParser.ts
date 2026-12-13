@@ -1195,8 +1195,12 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
 
   const extractStyleProps = (block: string): PartialParagraphStyle => {
     const out: PartialParagraphStyle = {};
-    const rPr = block.match(/<w:rPr\b[\s\S]*?<\/w:rPr>/)?.[0] || "";
-    const pPr = block.match(/<w:pPr\b[\s\S]*?<\/w:pPr>/)?.[0] || "";
+    // A paragraph mark nested in pPr is not the run style. Keep its
+    // visibility and character spacing out of both sets of defaults.
+    const paragraph = block.match(/<w:pPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:pPr>)/)?.[0] ?? "";
+    const runProps = /<w:rPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:rPr>)/;
+    const rPr = block.replace(paragraph, "").match(runProps)?.[0] ?? "";
+    const pPr = paragraph.replace(runProps, "");
     Object.assign(out, fonts.read(rPr));
     const scale = runTextScale(rPr)?.textScalePct;
     if (scale !== undefined) out.textScalePct = scale;
@@ -1283,13 +1287,12 @@ function parseStylesXml(stylesXml: string, theme: WordThemeColors, fonts: WordTh
   };
   for (const id of rawStyles.keys()) resolveStyle(id);
 
-  // Ensure common Word built-in heading fallbacks when styles.xml omits explicit size
-  const h1 = resolved.get("Heading1");
-  if (!h1 || !h1.fontSizePt) resolved.set("Heading1", { ...defaults, bold: true, fontSizePt: 18, ...h1 });
-  const h2 = resolved.get("Heading2");
-  if (!h2 || !h2.fontSizePt) resolved.set("Heading2", { ...defaults, bold: true, fontSizePt: 14, ...h2 });
-  const h3 = resolved.get("Heading3");
-  if (!h3 || !h3.fontSizePt) resolved.set("Heading3", { ...defaults, bold: true, fontSizePt: 12, ...h3 });
+  // Document defaults are applied before table formatting. Copying them into
+  // the heading would override cell formatting, including hidden text.
+  for (const [id, fontSizePt] of [["Heading1", 18], ["Heading2", 14], ["Heading3", 12]] as const) {
+    const heading = resolved.get(id);
+    if (!heading?.fontSizePt) resolved.set(id, { bold: true, fontSizePt, ...heading });
+  }
 
   return { defaults, styles: resolved, tables, theme, fonts, defaultParagraphId, hasTableVisibility };
 }

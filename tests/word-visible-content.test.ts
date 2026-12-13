@@ -189,6 +189,42 @@ it("respects paragraph and character visibility overrides in a hidden table", as
   expect((await read(table(row(content)) + paragraph(text("End")), "", custom)).text).toBe("KeepVisibleEnd");
 });
 
+it.each([true, false])("keeps the table's visibility for headings when document hiding is %s", async hidden => {
+  const visibility = (on: boolean) => '<w:rPr><w:vanish w:val="' + (on ? 1 : 0) + '"/></w:rPr>';
+  const custom = '<w:styles><w:docDefaults><w:rPrDefault>' + visibility(hidden) + '</w:rPrDefault></w:docDefaults>' +
+    '<w:style w:type="table" w:default="1" w:styleId="Grid">' + visibility(!hidden) + '</w:style>' +
+    '<w:style w:type="paragraph" w:styleId="Heading1"><w:rPr><w:b w:val="0"/></w:rPr></w:style></w:styles>';
+  const heading = '<w:pStyle w:val="Heading1"/>';
+  const body = paragraph(text("Body"), heading);
+  const cell = paragraph(text("Cell") + text("Keep", '<w:vanish w:val="0"/>'), heading);
+  const result = await read(body + table(row(cell)), "", custom);
+  expect(result.text).toBe(hidden ? "CellKeep" : "BodyKeep");
+});
+
+it.each([true, false])("isolates a style's run properties from nested paragraph mark hiding (%s)", async hide => {
+  // Treat a misplaced paragraph mark in style pPr as unrelated to the run style.
+  const mark = '<w:rPr><w:vanish w:val="' + (hide ? 0 : 1) + '"/><w:sz w:val="60"/></w:rPr>';
+  const run = '<w:rPr><w:vanish w:val="' + (hide ? 1 : 0) + '"/><w:sz w:val="24"/></w:rPr>';
+  const style = (nested: string) => '<w:styles><w:style w:type="paragraph" w:styleId="Base">' +
+    '<w:pPr>' + nested + '</w:pPr>' + run + '</w:style>' +
+    '<w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="Base"/></w:style></w:styles>';
+  const item = paragraph(text("Label") + text("Keep", '<w:vanish w:val="0"/>'), '<w:pStyle w:val="Child"/>');
+  const body = item + table(row(item));
+  const result = await read(body, item, style(mark));
+  expect(result.text.includes("Label")).toBe(!hide);
+  expect(result.text).toContain("Keep");
+  expect(result).toEqual(await read(body, item, style("")));
+});
+
+it("keeps empty document run defaults separate from paragraph mark properties", async () => {
+  const styles = (props: string) => '<w:styles><w:docDefaults><w:rPrDefault>' + props + '</w:rPrDefault>' +
+    '<w:pPrDefault><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr></w:pPrDefault></w:docDefaults></w:styles>';
+  const item = paragraph(text("Text"));
+  for (const empty of ["", "<w:rPr/>", "<w:rPr></w:rPr>"]) {
+    expect((await read(item + table(row(item)), "", styles(empty))).text).toBe("TextText");
+  }
+});
+
 it("lets table formatting restore text hidden by document defaults without affecting the body", async () => {
   const custom = '<w:styles><w:docDefaults><w:rPrDefault><w:rPr><w:vanish/></w:rPr></w:rPrDefault></w:docDefaults>' +
     '<w:style w:type="table" w:default="1" w:styleId="Grid"><w:rPr><w:vanish w:val="off"/></w:rPr></w:style></w:styles>';
