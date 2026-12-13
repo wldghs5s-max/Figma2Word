@@ -672,6 +672,25 @@ function measureParagraphTabs(
   if (tabs.size) measureLeftTabs(runs, tabs, stops, width, breakHangulWords(style, runs));
 }
 
+function captionFace(text: CanvasTextRun) {
+  return /\p{Script=Hangul}/u.test(text.text) ? text.eastAsiaFontFamily ?? text.fontFamily : text.fontFamily;
+}
+
+/** A fragment can start and end with icons from different hard lines.
+ * Word has a single paragraph mark. Give the first line's break its own
+ * face and size without changing the picture or any following text. */
+function markCaptionBreak(runs: CanvasTextRun[], text: CanvasTextRun) {
+  const index = runs.findIndex(run => !run.inlinePicture && run.text);
+  const run = runs[index];
+  const br = run?.text.match(/^(?:\r\n?|\n)/)?.[0];
+  if (!br) return;
+  const fontFamily = captionFace(text);
+  const mark = { ...run, text: br, fontFamily, eastAsiaFontFamily: text.eastAsiaFontFamily,
+    highAnsiFontFamily: text.highAnsiFontFamily, fontSizePt: text.fontSizePt };
+  const rest = run.text.slice(br.length);
+  runs.splice(index, 1, mark, ...(rest ? [{ ...run, text: rest }] : []));
+}
+
 /** Measure pictures as one character each in both cells and textboxes. */
 function measurePictureParagraph(
   runs: CanvasTextRun[], style: PartialParagraphStyle, width: number, indent: CanvasParagraphIndent,
@@ -699,9 +718,10 @@ function measurePictureParagraph(
     ? { count: lines.length, firstLineLeadingPt: firstLineLeadingPt ?? 0 } : undefined;
   const unmeasured = continuation?.start === "unmeasured" || continuation?.end === "unmeasured";
   const autoLines = unmeasured ? undefined
-    : pictureMark ? wordBarePictureLines(pictureMark, measured, lines)
+    : pictureMark && !continuation ? wordBarePictureLines(pictureMark, measured, lines)
     : style.lineHeightRule === "auto"
-      ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split, continuation)
+      ? measureWordAutoLines(runs, lines, style.lineHeightPct ?? 120, target, split,
+        pictureMark && continuation ? { ...continuation, mark: pictureMark } : continuation)
       : undefined;
   if (wrappedLines && fixed && tallest <= fixed * 0.8 && runs.some(r => size(r) !== tallest)) {
     const slice = wordRunSlicer(measured);
@@ -2568,7 +2588,7 @@ export class DocxCanvasParser {
     const heightHint = readLineHeightHint(vmlId);
     const shapeId = heightHint?.shapeId ?? vmlId;
     const cellShape = cellAddress
-      ? shapeId.match(/^s_\d+_\d+(?:_inset(?<inset>\d+))?(?:_wrap(?<wrap>[nhfu0]{2}))?(?:_hdr(?<header>\d+)(?:_grid_(?<grid>.*))?)?$/)?.groups
+      ? shapeId.match(/^s_\d+_\d+(?:_inset(?<inset>\d+))?(?:_wrap(?<wrap>[nhfum0]{2}))?(?:_hdr(?<header>\d+)(?:_grid_(?<grid>.*))?)?$/)?.groups
       : undefined;
     const savedCell = savedRect && cellShape && cellAddress;
     const exportedShapeId = /^s_\d+_\d+$/.test(shapeId);
@@ -3624,7 +3644,8 @@ export class DocxCanvasParser {
         !pXml.includes("<w:txbxContent");
       const auto = pStyle.lineHeightRule === "auto";
       const explicitFonts = /<w:(?:rFonts|rStyle)\b/.test(markXml ?? "");
-      const pictureMark = bare && (auto || explicitFonts)
+      const markedEdge = saved?.start === "mark" || saved?.end === "mark";
+      const pictureMark = (bare || markedEdge) && (auto || explicitFonts)
         ? { ...wordRunStyle(markXml ?? "", pStyle, styleSheet), text: "" } : undefined;
       // A final blank line inherits the paragraph defaults, not the font of
       // the break above it. Only materialize this mark for a measured caption.
@@ -3634,22 +3655,16 @@ export class DocxCanvasParser {
       const measuredStyle = !pRuns.length && mark ? { ...pStyle, ...mark } : pStyle;
       const measure = (
         runs: CanvasTextRun[], first: boolean, last: boolean, target: "flow" | "cell" = "cell",
-        continuation?: CaptionContinuation
+        continuation?: CaptionContinuation, captionText?: CanvasTextRun
       ) => {
         const measuredRuns = !pRuns.length && mark && auto ? [mark] : last && captionMark ? [...runs, captionMark] : runs;
         const fragmentIndent = first ? indent : continuedIndent(indent)!;
         // When a small picture ends up alone, its line still uses the
         // caption's text face. Store that face on the editable Word mark.
         let lineMark: CanvasTextRun | undefined = pictureMark;
-        if (target === "flow" && native && runs.length && runs.every(r => r.inlinePicture) &&
-            !pRuns.some(r => /[\r\n]/.test(r.text))) {
-          const text = pRuns.find(r => !r.inlinePicture && r.text);
-          if (text) {
-            const fontFamily = /\p{Script=Hangul}/u.test(text.text)
-              ? text.eastAsiaFontFamily ?? text.fontFamily : text.fontFamily;
-            lineMark = { ...text, fontFamily, text: "" };
-            continuation = undefined;
-          }
+        if (captionText) {
+          lineMark = { ...captionText, fontFamily: captionFace(captionText), text: "" };
+          if (runs.every(r => r.inlinePicture)) continuation = undefined;
         }
         let pictureFonts: WordFonts | undefined;
         if (lineMark && (lineMark !== pictureMark || explicitFonts ||
@@ -3709,25 +3724,34 @@ export class DocxCanvasParser {
         // still need the same font metrics as in the unsplit paragraph.
         const caption = auto && !bare && pRuns.some(r => r.inlinePicture);
         const mixed = caption && !!part.layout.autoLines?.metrics;
-        const unmeasured = caption && !mixed && !boxes?.length && !pRuns.some(r => /[\r\n]/.test(r.text));
+        const unmeasured = caption && !mixed && !boxes?.length;
+        const wraps = unmeasured && lines.some((line, i) => line.start === lines[i - 1]?.end);
         part.takeLines = cellLineFragments(lines.length, pStyle.widowControl ?? true, (first, end) => {
           const { textRuns } = wordTextRange(wordRunSlicer(tokens), lines, first, end);
           for (const run of textRuns) if (run.inlinePicture) run.text = run.text.slice(1);
           let continuation: CaptionContinuation | undefined;
-          if (unmeasured) {
+          let captionText: CanvasTextRun | undefined;
+          if (unmeasured && (wraps || !textRuns.some(r => r.inlinePicture) ||
+              !textRuns.some(r => /[^\r\n]/.test(r.text)))) {
             // Keep the original line boxes if the complete caption could
             // not be measured. A single-script slice may look measurable.
             continuation = first ? { start: "unmeasured" } : { end: "unmeasured" };
           } else if (mixed) {
-            const start = lines[first].captionPitch;
-            const tail = lines[end]?.captionPitch;
+            const headMark = first + 1 === end || lines[first].end !== lines[first + 1].start
+              ? lines[first].captionText : undefined;
+            const tailMark = first + 1 === end || lines[end - 2].end !== lines[end - 1].start
+              ? lines[end - 1].captionText : undefined;
+            if (headMark && tailMark && end > first + 1) markCaptionBreak(textRuns, headMark);
+            captionText = tailMark ?? headMark;
+            const start = headMark ? "mark" : lines[first].captionPitch;
+            const tail = tailMark ? "mark" : lines[end]?.captionPitch;
             if (start || tail) continuation = { start, end: tail };
             else if (!textRuns.some(r => r.inlinePicture)) {
               continuation = first ? { start: "flow" } : { end: "flow" };
             }
           }
           const fragment = measure(textRuns, first === 0, end === lines.length,
-            mixed ? "flow" : "cell", continuation).part;
+            mixed ? "flow" : "cell", continuation, captionText).part;
           if (boxes?.length && offsets) {
             const anchored = boxes.filter((_, i) => offsets[i] >= lines[first].start &&
               offsets[i] < (lines[end]?.start ?? Infinity));

@@ -5,7 +5,7 @@ export const wordTableId = /^flow_tbl_\d+(?:_row_\d+)?(?:_part_\d+)?$/;
 // Page breaks split a caption into separate rectangles. Only their
 // outside paragraphs can continue on another page. Save the measurement
 // rule, never the old font size, line height or character positions.
-const pitchCode: Record<CaptionPitch, string> = { nominal: "n", hangul: "h", flow: "f", unmeasured: "u" };
+const pitchCode: Record<CaptionPitch, string> = { nominal: "n", hangul: "h", flow: "f", unmeasured: "u", mark: "m" };
 
 export function tableCaptionSuffix(layouts?: CanvasTableCell["paragraphLayouts"]) {
   const start = layouts?.[0]?.captionContinuation?.start;

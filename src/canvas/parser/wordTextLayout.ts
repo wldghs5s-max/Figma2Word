@@ -15,6 +15,7 @@ interface TextLine extends PageLine {
   fitSingleLine?: boolean;
   breakBeforePicture?: boolean;
   captionPitch?: CaptionPitch;
+  captionText?: CanvasTextRun;
   auto?: { size: number; spacingPct: number; leadingPt: number; hardStart: boolean; refitHangul?: boolean };
 }
 
@@ -433,7 +434,7 @@ export function fitHangulWords(runs: CanvasTextRun[], lines: TextLine[], preserv
  * A picture's inherited font size does not contribute to the text ascent. */
 function pictureRowSizes(runs: CanvasTextRun[], lines: TextLine[], size: number, mixed: boolean) {
   const take = wordRunSlicer(runs.map(r => r.inlinePicture ? { ...r, text: "\uFFFC" } : r));
-  const sizes: { picture: number; font: number }[] = [];
+  const sizes: { picture: number; font: number; pictureOnly: boolean }[] = [];
   for (const line of lines) {
     let picture = 0, font = 0;
     for (const run of take(line.start, line.end)) {
@@ -442,7 +443,7 @@ function pictureRowSizes(runs: CanvasTextRun[], lines: TextLine[], size: number,
     }
     // A uniform paragraph supplies a known pitch for a small icon alone.
     if (!font && (mixed || picture > size)) return;
-    sizes.push({ picture, font: font || size });
+    sizes.push({ picture, font: font || size, pictureOnly: !font });
   }
   return sizes;
 }
@@ -547,6 +548,9 @@ export function wordPictureLine(
     // it also contains a smaller icon on another line.
     if (mixed ? rows.some(r => r.picture <= r.font && r.picture > ascent * (r.font / size))
       : picturePt <= size && picturePt > ascent) return;
+    // A small icon alone on a visual line takes its pitch from this
+    // hard line's text. The drawing's own editing font is independent.
+    for (const [i, row] of rows.entries()) if (row.pictureOnly) lines[i].captionText = text[0];
     sizes = rows;
     matchHangulAdvance(runs, true);
   }
@@ -797,10 +801,12 @@ function mixedCaptionPitch(runs: CanvasTextRun[]): CaptionPitch | undefined {
     ? "hangul" : undefined;
 }
 
+type CaptionMeasure = CaptionContinuation & { mark?: CanvasTextRun };
+
 /** Measure the hard lines of an editable picture paragraph, including cell captions. */
 function manualPictureLines(
   runs: CanvasTextRun[], lines: TextLine[], pct: number, splitHangul: boolean,
-  continuation?: CaptionContinuation
+  continuation?: CaptionMeasure
 ) {
   // The zero-width paragraph mark belongs to the last empty line, not
   // to the slice ending at the break immediately before it.
@@ -827,13 +833,23 @@ function manualPictureLines(
     // A page can contain just one script or just the text of a caption.
     // Retain the original pitch only on the cut side of the hard break.
     const continued = (!i && continuation?.start) || (end === lines.length && continuation?.end);
-    if (picture || continued) {
+    if (continued === "mark" && picture && group.length === 1 && continuation?.mark &&
+        span.every(r => r.inlinePicture)) {
+      const firstBreak = !i && continuation.end === "mark" && end < lines.length
+        ? content.find(r => !r.inlinePicture && r.text) : undefined;
+      const { height, baseline } = wordBarePictureLine(firstBreak ?? continuation.mark, picture);
+      metrics.push({ height, leading: baseline - picture, em: picture });
+      totalHeightPt += height;
+    } else if (picture || continued) {
       const measured = continued === "nominal" ? undefined
         : wordPictureLine(span, picture, pct, group, continued === "hangul");
       const wrap = measured ?? nominalPictureWrap(span, group, pct, continued === "nominal");
       if (!wrap || wrap.autoLines.metrics.breakBeforePicture) return;
       const pitch = measured ? mixedCaptionPitch(span) : "nominal";
-      if (pitch) for (let j = i + 1; j < end; j++) lines[j].captionPitch = pitch;
+      for (let j = i; j < end; j++) {
+        if (j > i) lines[j].captionPitch = pitch;
+        if (group[j - i].captionText) lines[j].captionText = group[j - i].captionText;
+      }
       const layout = wrap.autoLines.metrics;
       for (const box of wrap.boxes) {
         metrics.push({ height: box.heightPt, leading: layout.firstLeadingPt, em: box.em, picture: layout });
@@ -870,7 +886,7 @@ function manualPictureLines(
  * heights to the visual lines before widow control and page splitting. */
 export function measureWordAutoLines(
   runs: CanvasTextRun[], lines: TextLine[], pct: number, target: "cell" | "flow", breakHangulWords = false,
-  continuation?: CaptionContinuation
+  continuation?: CaptionMeasure
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length) return;
   clearHangulFit(runs);

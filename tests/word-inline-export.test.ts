@@ -2351,23 +2351,11 @@ it.each([
   }
 });
 
-async function splitCaption(line: number, placement: string, room: number) {
-  const repeat = placement === "head" || placement === "tail";
+async function captionCell(line: number, room: number, contents: (picture: string) => string[]) {
   const zip = await JSZip.loadAsync(await makeInlineReport());
   const xml = await zip.file("word/document.xml")!.async("string");
   const picture = xml.match(/<w:drawing\b[\s\S]*?<\/w:drawing>/)![0].replaceAll('cx="152400"', 'cx="660400"');
-  const text = (s: string) => '<w:r><w:t xml:space="preserve">' + s + '</w:t></w:r>';
-  const caption = (placement === "head" && line === 180) || placement === "latin"
-    ? "Please check in at the  front desk and collect your name card and the revised agenda."
-    : "Please check your ticket and badge.  강의실에서 이름표와 자료를 받아 주세요.";
-  const rows = Array.from({ length: repeat ? 6 : 1 }, (_, i) => {
-    const prefix = "Row" + (100 + i) + " ";
-    const tall = repeat ? (placement === "head" ? i % 2 : !(i % 2)) : placement === "large";
-    const image = "<w:r>" + picture.replaceAll('cy="152400"', 'cy="' + (tall ? 24 : 5) * 12700 + '"')
-      .replace(/<wp:docPr id="\d+"/, '<wp:docPr id="' + (i + 1) + '"') + "</w:r>";
-    return placement === "head" || placement === "latin" ? text(prefix) + image + text(caption)
-      : text(prefix + caption) + image + (placement === "tail" ? text(" 끝") : "");
-  });
+  const rows = contents(picture);
   const table = '<w:tbl><w:tblPr><w:tblCellMar><w:left w:w="0" w:type="dxa"/><w:right w:w="0" w:type="dxa"/>' +
     '</w:tblCellMar></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:pPr>' +
     '<w:widowControl w:val="0"/><w:spacing w:line="' + line + '" w:lineRule="auto" w:before="0" w:after="0"/>' +
@@ -2375,10 +2363,30 @@ async function splitCaption(line: number, placement: string, room: number) {
   zip.file("word/styles.xml", '<w:styles><w:docDefaults><w:rPrDefault><w:rPr>' +
     '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="맑은 고딕"/><w:sz w:val="20"/>' +
     '</w:rPr></w:rPrDefault></w:docDefaults></w:styles>');
+  const next = '<w:p><w:pPr><w:spacing w:line="400" w:lineRule="exact" w:before="0" w:after="0"/></w:pPr>' +
+    '<w:r><w:t>Next</w:t></w:r></w:p>';
   zip.file("word/document.xml", xml.replace(/<w:body>[\s\S]*?<w:sectPr>/,
-    '<w:body>' + table + '<w:p><w:r><w:t>Next</w:t></w:r></w:p><w:sectPr>')
+    '<w:body>' + table + next + '<w:sectPr>')
     .replace('w:h="9800"', 'w:h="' + (1200 + room * 20) + '"'));
   return roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+}
+
+function splitCaption(line: number, placement: string, room: number) {
+  const repeat = placement === "head" || placement === "tail";
+  return captionCell(line, room, picture => {
+    const text = (s: string) => '<w:r><w:t xml:space="preserve">' + s + '</w:t></w:r>';
+    const caption = (placement === "head" && line === 180) || placement === "latin"
+      ? "Please check in at the  front desk and collect your name card and the revised agenda."
+      : "Please check your ticket and badge.  강의실에서 이름표와 자료를 받아 주세요.";
+    return Array.from({ length: repeat ? 6 : 1 }, (_, i) => {
+      const prefix = "Row" + (100 + i) + " ";
+      const tall = repeat ? (placement === "head" ? i % 2 : !(i % 2)) : placement === "large";
+      const image = "<w:r>" + picture.replaceAll('cy="152400"', 'cy="' + (tall ? 24 : 5) * 12700 + '"')
+        .replace(/<wp:docPr id="\d+"/, '<wp:docPr id="' + (i + 1) + '"') + "</w:r>";
+      return placement === "head" || placement === "latin" ? text(prefix) + image + text(caption)
+        : text(prefix + caption) + image + (placement === "tail" ? text(" 끝") : "");
+    });
+  });
 }
 
 it.each([
@@ -2430,5 +2438,71 @@ it.each([
     const id = last.match(/paraPrIDRef="(\d+)"/)![1];
     const style = header.match(/<hh:paraPr\b[\s\S]*?<\/hh:paraPr>/g)!.find(p => p.includes('id="' + id + '"'))!;
     expect(style).toContain('<hh:lineSpacing type="PERCENT" value="' + pct + '"');
+  }
+});
+
+it.each([
+  ["english", 35, [24.41, 12.21], 2, 244],
+  ["korean", 35, [34.58, 17.29], 3, 346],
+  ["following", 35, [34.58, 28.99], 3, 224],
+  ["edited", 47, [46.47, 13.80], 2, 276],
+  ["tall", 35, [27.60, 26], 3, 120],
+] as const)("uses the caption's hard line for a detached cell picture (%s)", async (kind, room, heights, pages, pct) => {
+  const { direct, via, hwpx } = await captionCell(240, room, picture => {
+    const run = (body: string, face: string, size: number) =>
+      '<w:r><w:rPr><w:rFonts w:ascii="' + face + '" w:hAnsi="' + face + '" w:eastAsia="' + face +
+      '"/><w:sz w:val="' + size * 2 + '"/></w:rPr>' + body + '</w:r>';
+    const text = (s: string, face: string, size = 10) => run("<w:t>" + s + "</w:t>", face, size);
+    const image = picture.replaceAll('cy="152400"', 'cy="' + (kind === "tall" ? 24 : 5) * 12700 + '"');
+    const icon = kind === "edited" ? run(image, "Courier New", 17) : "<w:r>" + image + "</w:r>";
+    if (kind === "edited") return [text("Second", "Courier New", 9), text("머리", "맑은 고딕", 13),
+      text("W".repeat(15), "Arial", 12) + icon];
+    if (kind === "english" || kind === "tall") {
+      return [kind === "tall" ? text("머리", "맑은 고딕", 13) : text("Head", "Calibri"), text("W".repeat(19), "Calibri") + icon];
+    }
+    const rows = [text("안내", "맑은 고딕"), text("가나다라마바사아자차카타파하가나다.", "맑은 고딕") + icon];
+    if (kind === "following") rows.push(text("두번째", "Courier New", 9));
+    return rows;
+  });
+  for (const doc of [direct, via]) {
+    const cells = doc.pages.flatMap(p => p.elements.flatMap(e => e.tableData?.cells[0] ?? []));
+    expect(cells).toHaveLength(2);
+    cells.forEach((c, i) => expect(c.heightPt).toBeCloseTo(heights[i], 1));
+    expect(doc.pages).toHaveLength(pages);
+    if (kind === "edited") {
+      expect(cells[1].paragraphLayouts![0]).toMatchObject({ pictureFonts: { fontFamily: "Arial" }, fontSizePt: 12 });
+      expect(cells[1].textRuns[0]).toMatchObject({ fontFamily: "Courier New", fontSizePt: 17 });
+    }
+  }
+  for (const bytes of hwpx) {
+    const pkg = await JSZip.loadAsync(bytes);
+    const section = await pkg.file("Contents/section0.xml")!.async("string");
+    const header = await pkg.file("Contents/header.xml")!.async("string");
+    const cell = section.match(/<hp:tc\b[\s\S]*?<\/hp:tc>/g)![1];
+    const id = cell.match(/paraPrIDRef="(\d+)"/)![1];
+    const style = header.match(/<hh:paraPr\b[\s\S]*?<\/hh:paraPr>/g)!.find(p => p.includes('id="' + id + '"'))!;
+    expect(style).toContain('<hh:lineSpacing type="PERCENT" value="' + pct + '"');
+  }
+});
+
+it.each([false, true])("keeps different fonts at both ends of a cell fragment (reversed=%s)", async reverse => {
+  const { direct, via, word } = await captionCell(240, 29, picture => {
+    const mark = (font: string, size: number, value: string) => '<w:r><w:rPr><w:rFonts w:ascii="' + font +
+      '" w:hAnsi="' + font + '"/><w:sz w:val="' + 2 * size + '"/></w:rPr><w:t>' + value + '</w:t></w:r>';
+    const latin = mark("Calibri", 10, "W".repeat(19));
+    const other = mark("Arial", 12, "W".repeat(15));
+    const icon = (id: number) => "<w:r>" + picture.replaceAll('cy="152400"', 'cy="63500"')
+      .replace(/<wp:docPr id="\d+"/, '<wp:docPr id="' + id + '"') + "</w:r>";
+    return [mark("Calibri", 10, "Head"), (reverse ? other : latin) + icon(1), icon(2) + (reverse ? latin : other)];
+  });
+  expect(word.match(/<wp:inline\b/g)).toHaveLength(2);
+  for (const doc of [direct, via]) {
+    const cells = doc.pages.flatMap(p => p.elements.flatMap(e => e.tableData?.cells[0] ?? []));
+    expect(cells).toHaveLength(3);
+    const middle = cells[1];
+    expect(middle.textRuns.filter(r => r.inlinePicture)).toHaveLength(2);
+    expect(middle.heightPt).toBeCloseTo(26.01, 1);
+    expect(middle.paragraphLayouts![0].autoLines!.metrics!.spacingPct).toEqual(reverse ? [241, 244] : [279, 276]);
+    expect(middle.paragraphLayouts![0].pictureFonts?.fontFamily).toBe(reverse ? "Calibri" : "Arial");
   }
 });
