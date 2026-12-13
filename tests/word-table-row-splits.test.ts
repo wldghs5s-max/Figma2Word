@@ -192,6 +192,39 @@ it("ignores hidden inline shapes and leaves no empty space for them", async () =
   expect(elements.some(e => e.textRuns?.[0].text === "Private")).toBe(false);
 });
 
+function inlineVml(label: string) {
+  return textBox("vml", label).replace(/style="[^"]+"/, 'style="width:48pt;height:24pt"');
+}
+
+it("places multiple inline VML labels in run order without exposing a hidden shape", async () => {
+  const hidden = inlineVml("Private").replace("width:48pt", "display:none;width:48pt");
+  const pict = [inlineVml("First"), hidden, inlineVml("Last")].join("").replaceAll("</w:pict><w:pict>", "");
+  const cell = paragraph("</w:t>" + pict + "<w:t>Tail", 40);
+  for (const { canvasDocument, hwpxBuffer } of await bothPaths(row(cell, paragraph("Other")))) {
+    const elements = canvasDocument.pages[0].elements;
+    const runs = elements.find(e => e.tableData)!.tableData!.cells[0][0].textRuns;
+    expect(runs.map(r => r.text).join("")).toBe("Tail");
+    expect(runs.filter(r => r.inlinePicture)).toHaveLength(2);
+    const boxes = elements.filter(e => !e.tableData && e.textRuns?.[0].text !== "End");
+    expect(boxes.map(e => [e.textRuns?.[0].text, e.bounds.x, e.bounds.y])).toEqual([
+      ["First", 35.4, 38], ["Last", 83.4, 38],
+    ]);
+    const out = await JSZip.loadAsync(hwpxBuffer!);
+    expect(await out.file("Contents/section0.xml")!.async("string")).not.toContain("Private");
+  }
+});
+
+it("splits a VML picture containing a page anchor and an inline box", async () => {
+  const pict = (inlineVml("Inline") + textBox("vml", "Fixed")).replace("</w:pict><w:pict>", "");
+  for (const { canvasDocument } of await bothPaths(row(paragraph("</w:t>" + pict + "<w:t>", 40), paragraph("B")))) {
+    const { elements } = canvasDocument.pages[0];
+    const runs = elements.find(e => e.tableData)!.tableData!.cells[0][0].textRuns;
+    expect(runs.filter(r => r.inlinePicture)).toHaveLength(1);
+    expect(elements.find(e => e.textRuns?.[0].text === "Fixed")?.bounds).toMatchObject({ x: 48, y: 90 });
+    expect(elements.find(e => e.textRuns?.[0].text === "Inline")?.bounds).toMatchObject({ x: 35.4, y: 38 });
+  }
+});
+
 it("continues the columns of an oversized row independently and places subsequent rows after the final part", async () => {
   const rows = row(lines(46), lines(24, "B")) + row(paragraph("Last"), paragraph("Cell"));
   for (const { canvasDocument, hwpxBuffer } of await bothPaths(rows)) {

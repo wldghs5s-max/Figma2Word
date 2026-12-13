@@ -215,6 +215,38 @@ it.each(["header", "footer"])("moves inline boxes with the repeated %s table", a
   }
 });
 
+it.each(["header", "footer"])("reserves the height of inline VML text in each %s", async kind => {
+  const label = '<w:p><w:r><w:pict><v:rect style="width:72pt;height:40pt">' +
+    '<v:textbox inset="0,0,0,0"><w:txbxContent>' + paragraph("Label", 12) +
+    '</w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>';
+  const result = await convert(paragraph("Body").repeat(7) + section(reference(kind)), { [kind]: label });
+  const docx = await new DocxCanvasRenderer().renderToBuffer(result.doc);
+  const via = await new CanvasPipeline().convertDocxToHwpx(docx);
+  for (const pages of [result.pages, via.canvasDocument.pages]) {
+    expect(pages).toHaveLength(2);
+    for (const page of pages) {
+      const boxes = page.elements.filter(e => e.textRuns?.[0].text === "Label");
+      expect(boxes).toHaveLength(1);
+      expect(boxes[0]).toMatchObject({ bounds: { x: 20, y: kind === "header" ? 10 : 150 }, wordStory: { kind } });
+    }
+  }
+});
+
+it("uses the same advances for inline VML and DrawingML text boxes in ordinary text", async () => {
+  const vml = '<w:pict><v:rect style="width:72pt;height:20pt" stroked="f" filled="f">' +
+    '<v:textbox inset="0,0,0,0"><w:txbxContent>' + paragraph("Label", 12) +
+    '</w:txbxContent></v:textbox></v:rect></w:pict>';
+  const drawing = '<w:drawing><wp:inline><wp:extent cx="914400" cy="254000"/><a:graphic><a:graphicData>' +
+    '<wps:wsp><wps:spPr><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent>' +
+    paragraph("Label", 12) + '</w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing>';
+  const positions = async (shape: string) => {
+    const input = paragraph("AB</w:t>" + shape + "<w:t>Tail", 26) + paragraph("Next") + section("");
+    const { pages } = await convert(input, {});
+    return pages[0].elements.map(e => [e.textRuns?.[0].text, e.bounds]);
+  };
+  expect(await positions(vml)).toEqual(await positions(drawing));
+});
+
 it("does not reserve body space for an anchored header drawing", async () => {
   const fixed = '<w:p><w:r><w:drawing><wp:anchor><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH>' +
     '<wp:positionV relativeFrom="page"><wp:posOffset>381000</wp:posOffset></wp:positionV><wp:extent cx="381000" cy="762000"/>' +

@@ -66,6 +66,17 @@ function isInlineVmlShape(shapeXml: string): boolean {
   return st["position"] !== "absolute" && st["margin-left"] === undefined && st["margin-top"] === undefined;
 }
 
+function inlineVmlTextBox(shape: string) {
+  return shape.includes("<v:textbox") && isInlineVmlShape(shape);
+}
+
+// The outer line uses the height of the shape, not the baseline of the
+// text inside it. Match the object type of a DrawingML text box.
+function asInlineBox(box: CanvasElement) {
+  if (box.type === "text") box.type = "card";
+  return box;
+}
+
 function parseVmlStyle(styleStr: string): Record<string, string> {
   const result: Record<string, string> = {};
   if (!styleStr) return result;
@@ -481,8 +492,10 @@ function hasSeparateMultilineText(xml: string) {
 
 /** Oversized pictures stay separate, but text and pictures still share
  * the measured width, alignment and advance of their physical line. */
-function inlineParagraphLayout(xml: string, style: PartialParagraphStyle, inline: boolean, label?: WordListLabel) {
-  const anchored = /<wp:anchor\b|<w:pict\b/.test(xml);
+function inlineParagraphLayout(
+  xml: string, style: PartialParagraphStyle, inline: boolean, label?: WordListLabel, onlyInlineVmlBoxes = false
+) {
+  const anchored = xml.includes("<wp:anchor") || (!onlyInlineVmlBoxes && xml.includes("<w:pict"));
   const fits = inline && fitsInlineLines(xml, style);
   const indented = !!(style.leftTwips || style.rightTwips || style.firstLineTwips);
   const manual = manualLineBreak.test(xml);
@@ -1493,15 +1506,21 @@ function hiddenDrawing(xml: string) {
 
 /** Only detach floating text boxes with page coordinates. A VML picture
  * can contain several shapes, including ones that still belong to the run. */
-function collectCellBoxes(xml: string, kind: "pict" | "drawing", run: number, boxes: CellBox[]) {
+function collectCellBoxes(
+  xml: string, kind: "pict" | "drawing", runs: CanvasTextRun[], boxes: CellBox[], inline: (shape: string) => void
+) {
   if (kind === "pict") {
     if (xml.includes("<v:group")) return xml;
     return xml.replace(vmlShapePattern, shape => {
-      if (!shape.includes("<v:textbox") || isInlineVmlShape(shape)) return shape;
+      if (!shape.includes("<v:textbox")) return shape;
+      if (isInlineVmlShape(shape)) {
+        inline(shape);
+        return "";
+      }
       const st = parseVmlStyle(parseXmlAttributes(shape.match(/^<[^>]+>/)?.[0] ?? "").style ?? "");
       if (["horizontal", "vertical"].some(axis =>
         (st["mso-position-" + axis + "-relative"] ?? "page") !== "page")) return shape;
-      boxes.push({ xml: shape, run, behind: Number(st["z-index"]) < 0 });
+      boxes.push({ xml: shape, run: runs.length, behind: Number(st["z-index"]) < 0 });
       return "";
     });
   }
@@ -1511,7 +1530,7 @@ function collectCellBoxes(xml: string, kind: "pict" | "drawing", run: number, bo
   const v = xml.match(/<wp:positionV\b[^>]*>/)?.[0];
   if (!h || !v || parseXmlAttributes(h).relativeFrom !== "page" || parseXmlAttributes(v).relativeFrom !== "page") return xml;
   if (!hiddenDrawing(xml)) {
-    boxes.push({ xml, run, behind: /^(1|true|on)$/i.test(parseXmlAttributes(anchor).behindDoc ?? "") });
+    boxes.push({ xml, run: runs.length, behind: /^(1|true|on)$/i.test(parseXmlAttributes(anchor).behindDoc ?? "") });
   }
   return "";
 }
@@ -1954,7 +1973,9 @@ export class DocxCanvasParser {
           let partIdx = 0;
           const nextPartId = () => `inline_${bIdx}_${segIdx}_${partIdx++}`;
 
-          const { anchored, reflow, separatePictures, splitLines, groupedText } = inlineParagraphLayout(pStr, pStyle, !hasInlineVml, listLabel);
+          const reflowVml = hasInlineVml && !pStr.includes("<v:group") && shapes.every(inlineVmlTextBox);
+          const { anchored, reflow, separatePictures, splitLines, groupedText } =
+            inlineParagraphLayout(pStr, pStyle, !hasInlineVml || reflowVml, listLabel, reflowVml);
           // Anchored objects use the live cursor. Only defer rows that can move as one paragraph.
           const pending: InlineRow[] | undefined = reflow && !anchored ? [] : undefined;
           if (!pending) kept = undefined;
@@ -2033,7 +2054,7 @@ export class DocxCanvasParser {
                 }
                 const element = this.parseVmlShape(shape, relsMap, pageStart.number, partIdx++, styleSheet);
                 if (!element) continue;
-                if (isInlineVmlShape(shape)) addInline(element);
+                if (isInlineVmlShape(shape)) addInline(reflowVml ? asInlineBox(element) : element);
                 else currentElements.push(element);
               }
             }
@@ -2796,8 +2817,19 @@ export class DocxCanvasParser {
     if (xml.includes("<w:tab")) tabTokens ??= new Set();
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
+    const addPicture = (inlinePicture: NonNullable<CanvasTextRun["inlinePicture"]>, properties?: Partial<CanvasTextRun>) => {
+      runs.push({
+        text: "", fontSizePt: style.fontSizePt, lineHeightRule: style.lineHeightRule,
+        lineHeightPct: style.lineHeightPct, lineHeightPt: style.lineHeightPt, ...properties, inlinePicture,
+      });
+    };
+    const addVml = (shape: string) => {
+      if (!inline) return;
+      const element = this.parseVmlShape(shape, images, 0, runs.length, sheet, "inline_box");
+      if (element?.textRuns?.some(r => r.text)) addPicture(inline.reserve(element));
+    };
     for (const part of paragraphParts(xml, style, sheet)) {
-      const content = boxes && part.kind !== "text" ? collectCellBoxes(part.xml, part.kind, runs.length, boxes) : part.xml;
+      const content = boxes && part.kind !== "text" ? collectCellBoxes(part.xml, part.kind, runs, boxes, addVml) : part.xml;
       if (!content) continue;
       if (part.kind !== "drawing") {
         runs.push(...this.extractRunsFromParagraphXml(content, style, sheet, width, tabTokens));
@@ -2808,13 +2840,7 @@ export class DocxCanvasParser {
           const inlinePicture = picture.imageRef ? {
             imageRef: picture.imageRef, widthPt: picture.bounds.width, heightPt: picture.bounds.height, crop: picture.imageCrop,
           } : textBox && picture.textRuns?.some(r => r.text) ? inline.reserve(picture) : undefined;
-          if (!inlinePicture) continue;
-          runs.push({
-            text: "", fontSizePt: style.fontSizePt, lineHeightRule: style.lineHeightRule,
-            lineHeightPct: style.lineHeightPct, lineHeightPt: style.lineHeightPt,
-            ...part.inlinePictureStyle,
-            inlinePicture,
-          });
+          if (inlinePicture) addPicture(inlinePicture, part.inlinePictureStyle);
         }
       }
     }
@@ -2977,7 +3003,9 @@ export class DocxCanvasParser {
       const paragraph = block.xml.replace(/<w:(drawing|pict)\b[^>]*>[\s\S]*?<\/w:\1>/g, "");
       const style = this.resolveParagraphStyle(paragraph, styles);
       const label = numbering.next(style);
-      const inline = block.xml.includes("<wp:inline");
+      const shapes = block.xml.includes("<v:textbox") && !block.xml.includes("<v:group")
+        ? Array.from(block.xml.matchAll(vmlShapePattern), m => m[0]) : [];
+      const inline = block.xml.includes("<wp:inline") || shapes.some(inlineVmlTextBox);
       const top = cursor + paragraphGap(previous, style);
       if (!inline) {
         const flow = this.parseFlowParagraph(paragraph, style, margin.left, width, top, 0, styles, pageNumber, i, label);
@@ -2994,7 +3022,8 @@ export class DocxCanvasParser {
       }
       if (!block.xml.includes("<w:drawing") && !block.xml.includes("<w:pict")) continue;
       let row: CanvasElement[] = [];
-      const { anchored, reflow, separatePictures, splitLines, groupedText } = inlineParagraphLayout(block.xml, style, inline, label);
+      const { anchored, reflow, separatePictures, splitLines, groupedText } =
+        inlineParagraphLayout(block.xml, style, inline, label, shapes.length > 0 && shapes.every(inlineVmlTextBox));
       const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
       const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
@@ -3033,9 +3062,13 @@ export class DocxCanvasParser {
           // Floating text boxes have their own coordinates. They neither
           // reserve space for the story nor move with its final offset.
           for (const [shape] of part.xml.matchAll(vmlShapePattern)) {
-            if (!shape.includes("<v:textbox") || isInlineVmlShape(shape)) continue;
+            if (!shape.includes("<v:textbox")) continue;
             const box = this.parseVmlShape(shape, images, pageNumber, elements.length, styles);
             if (!box) continue;
+            if (isInlineVmlShape(shape)) {
+              row.push(asInlineBox(box));
+              continue;
+            }
             elements.push(box);
             fixed.add(box);
           }
@@ -3408,7 +3441,8 @@ export class DocxCanvasParser {
     const mergeBorders = new Map<CanvasTableCell, CanvasCellBorders[]>();
     const splitParagraphs = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const boxes: CellBoxes = new WeakMap();
-    const inline = tblXml.includes("<wp:inline") && tblXml.includes("<wps:txbx") ? inlineBoxes : undefined;
+    const inline = (tblXml.includes("<wp:inline") && tblXml.includes("<wps:txbx")) ||
+      tblXml.includes("<v:textbox") ? inlineBoxes : undefined;
     const cells: CanvasTableCell[][] = [];
     const rowHeightsPt: number[] = [];
     const firstBodyRow = rows.findIndex(row => !isWordToggleEnabled(row.trPr, "w:tblHeader"));
