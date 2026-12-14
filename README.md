@@ -1,5 +1,7 @@
 # Figma2Word
 
+[2026-12-14 개발 재개 안내 및 미반영 실험 자료](docs/RESUME_INGEST_20261214.txt) · [변환 검증 이력](docs/CANVAS_CONVERSION_CHECKPOINTS.md)
+
 > **Figma 디자인을 분석하여 Microsoft Word(`.docx`) 및 한컴오피스 한글(`.hwpx`) 네이티브 문서로 손실 없이 재구성하는 로컬 우선(Local-first) 결정론적 듀얼 문서 엔진**
 
 본 프로젝트는 외부 AI API, 클라우드 백엔드, 유료 구독 서비스에 일절 의존하지 않고, **순수 로컬(Node.js / 브라우저) 환경에서 100% 규칙 기반(Deterministic Rule-based)으로 실행되는 고성능 비즈니스 문서 변환 엔진**입니다.
