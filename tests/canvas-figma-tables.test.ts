@@ -61,3 +61,59 @@ it("rounds shared Figma edges only once across both kinds of merged cell", () =>
   expect(grid.cells[0][1]).toMatchObject({ colSpan: 2, widthPt: 245.29 });
   expect(result.bounds).toMatchObject({ width: 367.94, height: 105.08 });
 });
+
+function gappedTable() {
+  const input = createBusinessDataTableFixture();
+  const rows = input.children![0].children!;
+  for (const row of rows) {
+    Object.assign(row, { paddingLeft: 16, paddingRight: 8, itemSpacing: 12 });
+    for (const cell of row.children!) {
+      const b = cell.absoluteBoundingBox!;
+      const column = (b.x - 50) / 175;
+      const span = b.width / 175;
+      b.x = 66 + column * 172;
+      b.width = span * 172 - 12;
+    }
+  }
+  Object.assign(rows[1].children![0], { layoutMode: "HORIZONTAL", paddingLeft: 2, paddingRight: 4 });
+  return input;
+}
+
+it("shares auto-layout gaps between columns without moving content on either HWPX route", async () => {
+  for (const { bounds, data, tableXml } of await tables(gappedTable())) {
+    expect(bounds).toEqual({ x: 37.5, y: 37.5, width: 525, height: 120 });
+    expect(data.colWidthsPt).toEqual([136.5, 129, 129, 130.5]);
+    expect(data.cells[1][0].innerPaddingPt).toMatchObject({ left: 13.5, right: 7.5 });
+    expect(data.cells[2][1]).toMatchObject({ colSpan: 2, widthPt: 258, innerPaddingPt: { left: 4.5, right: 4.5 } });
+    expect(data.cells[3][3].innerPaddingPt).toMatchObject({ left: 4.5, right: 6 });
+    expect(tableXml).toContain('<hp:cellMargin left="1350" right="750"');
+    expect(tableXml).toContain('<hp:cellSz width="25800"');
+  }
+});
+
+it("does not infer a padded grid from a single misleading row", () => {
+  const input = gappedTable();
+  const table = input.children![0];
+  table.children![3].children![2].absoluteBoundingBox!.x += 10;
+  const data = detectSemanticTable(table, 0.75, 0.75, input.absoluteBoundingBox!).tableData!;
+  expect(data.colWidthsPt).toEqual([120, 120, 120, 120]);
+  expect(data.cells[0][0].innerPaddingPt).toBeUndefined();
+});
+
+it("rounds source edges once even with fractional scale and an inset row", () => {
+  const input = gappedTable();
+  const table = input.children![0];
+  table.absoluteBoundingBox = { x: 36, y: 50, width: 731, height: 160 };
+  const scale = 0.61323;
+  const grid = detectSemanticTable(table, scale, 0.75, input.absoluteBoundingBox!);
+  expect(grid.bounds?.x).toBe(30.66);
+  expect(grid.bounds?.width).toBe(429.26);
+  const row = grid.tableData!.cells[0];
+  let x = 0;
+  for (const [index, cell] of row.entries()) {
+    const left = (16 + 172 * index) * scale;
+    expect(x + cell.innerPaddingPt!.left!).toBeCloseTo(left, 2);
+    x += cell.widthPt;
+    expect(x - cell.innerPaddingPt!.right!).toBeCloseTo(left + 160 * scale, 2);
+  }
+});

@@ -471,6 +471,57 @@ function extractEffectiveSolidFill(
   return undefined;
 }
 
+/** Native tables have shared borders rather than Auto Layout gaps. Put the
+ * border halfway into each gutter and keep both source edges as insets.
+ * Only infer this grid when all rows agree, including any merged cells. */
+function spacedRowGrid(rows: FigmaNode[], cells: FigmaNode[][], refIndex: number, scale: number) {
+  const row = rows[refIndex];
+  const box = row?.absoluteBoundingBox;
+  if (!box || row.layoutMode !== "HORIZONTAL" ||
+      ((row.itemSpacing ?? 0) <= 0 && row.primaryAxisAlignItems !== "SPACE_BETWEEN")) return;
+  const columns = cells[refIndex].map(node => node.absoluteBoundingBox);
+  if (columns.length < 2) return;
+  const near = (a: number, b: number) => Math.abs(a - b) * scale < 0.01;
+  const edges = [box.x];
+  const spans = new Map<FigmaNode, { span: number; left: number; right: number }>();
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i];
+    if (!col || !(col.width > 0)) return;
+    if (i === 0) {
+      if (!near(col.x, box.x + (row.paddingLeft ?? 0))) return;
+    } else {
+      const prev = columns[i - 1]!;
+      const end = prev.x + prev.width;
+      if (col.x <= end || (row.primaryAxisAlignItems !== "SPACE_BETWEEN" &&
+          !near(col.x - end, row.itemSpacing ?? 0))) return;
+      edges.push((end + col.x) / 2);
+    }
+  }
+  const last = columns.at(-1)!;
+  if (!near(last.x + last.width, box.x + box.width - (row.paddingRight ?? 0))) return;
+  edges.push(box.x + box.width);
+  const pt = (x: number) => Math.round((x - box.x) * scale * 100 + 1e-8);
+  for (const [r, nodes] of cells.entries()) {
+    const b = rows[r].absoluteBoundingBox;
+    if (!b || rows[r].layoutMode !== "HORIZONTAL" || !near(b.x, box.x) || !near(b.width, box.width)) return;
+    let c = 0;
+    for (const node of nodes) {
+      const src = node.absoluteBoundingBox;
+      if (!src || c >= columns.length || !near(src.x, columns[c]!.x)) return;
+      const start = c;
+      while (c < columns.length && !near(src.x + src.width, columns[c]!.x + columns[c]!.width)) c++;
+      if (c >= columns.length) return;
+      c++;
+      spans.set(node, {
+        span: c - start, left: (pt(src.x) - pt(edges[start])) / 100,
+        right: (pt(edges[c]) - pt(src.x + src.width)) / 100,
+      });
+    }
+    if (c !== columns.length) return;
+  }
+  return { x: box.x, widths: edges.slice(1).map((edge, i) => (pt(edge) - pt(edges[i])) / 100), spans };
+}
+
 export function detectSemanticTable(
   container: FigmaNode,
   scaleX: number,
@@ -883,11 +934,12 @@ export function detectSemanticTable(
       const prev = refCells[c - 1]?.absoluteBoundingBox;
       return !prev || Math.abs(box.x - prev.x - prev.width) * scaleX < 0.01;
     });
-    const gridX = contiguous ? refCells[0].absoluteBoundingBox!.x : containerBox.x;
+    const spaced = spacedRowGrid(candidateRows, allRowCells, refRowIdx, scaleX);
+    const gridX = spaced?.x ?? (contiguous ? refCells[0].absoluteBoundingBox!.x : containerBox.x);
     const gridY = candidateRows[0].absoluteBoundingBox?.y ?? containerBox.y;
     const totalWidth = widths.reduce((a, b) => a + b, 0);
     const hug = !contiguous && totalWidth > 0 && totalWidth < containerBox.width * 0.7;
-    const colWidthsPt = gridTrackSizes(widths, hug ? scaleX * containerBox.width / totalWidth : scaleX);
+    const colWidthsPt = spaced?.widths ?? gridTrackSizes(widths, hug ? scaleX * containerBox.width / totalWidth : scaleX);
     const rowHeightsPt = gridTrackSizes(candidateRows.map(row =>
       row.absoluteBoundingBox?.height ?? containerBox.height / rowCount), scaleY);
 
@@ -941,10 +993,12 @@ export function detectSemanticTable(
         let colSpan = 1;
         let spannedWidthPt = colWidthsPt[colCursor] || 50;
         const cellWidthPt = cellBox.width * scaleX;
+        const spacing = spaced?.spans.get(cellNode);
 
         while (
           colCursor + colSpan < colCount &&
-          cellWidthPt > spannedWidthPt + (colWidthsPt[colCursor + colSpan] || 50) * 0.6
+          (spacing ? colSpan < spacing.span :
+            cellWidthPt > spannedWidthPt + (colWidthsPt[colCursor + colSpan] || 50) * 0.6)
         ) {
           spannedWidthPt += colWidthsPt[colCursor + colSpan] || 50;
           colSpan++;
@@ -1052,6 +1106,8 @@ export function detectSemanticTable(
           }
         }
 
+        const layout = cellNode.layoutMode && cellNode.layoutMode !== "NONE" ? cellNode : undefined;
+        const padded = layout && (layout.paddingLeft || layout.paddingRight || layout.paddingTop || layout.paddingBottom);
         rowResultCells.push({
           row: r,
           col: colCursor,
@@ -1059,11 +1115,11 @@ export function detectSemanticTable(
           rowSpan: rowSpan > 1 ? rowSpan : undefined,
           widthPt: Math.round(spannedWidthPt * 100) / 100,
           heightPt: Math.round(spannedHeightPt * 100) / 100,
-          innerPaddingPt: cellNode.layoutMode && cellNode.layoutMode !== "NONE" &&
-            (cellNode.paddingLeft || cellNode.paddingRight || cellNode.paddingTop || cellNode.paddingBottom)
+          innerPaddingPt: spacing || padded
             ? {
-                left: (cellNode.paddingLeft ?? 0) * scaleX, right: (cellNode.paddingRight ?? 0) * scaleX,
-                top: (cellNode.paddingTop ?? 0) * scaleY, bottom: (cellNode.paddingBottom ?? 0) * scaleY,
+                left: (layout?.paddingLeft ?? 0) * scaleX + (spacing?.left ?? 0),
+                right: (layout?.paddingRight ?? 0) * scaleX + (spacing?.right ?? 0),
+                top: (layout?.paddingTop ?? 0) * scaleY, bottom: (layout?.paddingBottom ?? 0) * scaleY,
               } : undefined,
           backgroundColor: cellBgColor,
           borderColor: cellBorderColor,
