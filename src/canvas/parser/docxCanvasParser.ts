@@ -417,8 +417,8 @@ function parseParagraphSpacing(xml: string): WordParagraphSpacing {
 }
 
 /** Only a break in the outer paragraph advances the document's page. */
-function splitParagraphAtPageBreaks(pXml: string): string[] {
-  if (!pXml.includes("<w:br") || !pXml.includes("page")) return [pXml];
+function splitParagraphAtPageBreaks(pXml: string, columnBreaks?: Set<number>): string[] {
+  if (!pXml.includes("<w:br") || (!columnBreaks && !pXml.includes("page"))) return [pXml];
   const opening = pXml.match(/^<w:p(?:\s[^>]*)?>/)?.[0];
   if (!opening) return [pXml];
   const inner = pXml.slice(opening.length, -"</w:p>".length);
@@ -444,7 +444,10 @@ function splitParagraphAtPageBreaks(pXml: string): string[] {
         const runProps = content.slice(after).match(/^\s*<w:rPr\b[^>]*\/>|^\s*<w:rPr\b[^>]*>[\s\S]*?<\/w:rPr>/);
         runPrefix = tag + (runProps?.[0] ?? "");
       }
-    } else if (!closing && parseXmlAttributes(tag)["w:type"] === "page") {
+    } else if (!closing) {
+      const type = parseXmlAttributes(tag)["w:type"];
+      if (type === "column" && columnBreaks) columnBreaks.add(pages.length + 1);
+      else if (type !== "page") continue;
       pages.push(prefix + content.slice(cursor, token.index) + (runPrefix ? "</w:r>" : "") + "</w:p>");
       cursor = token.index + tag.length;
       prefix = opening + props + runPrefix;
@@ -1556,6 +1559,28 @@ function readWordStory(bodyContent: string, styles: WordStyleSheet, noteMarker?:
   return { blocks, references, visibleImages, visible };
 }
 
+/** The layout cursor moves through equal-width columns within a physical page.
+ * Unequal widths require measuring a continuation again at its destination. */
+function wordColumns(properties: string, available: number, unsupported: boolean, warnings: string[]) {
+  const tag = properties.match(/<w:cols\b[^>]*>/)?.[0] ?? "";
+  const attrs = parseXmlAttributes(tag);
+  const count = Number(attrs["w:num"] ?? 1);
+  const unequal = /^(?:0|off|false)$/i.test(attrs["w:equalWidth"] ?? "");
+  const single = { count: 1, width: available, pitch: 0 };
+  if (count === 1 && !unequal) return single;
+  const gap = Number(attrs["w:space"] ?? 720) / 20;
+  const width = (available - (count - 1) * gap) / count;
+  if (unsupported || unequal || !Number.isInteger(count) || count < 2 || count > 45 ||
+      !Number.isFinite(gap) || gap < 0 || width < 40) {
+    warnings.push("[COLUMN_LAYOUT] Unsupported column geometry or story. Using single-column flow.");
+    return single;
+  }
+  if (/^(?:1|true|on)$/i.test(attrs["w:sep"] ?? "")) {
+    warnings.push("[COLUMN_LAYOUT] The vertical column separator line is not drawn.");
+  }
+  return { count, width, pitch: width + gap };
+}
+
 function sectionStartType(xml: string): string {
   return parseXmlAttributes(xml.match(/<w:type\b[^>]*>/)?.[0] ?? "")["w:val"] ?? "nextPage";
 }
@@ -2251,6 +2276,7 @@ export class DocxCanvasParser {
     let inherited = { size: defaultSize, margin: defaultMargin };
     let running: RunningContent | undefined;
     const sections: (typeof inherited & {
+      properties: string;
       end: number; running: RunningContent; startType: ReturnType<typeof sectionStartType>;
     })[] = [];
     for (const [end, block] of bodyBlocks.entries()) {
@@ -2260,13 +2286,19 @@ export class DocxCanvasParser {
       if (section) {
         inherited = parsePageSizeAndMargins(section, inherited.size, inherited.margin);
         running = sectionRunningContent(section, running);
-        sections.push({ end, ...inherited, running, startType: sectionStartType(section) });
+        sections.push({ end, ...inherited, properties: section, running, startType: sectionStartType(section) });
       }
     }
     sections.push({ end: bodyBlocks.length, ...parsePageSizeAndMargins(finalProperties, inherited.size, inherited.margin),
-      running: sectionRunningContent(finalProperties, running), startType: sectionStartType(finalProperties) });
+      properties: finalProperties, running: sectionRunningContent(finalProperties, running), startType: sectionStartType(finalProperties) });
+    const columns = sections.map((s, i) => {
+      const mixedFlow = (i > 0 && s.startType === "continuous") || sections[i + 1]?.startType === "continuous" ||
+        isWordToggleEnabled(s.properties, "w:bidi") === true ||
+        bodyBlocks.slice(i ? sections[i - 1].end + 1 : 0, s.end + 1).some(b => /<wp:anchor\b|<w:pict\b/.test(b.xml));
+      return wordColumns(s.properties, s.size.width - s.margin.left - s.margin.right, mixedFlow, warnings);
+    });
     const bodyFlow: CanvasWordParagraph[] = [];
-    const canFlow = !groups.length && sections.length === 1 && !runningParts.size && bodyBlocks.length > 1 &&
+    const canFlow = !groups.length && sections.length === 1 && columns[0].count === 1 && !runningParts.size && bodyBlocks.length > 1 &&
       bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin, bodyImages);
     const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
     const stories = new Map<string, ReturnType<typeof readWordStory> & { images: Map<string, string> }>();
@@ -2338,9 +2370,14 @@ export class DocxCanvasParser {
       number: start.number + offset, displayed: start.displayed + offset, index: sectionIndex, first: false,
     });
     const bodyArea = () => areaFor(pageStart);
-    const nextHeight = () => areaFor(continuation(pageStart)).height;
+    let column = 0;
+    let finishedColumns: CanvasElement[] = [];
+    const nextHeight = () => column + 1 < columns[sectionIndex].count ? bodyArea().height : areaFor(continuation(pageStart)).height;
     // The iterator asks about later pages before the caller flushes the current one.
-    const lineHeights = (start: PageStart) => (offset: number) => areaFor(continuation(start, offset)).height;
+    const lineHeights = (start: PageStart, first = column, count = columns[sectionIndex].count) => (offset: number) => {
+      const pagesAhead = Math.floor((first + offset) / count);
+      return areaFor(pagesAhead ? continuation(start, pagesAhead) : start).height;
+    };
     let currentElements: CanvasElement[] = [];
     let currentBgColor: string | undefined;
     let flowCursorY = bodyArea().top;
@@ -2354,13 +2391,34 @@ export class DocxCanvasParser {
     let nextFlowZ = 10;
 
     // Page-relative anchors use the declared margins even when the body moves.
-    const getActivePageSpec = () => ({ ...section.size, margin: {
+    const getActivePageSpec = () => ({ ...section.size,
+      width: columns[sectionIndex].count === 1 ? section.size.width :
+        section.margin.left + columns[sectionIndex].width + section.margin.right, margin: {
       ...section.margin, top: Math.abs(section.margin.top), bottom: Math.abs(section.margin.bottom),
     } });
 
+    // All measurements use the first column's local origin. Shift only once
+    // after a column is final, so kept groups can still move intact.
+    const finishColumn = () => {
+      const shift = column * columns[sectionIndex].pitch;
+      for (const element of currentElements) {
+        if (shift) element.bounds.x = Math.round((element.bounds.x + shift) * 100) / 100;
+        finishedColumns.push(element);
+      }
+      currentElements = [];
+      firstEmptyBottom = undefined;
+      kept = undefined;
+      previousParagraph = undefined;
+    };
     const flushPage = (forceEmpty = false, blank = false) => {
       kept = undefined;
-      if (forceEmpty || pageOccupied() || currentBgColor || pages.length === 0) {
+      if (forceEmpty || column > 0 || pageOccupied() || currentBgColor || pages.length === 0) {
+        if (column > 0) {
+          finishColumn();
+          currentElements = finishedColumns;
+          finishedColumns = [];
+          column = 0;
+        }
         const reconstructed = this.reconstructVmlTables(currentElements);
         pageStarts.push(blank ? undefined : pageStart);
         if (!blank) for (let i = pageStart.index; i <= sectionIndex; i++) sectionPageCounts[i]++;
@@ -2380,6 +2438,13 @@ export class DocxCanvasParser {
       }
     };
 
+    const advanceFlow = (forceEmpty = false) => {
+      if (column + 1 >= columns[sectionIndex].count) return flushPage(forceEmpty);
+      finishColumn();
+      column++;
+      flowCursorY = bodyArea().top;
+    };
+
     const ensureVerticalSpace = (blockHeightPt: number, nextMinimum?: () => number) => {
       const maxBottom = bodyArea().bottom;
       if (pageOccupied() && flowCursorY + blockHeightPt > maxBottom + 1e-6) {
@@ -2394,7 +2459,7 @@ export class DocxCanvasParser {
           const tail = split?.();
           if (tail) moving.unshift(tail);
           const advance = flowCursorY - top;
-          flushPage();
+          advanceFlow();
           kept = { index: 0, top: flowCursorY };
           for (const element of moving) {
             element.bounds.y += flowCursorY - top;
@@ -2406,7 +2471,7 @@ export class DocxCanvasParser {
           // The following block still needs its gap from the moved heading.
           return false;
         }
-        flushPage();
+        advanceFlow();
         return true;
       }
       return false;
@@ -2419,9 +2484,10 @@ export class DocxCanvasParser {
 
       if (block.kind === "tbl") {
         const spec = getActivePageSpec();
-        const contentW = Math.max(100, spec.width - spec.margin.left - spec.margin.right);
+        const contentW = Math.max(columns[sectionIndex].count > 1 ? 40 : 100, spec.width - spec.margin.left - spec.margin.right);
         const table = this.parseNativeWordTable(content, spec.margin.left, contentW, styleSheet, numbering, relsMap, inlineBoxes,
-          bodyFields.present ? (run, offset) => bodyFields.repeatedRun(run, pageStart.displayed + offset) : undefined);
+          bodyFields.present ? (run, offset) => bodyFields.repeatedRun(run,
+            pageStart.displayed + Math.floor((column + offset) / columns[sectionIndex].count)) : undefined);
         if (!table) continue;
         flowCursorY += previousParagraph?.spaceAfterPt ?? 0;
         previousParagraph = undefined;
@@ -2437,9 +2503,9 @@ export class DocxCanvasParser {
           const space = bodyArea().bottom - flowCursorY;
           return Math.abs(space - minimum) < 1e-6 ? minimum : space;
         };
-        const tableHeight = (offset: number) => offset ? areaFor(continuation(pageStart, offset)).height : bodyArea().height;
+        const tableHeight = (offset: number) => lineHeights(pageStart)(offset);
         for (const part of wordTableFragments(table, remaining, tableHeight)) {
-          if (part.newPage && pageOccupied()) flushPage();
+          if (part.newPage && pageOccupied()) advanceFlow();
           if (part.extent > bodyArea().height + 1e-6) {
             warnings.push(`Table ${bIdx}, rows ${part.start + 1}–${part.end} exceed the page height as an indivisible row group.`);
           }
@@ -2455,13 +2521,15 @@ export class DocxCanvasParser {
       const rawParagraph = content;
       const outer = paragraphContent(rawParagraph);
       const paragraphStyle = this.resolveParagraphStyle(outer.text, styleSheet);
-      if (paragraphStyle.pageBreakBefore && pageOccupied()) flushPage();
+      if (paragraphStyle.pageBreakBefore && (column || pageOccupied())) flushPage();
       const listLabel = numbering.next(paragraphStyle);
       const start = currentElements.length;
-      const pSegments = splitParagraphAtPageBreaks(rawParagraph);
+      const columnBreaks = columns[sectionIndex].count > 1 ? new Set<number>() : undefined;
+      const pSegments = splitParagraphAtPageBreaks(rawParagraph, columnBreaks);
       for (let segIdx = 0; segIdx < pSegments.length; segIdx++) {
         if (segIdx > 0) {
-          flushPage(true);
+          if (columnBreaks?.has(segIdx)) advanceFlow(true);
+          else flushPage(true);
         }
 
         const pStr = pSegments[segIdx];
@@ -2604,7 +2672,7 @@ export class DocxCanvasParser {
               linkFixedTabRows(pending, wordTextBox(spec.margin.left, contentW, initialIndent), pStyle.lineHeightPt);
             }
             for (const { first, end } of wordLinePages(pending, available, lineHeights(pageStart), pStyle.widowControl ?? true)) {
-              if (first > 0) flushPage(true);
+              if (first > 0) advanceFlow(true);
               setPageSpacing(pending, first, end);
               const cut = pStyle.keepNext && end === pending.length ? keptLineStart(pStyle, first, end) : end;
               for (let i = first; i < end; i++) {
@@ -2683,7 +2751,7 @@ export class DocxCanvasParser {
               flowCursorY += before;
               let index = 0;
               for (const part of wordTextPages(element.textRuns!, lines, bottom - flowCursorY, lineHeights(pageStart), widowControl)) {
-                if (index > 0) flushPage();
+                if (index > 0) advanceFlow();
                 firstOnPage = part.first;
                 currentElements.push({
                   ...element, id: index ? element.id + "_part_" + index : element.id,
