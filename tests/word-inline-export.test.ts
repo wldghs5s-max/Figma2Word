@@ -1752,10 +1752,14 @@ it.each([
   ["<a:xfrm>", '<a:xfrm flipH="1">'],
 ])("leaves unsupported Word layout on the canvas (%s to %s)", async (before, after) => {
   const zip = await flowingReport("\n");
+  if (after.includes("footnoteReference")) {
+    zip.file("word/footnotes.xml", '<w:footnotes><w:footnote w:id="5"><w:p><w:r><w:t>NoteBody</w:t></w:r></w:p></w:footnote></w:footnotes>');
+  }
   const xml = await zip.file("word/document.xml")!.async("string");
   expect(xml).toContain(before);
   zip.file("word/document.xml", xml.replace(before, after));
   const { word, direct } = await roundtrip(await zip.generateAsync({ type: "nodebuffer" }));
+  if (after.includes("footnoteReference")) expect(word).toContain("NoteBody");
   expect(direct.pages[0].wordBody).toBeUndefined();
   expect(word).toContain("<w:txbxContent>");
 });

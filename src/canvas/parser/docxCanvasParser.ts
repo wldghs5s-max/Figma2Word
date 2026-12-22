@@ -31,6 +31,8 @@ import {
 import { SvgPath } from "../geometry/svgPathParser.js";
 
 import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMarkup } from "./wordXml.js";
+import { canonicalWordNames } from "./wordNamespaces.js";
+import { collectWordNotes, markWordNote } from "./wordNotes.js";
 import { wordDocumentTitle } from "./wordDocumentTitle.js";
 import { WordCellTextBoxes } from "./wordCellTextBoxes.js";
 import { currentWordProperties, visibleWordContent, withoutHiddenVmlObjects } from "./wordVisibleContent.js";
@@ -1538,10 +1540,11 @@ function imageReferences(xml: string, scope: "all" | "visible") {
 
 /** Track relationship IDs within their own part. A header and the body can
  * use the same ID for different files, or different IDs for one file. */
-function readWordStory(bodyContent: string, styles: WordStyleSheet) {
+function readWordStory(bodyContent: string, styles: WordStyleSheet, noteMarker?: string) {
   const selected = withoutHiddenVmlObjects(selectWordShapeChoices(bodyContent), style => hiddenVml(parseVmlStyle(style)));
-  const visible = visibleWordContent(selected, styles,
+  const filtered = visibleWordContent(selected, styles,
     styles.hasTableVisibility ? xml => wordCellVisibility(xml, styles) : undefined);
+  const visible = noteMarker ? markWordNote(filtered, noteMarker) : filtered;
   const blocks = outerWordElements<BodyBlock["kind"]>(visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
   // Read the original markup too. Selecting a shape can discard its entire
   // alternate representation, including references in a hidden fallback.
@@ -1550,7 +1553,7 @@ function readWordStory(bodyContent: string, styles: WordStyleSheet) {
   // including a linked image superseded by an embedded copy.
   const reselect = visible !== bodyContent || visible.includes("<v:imagedata") || visible.includes("r:link");
   const visibleImages = references.size && reselect ? imageReferences(visible, "visible") : references;
-  return { blocks, references, visibleImages };
+  return { blocks, references, visibleImages, visible };
 }
 
 function sectionStartType(xml: string): string {
@@ -2076,7 +2079,8 @@ export class DocxCanvasParser {
       throw new Error("Invalid DOCX package: word/document.xml missing.");
     }
 
-    const readXml = async (part: JSZip.JSZipObject | null) => part ? wordXmlMarkup(await part.async("string")) : "";
+    const readXml = async (part: JSZip.JSZipObject | null) =>
+      part ? canonicalWordNames(wordXmlMarkup(await part.async("string"))) : "";
     const docXml = await readXml(docXmlFile);
 
     const warnings: string[] = [];
@@ -2102,7 +2106,8 @@ export class DocxCanvasParser {
     let stylesPart = "word/styles.xml";
     let themePart: string | undefined;
     const runningParts = new Map<string, string>();
-    const readRelationships = async (sourcePart: string, measureOnly = false) => {
+    const noteParts = { footnote: "word/footnotes.xml", endnote: "word/endnotes.xml" };
+    const readRelationships = async (sourcePart: string, measureOnly = false, usedImages?: Set<string>) => {
       const relsMap = new Map<string, string>();
       const folder = sourcePart.slice(0, sourcePart.lastIndexOf("/") + 1);
       const filename = sourcePart.slice(folder.length);
@@ -2133,6 +2138,8 @@ export class DocxCanvasParser {
           let part = parts.join("/");
           if (!zip.file(part) && target.startsWith("word/")) part = target;
           if (sourcePart === "word/document.xml") {
+            if (kind === "footnotes") noteParts.footnote = part;
+            if (kind === "endnotes") noteParts.endnote = part;
             if (kind === "numbering") numberingPart = part;
             if (kind === "settings") settingsPart = part;
             if (kind === "styles") stylesPart = part;
@@ -2140,6 +2147,7 @@ export class DocxCanvasParser {
             if (kind === "header" || kind === "footer") runningParts.set(attrs.Id, part);
           }
           if (kind !== "image" && !(attrs.Type === undefined && target.includes("media/"))) continue;
+          if (usedImages && !usedImages.has(attrs.Id)) continue;
           const file = zip.file(part);
           if (measureOnly) {
             // Measuring a possible even/first page needs only the picture extents.
@@ -2167,7 +2175,7 @@ export class DocxCanvasParser {
       }
       return relsMap;
     };
-    const relsMap = await readRelationships("word/document.xml");
+    const bodyImages = await readRelationships("word/document.xml");
     const [stylesXml, themeXml, settings] = await Promise.all([
       readXml(zip.file(stylesPart)), readXml(themePart ? zip.file(themePart) : null), readXml(zip.file(settingsPart)),
     ]);
@@ -2194,8 +2202,9 @@ export class DocxCanvasParser {
 
     // 3. Parse top-level w:body blocks (<w:p> and <w:tbl>) in strict document order
     const pages: CanvasPage[] = [];
-    const bodyMatch = docXml.match(/<w:body[\s>]([\s\S]*?)<\/w:body>/);
-    const bodyContent = bodyMatch ? bodyMatch[1] : docXml;
+    const bodyMatch = docXml.match(/<w:body\b[^>]*?(?:\/>|>([\s\S]*?)<\/w:body>)/);
+    if (!bodyMatch) throw new Error("Invalid DOCX: missing or unreadable Word body.");
+    const bodyContent = bodyMatch[1] ?? "";
 
     if (bodyContent.includes("<w:drawing") || bodyContent.includes("<wp:anchor") || bodyContent.includes("<wp:inline")) {
       warnings.push("DrawingML (<w:drawing>) processed for Canvas IR; embedded raster images are preserved while non-image DrawingML diagrams remain outside shape scope.");
@@ -2213,12 +2222,32 @@ export class DocxCanvasParser {
         if (id) (story.visibleImages.has(ref) ? visibleImages : hiddenImages).add(id);
       }
     };
-    recordImages(body, relsMap);
+    recordImages(body, bodyImages);
 
     // A section's paper and margins are declared at its end, after the text they govern.
     const defaultSize = { width: 595.28, height: 841.89 };
     const defaultMargin = { top: 72, right: 72, bottom: 72, left: 72 };
     const finalProperties = bodyBlocks.at(-1)?.kind === "sectPr" ? bodyBlocks.pop()!.xml : "";
+    const noteImages = new Map<BodyBlock, Map<string, string>>();
+    const wordNotes: NonNullable<CanvasDocument["wordNotes"]> = [];
+    const groups = await collectWordNotes(bodyBlocks, kind => readXml(zip.file(noteParts[kind])));
+    for (const { kind, entries } of groups) {
+      const used = new Set<string>();
+      const blocks = [];
+      for (const { note, body: noteXml } of entries) {
+        const story = readWordStory(noteXml, styleSheet, note.marker);
+        for (const id of story.visibleImages) used.add(id);
+        for (const block of story.blocks) if (block.kind !== "sectPr") blocks.push(block);
+        wordNotes.push(note);
+      }
+      const images = await readRelationships(noteParts[kind], false, used);
+      for (const block of blocks) {
+        noteImages.set(block, images);
+        bodyBlocks.push(block);
+      }
+      warnings.push("[NOTE_PLACEMENT] " + entries.length + " " + kind +
+        "(s) preserved as numbered paragraphs at document end. Native note placement and numbering may differ.");
+    }
     let inherited = { size: defaultSize, margin: defaultMargin };
     let running: RunningContent | undefined;
     const sections: (typeof inherited & {
@@ -2237,8 +2266,8 @@ export class DocxCanvasParser {
     sections.push({ end: bodyBlocks.length, ...parsePageSizeAndMargins(finalProperties, inherited.size, inherited.margin),
       running: sectionRunningContent(finalProperties, running), startType: sectionStartType(finalProperties) });
     const bodyFlow: CanvasWordParagraph[] = [];
-    const canFlow = sections.length === 1 && !runningParts.size && bodyBlocks.length > 1 &&
-      bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin, relsMap);
+    const canFlow = !groups.length && sections.length === 1 && !runningParts.size && bodyBlocks.length > 1 &&
+      bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin, bodyImages);
     const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
     const stories = new Map<string, ReturnType<typeof readWordStory> & { images: Map<string, string> }>();
     const kinds = ["header", "footer"] as const;
@@ -2385,6 +2414,7 @@ export class DocxCanvasParser {
 
     for (let bIdx = 0; bIdx < bodyBlocks.length; bIdx++) {
       const block = bodyBlocks[bIdx];
+      const relsMap = noteImages.get(block) ?? bodyImages;
       const content = bodyFields.expand(block.xml, fieldsFor(sectionIndex, pageStart.displayed, totals), section.running.format);
 
       if (block.kind === "tbl") {
@@ -2745,6 +2775,14 @@ export class DocxCanvasParser {
     }
 
     for (const id of hiddenImages) if (!visibleImages.has(id)) delete resources[id];
+    // Only compare the selected, visible story. Blank forms and documents
+    // containing solely deletions or hidden runs are legitimate inputs.
+    const hasText = pages.some(p => p.elements.some(e => e.textRuns?.some(r => r.text.trim()) ||
+      e.tableData?.cells.some(row => row.some(c => c.textRuns.some(r => r.text.trim())))));
+    if (!hasText && Array.from(body.visible.matchAll(/<w:t(?:\s[^>]*)?>([^<]+)<\/w:t>/g))
+      .some(([, value]) => unescapeXmlEntities(value).trim())) {
+      throw new Error("[CONTENT_LOSS] Visible Word body text produced no Canvas text.");
+    }
     const firstPage = pages[0];
     // Reflow a measured, variable-height story with following body text.
     // Standalone labels and pages made solely of picture rows keep their positions.
@@ -2761,6 +2799,7 @@ export class DocxCanvasParser {
 
     return {
       title: (await wordDocumentTitle(zip)) ?? "Extracted Canvas Document",
+      wordNotes: wordNotes.length ? wordNotes : undefined,
       defaultLanguages,
       wordDefaultTabPt,
       wordDecimalSymbol,

@@ -549,8 +549,18 @@ export interface CanvasResource {
   data: Buffer | Uint8Array;
 }
 
+/** Word note relationships when the output format uses a visible appendix. */
+export interface CanvasWordNote {
+  kind: "footnote" | "endnote";
+  sourceId: string;
+  marker: string;
+  references: number;
+  placement: "appendix";
+}
+
 export interface CanvasDocument {
   title: string;
+  wordNotes?: CanvasWordNote[];
   /** Effective Word document tab interval, measured from the page margin. */
   wordDefaultTabPt?: number;
   /** Non-default Word decimal separator used for aligned tab fields. */

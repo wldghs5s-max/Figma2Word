@@ -31,7 +31,9 @@ export function wordDrawingShape(xml: string, bounds: CanvasBounds, theme: WordT
     & { bounds?: CanvasBounds }) | undefined {
   if (!xml.includes("<wps:wsp") || xml.includes("<wpg:wgp")) return;
   const props = xml.match(/<wps:spPr\b[^>]*>([\s\S]*?)<\/wps:spPr>/)?.[1] ?? "";
-  const kind = preset(props);
+  // A text box can omit its preset geometry. Keep the editable content
+  // even when there is no outline to describe the rectangular text area.
+  const kind = preset(props) ?? (xml.includes("<wps:txbx") ? "rect" : undefined);
   const isLine = linePresets.has(kind ?? "");
   if (!isLine && kind !== "rect" && kind !== "roundRect" && kind !== "ellipse") return;
   const line = props.match(/<a:ln\b[^>]*\/>|<a:ln\b[^>]*>[\s\S]*?<\/a:ln>/)?.[0] ?? "";

@@ -144,15 +144,7 @@ async function main() {
 
   if (parsedArgs.files.length > 0) {
     for (const rawFile of parsedArgs.files) {
-      const safePath = validateSafePath(rawFile);
-      if (!fs.existsSync(safePath)) {
-        throw new Error(`Input file not found: ${safePath}`);
-      }
-      const stat = fs.statSync(safePath);
-      if (stat.size > 100 * 1024 * 1024) {
-        throw new Error(`Input file exceeds maximum allowed size of 100MB: ${stat.size} bytes`);
-      }
-      filesToConvert.push(safePath);
+      filesToConvert.push(validateSafePath(rawFile));
     }
   } else {
     // Default: convert all samples in samples/figma/
@@ -161,6 +153,17 @@ async function main() {
       const files = fs.readdirSync(fixtureDir).filter((f) => f.endsWith(".json"));
       filesToConvert.push(...files.map((f) => path.join(fixtureDir, f)));
     }
+  }
+
+  if (parsedArgs.output && filesToConvert.length > 1) {
+    throw new Error("A single --output cannot be shared by multiple input files.");
+  }
+
+  function checkInput(file: string) {
+    if (!fs.existsSync(file)) throw new Error("Input file not found.");
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) throw new Error("Input must be a regular file.");
+    if (stat.size > 100 * 1024 * 1024) throw new Error("Input file exceeds maximum allowed size of 100MB.");
   }
 
   if (filesToConvert.length === 0) {
@@ -177,6 +180,7 @@ async function main() {
     for (const file of filesToConvert) {
       console.log(`\nProcessing (Canvas Engine): ${path.basename(file)}...`);
       try {
+        checkInput(file);
         const ext = path.extname(file).toLowerCase();
         let defaultOutput = parsedArgs.output;
         if (!defaultOutput) {
@@ -197,6 +201,9 @@ async function main() {
               scalePolicy: parsedArgs.scale,
             });
 
+        for (const warning of res.canvasDocument.diagnostics.warnings) {
+          console.warn("[WARNING]", warning);
+        }
         console.log(`[SUCCESS] Converted in ${res.durationMs}ms`);
         if (res.canvasDocument) {
           console.log(`Pages: ${res.canvasDocument.pages.length} | PageSize: ${res.canvasDocument.pageSize?.name || "A4"}`);
@@ -205,6 +212,7 @@ async function main() {
         if (res.outputDocxPath) console.log(`DOCX: ${res.outputDocxPath}`);
         if (res.outputHwpxPath) console.log(`HWPX: ${res.outputHwpxPath}`);
       } catch (err: any) {
+        process.exitCode = 1;
         console.error(`[ERROR] Failed to convert ${file}:`, err.message || err);
       }
     }
@@ -213,6 +221,7 @@ async function main() {
     for (const file of filesToConvert) {
       console.log(`\nProcessing (Flow Engine): ${path.basename(file)}...`);
       try {
+        checkInput(file);
         const res = await pipeline.convertFile(file, parsedArgs.output, {
           pageOrientation: parsedArgs.orientation,
         });
@@ -228,14 +237,18 @@ async function main() {
           }
         }
       } catch (err) {
+        process.exitCode = 1;
         console.error(`[ERROR] Failed to convert ${file}:`, err);
       }
     }
   }
 
   console.log("\n=================================================");
-  console.log("All conversions completed.");
+  console.log(process.exitCode ? "Conversion finished with errors." : "All conversions completed.");
   console.log("=================================================");
 }
 
-main().catch(console.error);
+main().catch(error => {
+  process.exitCode = 1;
+  console.error("[ERROR]", error.message ?? error);
+});
