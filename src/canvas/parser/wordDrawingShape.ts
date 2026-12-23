@@ -13,17 +13,12 @@ export function isWordLine(xml: string): boolean {
   return xml.includes("<wps:wsp") && linePresets.has(preset(xml) ?? "");
 }
 
-/** Consume a supported native shape once, even when Word supplies a second VML representation. */
-export function selectWordShapeChoices(xml: string): string {
-  if (!xml.includes("<wps:wsp") || !xml.includes("<mc:AlternateContent")) return xml;
-  return xml.replace(/<mc:AlternateContent\b[^>]*>\s*<mc:Choice\b[^>]*>((?:(?!<mc:AlternateContent\b)[\s\S])*?)<\/mc:Choice>\s*<mc:Fallback\b[^>]*>((?:(?!<mc:AlternateContent\b)[\s\S])*?)<\/mc:Fallback>\s*<\/mc:AlternateContent>/g,
-    (whole, choice: string, fallback: string) => {
-      if (!choice.includes("<wps:wsp")) return whole;
-      const kind = preset(choice);
-      if (kind && (linePresets.has(kind) || ["rect", "roundRect", "ellipse"].includes(kind)) &&
-          !/<(?:wpg:wgp|a:(?:gradFill|blipFill|pattFill|custGeom))\b/.test(choice)) return choice;
-      return fallback.trim() || choice;
-    });
+/** Prefer Word's VML substitute for geometry not handled by this renderer. */
+export function preferShapeFallback(choice: string) {
+  if (!choice.includes("<wps:wsp")) return false;
+  const kind = preset(choice);
+  return !kind || (!linePresets.has(kind) && !["rect", "roundRect", "ellipse"].includes(kind)) ||
+    /<(?:wpg:wgp|a:(?:gradFill|blipFill|pattFill|custGeom))\b/.test(choice);
 }
 
 export function wordDrawingShape(xml: string, bounds: CanvasBounds, theme: WordThemeColors):

@@ -17,6 +17,8 @@ const names = new Map<string, string>([
   ["http://purl.oclc.org/ooxml/drawingml/picture", "pic"],
   ["http://schemas.openxmlformats.org/markup-compatibility/2006", "mc"],
   ["http://schemas.microsoft.com/office/word/2010/wordprocessingShape", "wps"],
+  ["http://schemas.microsoft.com/office/word/2010/wordml", "w14"],
+  ["http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing", "wp14"],
   ["urn:schemas-microsoft-com:vml", "v"],
   ["http://schemas.openxmlformats.org/package/2006/relationships", ""],
   ["http://schemas.openxmlformats.org/package/2006/content-types", ""],
@@ -63,9 +65,16 @@ export function canonicalWordNames(xml: string): string {
         bindings.set(prefix, bound);
       }
     }
-    const attrs = rest.replace(attribute, (_, key, eq, quote, value) =>
-      qualify(key, true) + eq + quote + value + quote);
-    const tag = "<" + qualify(name) + attrs + ">";
+    const qualified = qualify(name);
+    const attrs = rest.replace(attribute, (_, key, eq, quote, value: string) => {
+      // Requires is a list of namespace prefixes in the Choice's own
+      // scope, not an ordinary string or a list of element names.
+      if (qualified === "mc:Choice" && key === "Requires") {
+        value = value.replace(/\S+/g, prefix => bindings.get(prefix) ?? prefix);
+      }
+      return qualify(key, true) + eq + quote + value + quote;
+    });
+    const tag = "<" + qualified + attrs + ">";
     if (rest.endsWith("/")) bindings = previous;
     else stack.push(previous);
     return tag;

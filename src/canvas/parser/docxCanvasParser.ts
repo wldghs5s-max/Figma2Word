@@ -44,7 +44,8 @@ import { cellLineFragments, wordCellContent, wordTableFragments, type MeasuredCe
 import { readWordBorders, wordBorderGrid, type WordBorderProperties } from "./wordTableBorders.js";
 import { wordDefaultLanguages, WordThemeFonts, type WordFonts } from "./wordThemeFonts.js";
 import { WordThemeColors } from "./wordThemeColors.js";
-import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
+import { isWordLine, wordDrawingShape } from "./wordDrawingShape.js";
+import { selectWordAlternatives } from "./wordAlternateContent.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
 import { decimalTabSymbol, defaultTabStopPt, leftTabStops, localizeTabStops, measureLeftTabs, mergeTabStops, wordPositionTab, wordTabStops, type WordTabStop } from "./wordTabs.js";
@@ -1547,7 +1548,7 @@ function imageReferences(xml: string, scope: "all" | "visible") {
 /** Track relationship IDs within their own part. A header and the body can
  * use the same ID for different files, or different IDs for one file. */
 function readWordStory(bodyContent: string, styles: WordStyleSheet, noteMarker?: string) {
-  const selected = withoutHiddenVmlObjects(selectWordShapeChoices(bodyContent), style => hiddenVml(parseVmlStyle(style)));
+  const selected = withoutHiddenVmlObjects(selectWordAlternatives(bodyContent), style => hiddenVml(parseVmlStyle(style)));
   const filtered = visibleWordContent(selected, styles,
     styles.hasTableVisibility ? xml => wordCellVisibility(xml, styles) : undefined);
   const visible = noteMarker ? markWordNote(filtered, noteMarker) : filtered;
