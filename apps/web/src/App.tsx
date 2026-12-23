@@ -273,7 +273,7 @@ export function App() {
     try {
       const arrayBuffer = await file.arrayBuffer();
       const docxParser = new DocxCanvasParser();
-      const parsedDoc = await docxParser.parse(arrayBuffer);
+      const parsedDoc = await docxParser.parse(arrayBuffer, { requireResolvedParts: true });
 
       if (currentReqId !== conversionReqIdRef.current) return;
 

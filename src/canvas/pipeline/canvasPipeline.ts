@@ -149,7 +149,11 @@ export class CanvasPipeline {
   ): Promise<CanvasPipelineResult> {
     const startTime = Date.now();
 
-    const canvasDocument = await this.docxParser.parse(docxInput);
+    // In-memory inspection can recover partial IR with diagnostics. Never
+    // replace a user's file when a visible image or running part is missing.
+    const canvasDocument = await this.docxParser.parse(docxInput, {
+      requireResolvedParts: !!(options?.outputHwpxPath || options?.outputPath),
+    });
     const hwpxBuffer = await this.hwpxRenderer.renderToBuffer(canvasDocument);
 
     let outHwpxPath = options?.outputHwpxPath || options?.outputPath;

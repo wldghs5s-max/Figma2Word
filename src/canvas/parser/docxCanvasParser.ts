@@ -2054,8 +2054,21 @@ interface PageStart {
   first: boolean;
 }
 
+/** Inspect the gaps outside selected top-level paragraphs and tables.
+ * A second, valid paragraph must not mask an unplaced run. */
+function hasUnplacedContent(story: ReturnType<typeof readWordStory>) {
+  const visible = (gap: string) => /<w:(?:sym|drawing|pict|footnoteReference|endnoteReference)\b|<m:oMath\b/.test(gap) ||
+    Array.from(gap.matchAll(/<w:t\b[^>]*>([^<]+)<\/w:t>/g)).some(([, t]) => unescapeXmlEntities(t).trim());
+  let start = 0;
+  for (const block of story.blocks) {
+    if (visible(story.visible.slice(start, block.start))) return true;
+    start = block.start + block.xml.length;
+  }
+  return visible(story.visible.slice(start));
+}
+
 export class DocxCanvasParser {
-  public async parse(input: Buffer | Uint8Array | ArrayBuffer | string): Promise<CanvasDocument> {
+  public async parse(input: Buffer | Uint8Array | ArrayBuffer | string, options?: { requireResolvedParts?: boolean }): Promise<CanvasDocument> {
     let buffer: Buffer | Uint8Array | ArrayBuffer;
     const MAX_INPUT_SIZE = 100 * 1024 * 1024; // 100 MB
 
@@ -2098,10 +2111,10 @@ export class DocxCanvasParser {
       }
     }
 
-    return this.layoutDocument(zip);
+    return this.layoutDocument(zip, !!options?.requireResolvedParts);
   }
 
-  private async layoutDocument(zip: JSZip, totals?: PageTotals, pass = 1): Promise<CanvasDocument> {
+  private async layoutDocument(zip: JSZip, requireResolvedParts: boolean, totals?: PageTotals, pass = 1): Promise<CanvasDocument> {
     const docXmlFile = zip.file("word/document.xml");
     if (!docXmlFile) {
       throw new Error("Invalid DOCX package: word/document.xml missing.");
@@ -2113,6 +2126,7 @@ export class DocxCanvasParser {
 
     const warnings: string[] = [];
     const notices: string[] = [];
+    const missingParts = new Set<string>();
 
     // 1. Load relationships for images with attribute-order agnostic XML parsing
     const resources: Record<string, CanvasResource> = Object.create(null);
@@ -2134,6 +2148,7 @@ export class DocxCanvasParser {
     let stylesPart = "word/styles.xml";
     let themePart: string | undefined;
     const runningParts = new Map<string, string>();
+    const runningKinds = new Map<string, string>();
     const noteParts = { footnote: "word/footnotes.xml", endnote: "word/endnotes.xml" };
     const readRelationships = async (sourcePart: string, measureOnly = false, usedImages?: Set<string>) => {
       const relsMap = new Map<string, string>();
@@ -2143,6 +2158,13 @@ export class DocxCanvasParser {
       if (!relsFile) return relsMap;
       const relsXml = await readXml(relsFile);
       const relTagRegex = /<Relationship\b[\s\S]*?>/g;
+      const ids = new Set<string>();
+      const duplicates = new Set<string>();
+      for (const [tag] of relsXml.matchAll(relTagRegex)) {
+        const { Id } = parseXmlAttributes(tag);
+        if (ids.has(Id)) duplicates.add(Id);
+        ids.add(Id);
+      }
       let rMatch: RegExpExecArray | null;
       while ((rMatch = relTagRegex.exec(relsXml)) !== null) {
         const attrs = parseXmlAttributes(rMatch[0]);
@@ -2150,9 +2172,10 @@ export class DocxCanvasParser {
           hasChartRel = true;
         }
         if (attrs.Id && attrs.Target) {
+          if (duplicates.has(attrs.Id)) continue;
           // Security & Scope: Skip external relationships
-          if (attrs.TargetMode === "External") {
-            if (!measureOnly) notices.push(`Skipped external relationship: ${attrs.Id} -> ${attrs.Target}`);
+          if (attrs.TargetMode && attrs.TargetMode !== "Internal") {
+            if (!measureOnly) notices.push("Skipped external relationship.");
             continue;
           }
           const target = attrs.Target.replace(/\\/g, "/");
@@ -2165,6 +2188,14 @@ export class DocxCanvasParser {
           }
           let part = parts.join("/");
           if (!zip.file(part) && target.startsWith("word/")) part = target;
+          if (part.includes("%") && !zip.file(part)) {
+            // Some producers escape URI path segments but store decoded ZIP
+            // names. Never turn an encoded slash or dot into a path step.
+            try {
+              const segments = part.split("/").map(decodeURIComponent);
+              if (segments.every(s => s !== "." && s !== ".." && !/[\\/\0]/.test(s))) part = segments.join("/");
+            } catch { /* Invalid escapes stay unresolved. */ }
+          }
           if (sourcePart === "word/document.xml") {
             if (kind === "footnotes") noteParts.footnote = part;
             if (kind === "endnotes") noteParts.endnote = part;
@@ -2172,7 +2203,10 @@ export class DocxCanvasParser {
             if (kind === "settings") settingsPart = part;
             if (kind === "styles") stylesPart = part;
             if (kind === "theme") themePart = part;
-            if (kind === "header" || kind === "footer") runningParts.set(attrs.Id, part);
+            if (kind === "header" || kind === "footer") {
+              runningParts.set(attrs.Id, part);
+              runningKinds.set(attrs.Id, kind);
+            }
           }
           if (kind !== "image" && !(attrs.Type === undefined && target.includes("media/"))) continue;
           if (usedImages && !usedImages.has(attrs.Id)) continue;
@@ -2183,10 +2217,7 @@ export class DocxCanvasParser {
             if (file) relsMap.set(attrs.Id, attrs.Id);
             continue;
           }
-          if (!file) {
-            warnings.push(`Missing embedded image part for relationship ${attrs.Id}.`);
-            continue;
-          }
+          if (!file) continue;
           let id = resourcesByPart.get(part);
           if (!id) {
             const name = part.slice(part.lastIndexOf("/") + 1);
@@ -2194,6 +2225,7 @@ export class DocxCanvasParser {
             while (Object.hasOwn(resources, id)) id = `${++duplicateNameIndex}_${name}`;
             const ext = name.split(".").pop()?.toLowerCase() ?? "";
             const data = await file.async("uint8array");
+            if (!data.byteLength) continue;
             const { mimeType } = imageFormat(data, partTypes.get("/" + part) ?? extensionTypes.get(ext), name);
             resources[id] = { id, name, mimeType, data };
             resourcesByPart.set(part, id);
@@ -2203,7 +2235,7 @@ export class DocxCanvasParser {
       }
       return relsMap;
     };
-    const bodyImages = await readRelationships("word/document.xml");
+    const bodyImages = await readRelationships("word/document.xml", false, imageReferences(docXml, "all"));
     const [stylesXml, themeXml, settings] = await Promise.all([
       readXml(zip.file(stylesPart)), readXml(themePart ? zip.file(themePart) : null), readXml(zip.file(settingsPart)),
     ]);
@@ -2254,6 +2286,7 @@ export class DocxCanvasParser {
           part => partTypes.get("/" + part) ?? extensionTypes.get(part.split(".").at(-1)!.toLowerCase()));
         story.blocks = outerWordElements(story.visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
       }
+      if (hasUnplacedContent(story)) throw new Error("[CONTENT_LOSS] Unplaced visible content outside a Word paragraph or table.");
       return story;
     };
     const body = await readStoryPart(bodyContent, "word/document.xml");
@@ -2263,6 +2296,7 @@ export class DocxCanvasParser {
     const hiddenImages = new Set<string>();
     const visibleImages = new Set<string>();
     const recordImages = (story: ReturnType<typeof readWordStory>, images: Map<string, string>) => {
+      for (const ref of story.visibleImages) if (!images.has(ref)) missingParts.add("image");
       for (const ref of story.references) {
         const id = images.get(ref);
         if (id) (story.visibleImages.has(ref) ? visibleImages : hiddenImages).add(id);
@@ -2287,6 +2321,7 @@ export class DocxCanvasParser {
         wordNotes.push(note);
       }
       const images = await readRelationships(noteParts[kind], false, used);
+      for (const ref of used) if (!images.has(ref)) missingParts.add("note image");
       for (const block of blocks) {
         noteImages.set(block, images);
         bodyBlocks.push(block);
@@ -2323,17 +2358,29 @@ export class DocxCanvasParser {
       bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin, bodyImages);
     const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
     const stories = new Map<string, ReturnType<typeof readWordStory> & { images: Map<string, string> }>();
+    const storyErrors = new Map<string, Error>();
     const kinds = ["header", "footer"] as const;
     for (const { running } of sections) {
       for (const kind of kinds) {
         for (const [variant, id] of Object.entries(running[kind])) {
           if ((variant === "even" && !evenOdd) || (variant === "first" && !running.firstPageDifferent)) continue;
           const part = runningParts.get(id);
-          if (!part || stories.has(part)) continue;
+          if (!part || runningKinds.get(id) !== kind || stories.has(part) || storyErrors.has(part)) continue;
           const file = zip.file(part);
-          if (file) stories.set(part, {
-            ...await readStoryPart(await readXml(file), part), images: await readRelationships(part, true),
-          });
+          if (!file) continue;
+          // Measuring candidates must not reject an even or first-page
+          // story that pagination never selects. Defer only input errors.
+          try {
+            const xml = await readXml(file);
+            const root = xml.match(/^\s*<w:(hdr|ftr)\b/)?.[1];
+            if (root !== (kind === "header" ? "hdr" : "ftr")) continue;
+            stories.set(part, {
+              ...await readStoryPart(xml, part), images: await readRelationships(part, true),
+            });
+          } catch (err) {
+            if (!(err instanceof Error) || !/^(?:\[CONTENT_LOSS\]|Invalid DOCX XML)/.test(err.message)) throw err;
+            storyErrors.set(part, err);
+          }
         }
       }
     }
@@ -2831,7 +2878,8 @@ export class DocxCanvasParser {
     // Flush last page
     flushPage(true);
 
-    if (runningParts.size > 0 || bodyFields.present) {
+    const hasRunningReferences = sections.some(s => kinds.some(kind => Object.keys(s.running[kind]).length));
+    if (hasRunningReferences || bodyFields.present) {
       const actual = { pages: pages.length, sections: sectionPageCounts, bodyFields: bodyFields.values };
       const loaded = new Set<string>();
       let changed = false;
@@ -2839,15 +2887,22 @@ export class DocxCanvasParser {
         const start = pageStarts[i];
         if (!start) continue;
         if (bodyFields.present) bodyFields.resolve(page, start.displayed, actual);
-        if (!runningParts.size) continue;
+        if (!hasRunningReferences) continue;
         for (const kind of kinds) {
-          const part = runningParts.get(sections[start.index].running[kind][variantOf(start)]);
-          if (!part || loaded.has(part)) continue;
-          const story = stories.get(part);
-          if (story) {
-            story.images = await readRelationships(part);
-            recordImages(story, story.images);
+          const variants = sections[start.index].running[kind];
+          const variant = variantOf(start);
+          if (!Object.hasOwn(variants, variant)) continue;
+          const id = variants[variant];
+          const part = runningParts.get(id);
+          if (part && storyErrors.has(part)) throw storyErrors.get(part);
+          if (!part || runningKinds.get(id) !== kind || !stories.has(part)) {
+            missingParts.add(kind);
+            continue;
           }
+          if (loaded.has(part)) continue;
+          const story = stories.get(part)!;
+          story.images = await readRelationships(part, false, story.visibleImages);
+          recordImages(story, story.images);
           loaded.add(part);
         }
         const area = layoutPage(start, actual, page);
@@ -2857,12 +2912,17 @@ export class DocxCanvasParser {
       // Field widths can change a line or table break. Remeasure using the
       // destination pages, retaining the existing bound for pagination cycles.
       if (changed || bodyFields.changed) {
-        if (pass < 4) return this.layoutDocument(zip, actual, pass + 1);
+        if (pass < 4) return this.layoutDocument(zip, requireResolvedParts, actual, pass + 1);
         if (changed) warnings.push("Page count fields changed the running area after repeated pagination.");
         if (bodyFields.changed) warnings.push("Body page fields changed after repeated pagination.");
       }
     }
 
+    if (missingParts.size) {
+      const message = "[CONTENT_LOSS] Cannot resolve required Word parts (" + [...missingParts].join(", ") + ").";
+      if (requireResolvedParts) throw new Error(message);
+      warnings.push(message);
+    }
     for (const id of hiddenImages) if (!visibleImages.has(id)) delete resources[id];
     // Only compare the selected, visible story. Blank forms and documents
     // containing solely deletions or hidden runs are legitimate inputs.
