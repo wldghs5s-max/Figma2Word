@@ -219,6 +219,8 @@ export interface CanvasTabFormat {
 
 export interface CanvasTextRun {
   text: string;
+  /** Original Word glyph. Reuse only while the editable character is unchanged. */
+  wordSymbol?: { font: string; code: string; text: string };
   /** Zero-length formatting for the empty line after a terminal Word break. */
   paragraphMark?: boolean;
   /** A real Word shape paragraph ends here. The separator is a newline, or empty at the end of the box. */
@@ -235,6 +237,8 @@ export interface CanvasTextRun {
   wordTabStopsPt?: readonly number[];
   /** Same order as wordTabStopsPt. Omitted for a plain left-aligned ruler. */
   wordTabFormats?: readonly CanvasTabFormat[];
+  /** Position tabs use the paragraph or page boundaries independently of the tab ruler. */
+  wordPositionTab?: CanvasTabFormat & { relativeTo: "margin" | "indent" };
   /** Inline object at this run's position. Dimensions are in document points. */
   inlinePicture?: { imageRef: string; widthPt: number; heightPt: number; crop?: CanvasImageCrop };
   fontFamily?: string; // 'Inter', 'Pretendard', '맑은 고딕'

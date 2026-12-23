@@ -33,6 +33,7 @@ import { SvgPath } from "../geometry/svgPathParser.js";
 import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMarkup } from "./wordXml.js";
 import { canonicalWordNames } from "./wordNamespaces.js";
 import { collectWordNotes, markWordNote } from "./wordNotes.js";
+import { expandWordImports, readWordSymbol } from "./wordImportedContent.js";
 import { wordDocumentTitle } from "./wordDocumentTitle.js";
 import { WordCellTextBoxes } from "./wordCellTextBoxes.js";
 import { currentWordProperties, visibleWordContent, withoutHiddenVmlObjects } from "./wordVisibleContent.js";
@@ -44,7 +45,7 @@ import { WordThemeColors } from "./wordThemeColors.js";
 import { isWordLine, selectWordShapeChoices, wordDrawingShape } from "./wordDrawingShape.js";
 import { continuedIndent, measuredIndent, wordIndent, wordIndentProperties, wordTextBox, type WordIndent } from "./wordIndent.js";
 import { WordNumbering, WordListLabel, hangingTabGap, prependListLabel, wordListProperties } from "./wordNumbering.js";
-import { decimalTabSymbol, defaultTabStopPt, leftTabStops, localizeTabStops, measureLeftTabs, mergeTabStops, wordTabStops, type WordTabStop } from "./wordTabs.js";
+import { decimalTabSymbol, defaultTabStopPt, leftTabStops, localizeTabStops, measureLeftTabs, mergeTabStops, wordPositionTab, wordTabStops, type WordTabStop } from "./wordTabs.js";
 import { bodyFieldRun, BodyPageFields, expandPageFields, RunningContent, sectionRunningContent } from "./wordRunningContent.js";
 import {
   clearHangulFit, nominalPictureWrap, emptyWordLineHeight, fitHangulWords, flowSpacing, manualLineSpacing, matchHangulAdvance, measureWordAutoLines, wordFirstLineLeading,
@@ -610,7 +611,7 @@ function inlineParagraphLayout(
   const indented = !!(style.leftTwips || style.rightTwips || style.firstLineTwips);
   const manual = manualLineBreak.test(xml);
   const independent = inline && !fits && !anchored && !label;
-  const tabbed = /<w:tab\s*\/?>/.test(xml);
+  const tabbed = /<w:tab\s*\/?>|<w:ptab\b/.test(xml);
   const groupedText = independent && !indented && !tabbed && manual && hasSeparateMultilineText(xml);
   const separatePictures = independent && !groupedText && (!tabbed || !!leftTabStops(style));
   const reflow = fits || separatePictures;
@@ -2235,7 +2236,22 @@ export class DocxCanvasParser {
       warnings.push("DrawingML (<w:drawing>) processed for Canvas IR; embedded raster images are preserved while non-image DrawingML diagrams remain outside shape scope.");
     }
 
-    const body = readWordStory(bodyContent, styleSheet);
+    const readStoryPart = async (xml: string, source: string, marker?: string) => {
+      const story = readWordStory(xml, styleSheet, marker);
+      for (const [tag] of story.visible.matchAll(/<w:sym\b[^>]*>/g)) {
+        if (/[\ue000-\uf8ff]/.test(readWordSymbol(tag).text)) {
+          warnings.push("[SYMBOL_FONT] Private character preserved. Display depends on the original symbol font.");
+          break;
+        }
+      }
+      if (/<w:altChunk\b/.test(story.visible)) {
+        story.visible = await expandWordImports(story.visible, source, zip, readXml,
+          part => partTypes.get("/" + part) ?? extensionTypes.get(part.split(".").at(-1)!.toLowerCase()));
+        story.blocks = outerWordElements(story.visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
+      }
+      return story;
+    };
+    const body = await readStoryPart(bodyContent, "word/document.xml");
     const bodyBlocks = body.blocks;
     // Both renderers package every resource. Drop only files used exclusively
     // by omitted content, after resolving all stories that actually ran.
@@ -2260,7 +2276,7 @@ export class DocxCanvasParser {
       const used = new Set<string>();
       const blocks = [];
       for (const { note, body: noteXml } of entries) {
-        const story = readWordStory(noteXml, styleSheet, note.marker);
+        const story = await readStoryPart(noteXml, noteParts[kind], note.marker);
         for (const id of story.visibleImages) used.add(id);
         for (const block of story.blocks) if (block.kind !== "sectPr") blocks.push(block);
         wordNotes.push(note);
@@ -2311,7 +2327,7 @@ export class DocxCanvasParser {
           if (!part || stories.has(part)) continue;
           const file = zip.file(part);
           if (file) stories.set(part, {
-            ...readWordStory(await readXml(file), styleSheet), images: await readRelationships(part, true),
+            ...await readStoryPart(await readXml(file), part), images: await readRelationships(part, true),
           });
         }
       }
@@ -2561,7 +2577,7 @@ export class DocxCanvasParser {
           if (!pending) kept = undefined;
           const initialIndent = pending ? wordIndent(pStyle, listLabel, contentW, segIdx > 0) : undefined;
           let indent = initialIndent;
-          const tabTokens = pending && pStr.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
+          const tabTokens = pending && /<w:p?tab/.test(pStr) ? new Set<CanvasTextRun>() : undefined;
           // The image and its text must fit together on a single page.
           const groupHeightLimit = groupedText ? Math.max(bodyArea().bottom - flowCursorY - before,
             pageOccupied() ? nextHeight() : 0) : undefined;
@@ -3443,7 +3459,7 @@ export class DocxCanvasParser {
     if (!boxes && !tabTokens && !xml.includes("<w:drawing") && !xml.includes("<v:imagedata")) {
       return this.extractRunsFromParagraphXml(xml, style, sheet, width);
     }
-    if (xml.includes("<w:tab")) tabTokens ??= new Set();
+    if (/<w:p?tab/.test(xml)) tabTokens ??= new Set();
     const runs: CanvasTextRun[] = [];
     const box = { width, height: 0, margin: { left: 0, right: 0, top: 0, bottom: 0 } };
     const addPicture = (inlinePicture: NonNullable<CanvasTextRun["inlinePicture"]>, properties?: Partial<CanvasTextRun>) => {
@@ -3493,12 +3509,12 @@ export class DocxCanvasParser {
     const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
     const runs = Array.from(pXml.matchAll(rRegex)).map((m) => m[0]);
     const tabSpaces = "    ";
-    const stops = pXml.includes("<w:tab") ? leftTabStops(paragraphStyle) : undefined;
+    const stops = /<w:p?tab/.test(pXml) ? leftTabStops(paragraphStyle) : undefined;
     const tabs = stops && new Set<number>();
     let firstTab: { run: number; offset: number } | undefined;
 
     for (const rXml of runs) {
-      const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|tab|noBreakHyphen|softHyphen)\b[^>]*>/g;
+      const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|p?tab|sym|noBreakHyphen|softHyphen)\b[^>]*>/g;
       let text = "";
       let tokenMatch: RegExpExecArray | null;
       let style: ReturnType<typeof wordRunStyle> | undefined;
@@ -3513,16 +3529,22 @@ export class DocxCanvasParser {
           } else {
             text += unescapeXmlEntities(tokenMatch[1]);
           }
+        } else if (tokenMatch[0].startsWith("<w:sym")) {
+          style ??= wordRunStyle(rXml, paragraphStyle, styleSheet);
+          if (text) out.push({ text, ...style });
+          out.push({ ...style, ...readWordSymbol(tokenMatch[0]) });
+          text = "";
         } else if (tokenMatch[0].startsWith("<w:noBreakHyphen")) {
           text += "\u2011";
         } else if (tokenMatch[0].startsWith("<w:softHyphen")) {
           text += "\u00ad";
-        } else if (tokenMatch[0].startsWith("<w:tab")) {
+        } else if (/^<w:p?tab/.test(tokenMatch[0])) {
           if (tabs) {
             style ??= wordRunStyle(rXml, paragraphStyle, styleSheet);
             if (text) out.push({ text, ...style });
             tabs.add(out.length);
-            const token = { text: tabSpaces, ...style };
+            const token: CanvasTextRun = { text: tabSpaces, ...style };
+            if (tokenMatch[0].startsWith("<w:ptab")) token.wordPositionTab = wordPositionTab(tokenMatch[0]);
             tabTokens?.add(token);
             out.push(token);
             text = "";
@@ -3663,7 +3685,7 @@ export class DocxCanvasParser {
         inlineParagraphLayout(block.xml, style, inline, label, inlineShapes, shapes.length);
       const initialIndent = reflow ? wordIndent(style, label, width) : undefined;
       let indent = initialIndent;
-      const tabTokens = reflow && block.xml.includes("<w:tab") ? new Set<CanvasTextRun>() : undefined;
+      const tabTokens = reflow && /<w:p?tab/.test(block.xml) ? new Set<CanvasTextRun>() : undefined;
       const layout = {
         manual: splitLines, reflow, separatePictures, tabTokens, groupHeightLimit: groupedText ? size.height : undefined,
         pictureMark: pictureParagraphMark(paragraph, style, styles, label),

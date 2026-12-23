@@ -31,10 +31,30 @@ import { renderPageRuns, textFontSize } from "./inlineParagraphs.js";
 type BinaryItem = { binId: string; ext: string; mimeType: string };
 type GradientBrush = (gradient: CanvasGradient, alpha: number) => string | undefined;
 
+function tabFormat(run: CanvasTextRun) {
+  const index = run.tabStopPt !== undefined ? run.wordTabStopsPt?.indexOf(run.tabStopPt) : undefined;
+  return run.wordPositionTab ?? (index !== undefined && index >= 0 ? run.wordTabFormats?.[index] : undefined);
+}
+
+// Viewer 13 recalculates explicit tabs from paragraph stops even if the
+// inline hp:tab has a measured width. Stops use half-HWPUNITs like indents.
+function tabItems(tabs: CanvasTextRun[], indent?: CanvasParagraphIndent) {
+  const stops = new Map<number, string>();
+  const inset = (indent?.leftPt ?? 0) + Math.max(0, -(indent?.firstLinePt ?? 0));
+  for (const run of tabs) {
+    if (run.tabStopPt === undefined || run.tabStopPt <= 0) continue;
+    const format = tabFormat(run);
+    const pos = ptToHwpu(run.tabStopPt + inset) * 2;
+    const type = { left: "LEFT", right: "RIGHT", center: "CENTER", decimal: "DECIMAL" }[format?.alignment ?? "left"];
+    const leader = format?.leader ? { underscore: "SOLID", heavy: "SOLID", hyphen: "DASH", dot: "DOT", middleDot: "DOT" }[format.leader] : "NONE";
+    stops.set(pos, `<hh:tabItem pos="${pos}" type="${type}" leader="${leader}"/>`);
+  }
+  return [...stops].sort(([a], [b]) => a - b).map(([, xml]) => xml).join("");
+}
+
 function inlineTabXml(run: CanvasTextRun, widthPt: number) {
   // hp:tab stores the gap to the following text, not the ruler coordinate.
-  const index = run.tabStopPt !== undefined ? run.wordTabStopsPt?.indexOf(run.tabStopPt) : undefined;
-  const format = index !== undefined && index >= 0 ? run.wordTabFormats?.[index] : undefined;
+  const format = tabFormat(run);
   const type = { left: 1, right: 2, center: 3, decimal: 4 }[format?.alignment ?? "left"];
   // Word's heavy underline and raised dots have no exact match here.
   // Use solid and dotted fills while keeping the original values for DOCX.
@@ -335,10 +355,12 @@ function tableEdge(edge: CanvasCellBorders["top"]) {
 type ParagraphId = (
   align?: CanvasTableCell["align"], lineHeightPt?: number, lineHeightRule?: CanvasTextRun["lineHeightRule"],
   lineHeightPct?: number, fontSizePt?: number, beforePt?: number, afterPt?: number,
-  indent?: CanvasParagraphIndent, continuation?: boolean, auto?: { gapPt?: number; breakBeforePicture?: boolean; breakHangulWords?: boolean }
+  indent?: CanvasParagraphIndent, continuation?: boolean, auto?: { gapPt?: number; breakBeforePicture?: boolean; breakHangulWords?: boolean },
+  tabs?: CanvasTextRun[]
 ) => number;
 
 interface ParaPrEntry {
+  tabs?: string;
   breakHangulWords?: boolean;
   left?: number;
   right?: number;
@@ -723,7 +745,7 @@ export class HwpxCanvasRenderer {
     ]);
 
     const getParaPrId: ParagraphId = (
-      align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation, auto
+      align, lineHeightPt, lineHeightRule, lineHeightPct, fontSizePt = 10, beforePt = 0, afterPt = 0, indent, continuation, auto, tabRuns
     ) => {
       const gapPt = auto?.gapPt;
       // In Hancom Viewer 13, KEEP_WORD for non-Latin text allows a Korean
@@ -757,11 +779,12 @@ export class HwpxCanvasRenderer {
       const intent = continuation ? 0 : ptToHwpu(firstLine) * 2;
       const key = `${horizontal}_${spacingType}_${spacingValue}` + (before || after ? `_${before}_${after}` : "") +
         (left || right || intent ? `_ind_${left}_${right}_${intent}` : "") + (breakHangulWords ? "_hangul" : "");
-      const prior = paraPrRegistry.get(key);
+      const tabs = tabRuns?.length ? tabItems(tabRuns, indent) : "";
+      const prior = paraPrRegistry.get(key + tabs);
       if (prior !== undefined) return prior;
       const id = paraPrList.length;
-      paraPrRegistry.set(key, id);
-      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after, left, right, intent, breakHangulWords,
+      paraPrRegistry.set(key + tabs, id);
+      paraPrList.push({ id, horizontal, spacingType, spacingValue, before, after, left, right, intent, breakHangulWords, tabs,
         spacingUnit: spacingType === "PERCENT" ? "PERCENT" : "HWPUNIT" });
       return id;
     };
@@ -989,14 +1012,27 @@ ${items}
     </hh:charPr>`;
     }
 
-    const tabProperties = paraPrList.some(p => (p.intent ?? 0) < 0)
-      ? `<hh:tabProperties itemCnt="2"><hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/><hh:tabPr id="1" autoTabLeft="1" autoTabRight="0"/></hh:tabProperties>
+    const rulers = ['<hh:tabPr id="0" autoTabLeft="0" autoTabRight="0"/>'];
+    if (paraPrList.some(p => (p.intent ?? 0) < 0)) rulers.push('<hh:tabPr id="1" autoTabLeft="1" autoTabRight="0"/>');
+    const ids = new Map<string, number>();
+    const rulerIds = paraPrList.map(p => {
+      const auto = (p.intent ?? 0) < 0 ? 1 : 0;
+      if (!p.tabs) return auto;
+      const key = auto + p.tabs;
+      if (!ids.has(key)) {
+        ids.set(key, rulers.length);
+        rulers.push(`<hh:tabPr id="${rulers.length}" autoTabLeft="${auto}" autoTabRight="0">${p.tabs}</hh:tabPr>`);
+      }
+      return ids.get(key)!;
+    });
+    const tabProperties = rulers.length > 1
+      ? `<hh:tabProperties itemCnt="${rulers.length}">${rulers.join("")}</hh:tabProperties>
     ` : "";
     // Viewer otherwise takes the final Korean word onto the next line
     // with its picture. Keep the fitted word in place without a hard break.
     const paraPrEntries = paraPrList
       .map(
-        (p) => `      <hh:paraPr id="${p.id}" tabPrIDRef="${(p.intent ?? 0) < 0 ? 1 : 0}" condense="0" fontLineHeight="0" snapToGrid="0" suppressLineNumbers="0" checked="0">
+        (p) => `      <hh:paraPr id="${p.id}" tabPrIDRef="${rulerIds[p.id]}" condense="0" fontLineHeight="0" snapToGrid="0" suppressLineNumbers="0" checked="0">
         <hh:align horizontal="${p.horizontal}" vertical="BASELINE"/>
         <hh:heading type="NONE" idRef="0" level="0"/>
         <hh:breakSetting breakLatinWord="KEEP_WORD" breakNonLatinWord="${p.breakHangulWords ? "KEEP_WORD" : "BREAK_WORD"}" widowOrphan="0" keepWithNext="0" keepLines="0" pageBreakBefore="0" lineWrap="BREAK"/>
@@ -1441,14 +1477,14 @@ ${paraPrEntries}
         (r) => (r.lineHeightPt && r.lineHeightPt > 0) || r.lineHeightRule || (r.lineHeightPct && r.lineHeightPct > 0)
       );
       const maxFs = elem.textRuns.reduce((m, r) => Math.max(m, textFontSize(r)), 10);
-      const paraPrId = (line: number) => getParaPrId(
+      const paraPrId = (line: number, _count: number, tabs?: CanvasTextRun[]) => getParaPrId(
         elem.paragraphAlign,
         spacingRun?.lineHeightPt,
         spacingRun?.lineHeightRule,
         elem.autoLineSpacingPct?.[line] ?? spacingRun?.lineHeightPct,
         maxFs, elem.autoLineBeforePt?.[line], 0, elem.paragraphIndent, line > 0,
         { gapPt: elem.autoLineGapsPt?.[line] ?? elem.autoLineGapPt,
-          breakBeforePicture: elem.breakBeforePicture, breakHangulWords: elem.breakHangulWords }
+          breakBeforePicture: elem.breakBeforePicture, breakHangulWords: elem.breakHangulWords }, tabs
       );
 
       const fixedLine = spacingRun?.lineHeightRule === "exact" && !!spacingRun.lineHeightPt &&
@@ -1466,11 +1502,11 @@ ${paraPrEntries}
           // part before this paragraph, outside all manual line breaks.
           const before = Math.max(0, layout.spaceBeforePt - previousAfter);
           const size = runs.reduce((max, run) => Math.max(max, textFontSize(run)), 10);
-          const id = (line: number, count: number) => getParaPrId(
+          const id = (line: number, count: number, tabs?: CanvasTextRun[]) => getParaPrId(
             layout.align, layout.lineHeightPt, layout.lineHeightRule, layout.lineHeightPct,
             runs.length ? size : layout.fontSizePt, line === 0 ? before : 0,
             line === count - 1 ? layout.spaceAfterPt : 0, layout.paragraphIndent, line > 0,
-            { breakHangulWords: layout.breakHangulWords });
+            { breakHangulWords: layout.breakHangulWords }, tabs);
           characters.calibri.observe(runs, shapeW / 100 - padding, layout.paragraphIndent);
           const xml = this.renderRunParagraphs(runs, id, parasXml.length, characters, renderPicture,
             false, undefined, runs.length ? undefined : layout.fontSizePt);
@@ -2024,12 +2060,13 @@ ${paraPrEntries}
   }
 
   private renderRunParagraphs(
-    para: CanvasTextRun[], paraId: number | ((index: number, count: number) => number),
+    para: CanvasTextRun[], paraId: (index: number, count: number, tabs?: CanvasTextRun[]) => number,
     startId: number, characters: CharacterStyles,
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string,
     alignToPicture: boolean, boxes?: CanvasCellLineBox[], markSize?: number
   ): string[] {
     const lines: string[][] = [[]];
+    const tabs: CanvasTextRun[][] = [];
     const breakStyles: number[] = [];
     // Word puts the bottom of the image on the text baseline. In Hancom,
     // use the measured line type to lower the text without shifting the image.
@@ -2041,6 +2078,7 @@ ${paraPrEntries}
         if (pic) lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}">${pic}</hp:run>`);
       }
       if (run.listTabWidthPt && run.text.endsWith(" ")) {
+        (tabs[lines.length - 1] ??= []).push(run);
         const tab = inlineTabXml(run, run.listTabWidthPt);
         lines[lines.length - 1].push(`<hp:run charPrIDRef="${charId}"><hp:t>${escapeXml(run.text.slice(0, -1))}${tab}</hp:t></hp:run>`);
         continue;
@@ -2060,7 +2098,7 @@ ${paraPrEntries}
     const markId = markSize !== undefined ? characters.id({ text: "", fontSizePt: markSize }) : 0;
     return lines.map((line, i) => {
       const content = line.join("") || `<hp:run charPrIDRef="${breakStyles[i] ?? markId}"><hp:t/></hp:run>`;
-      const id = typeof paraId === "number" ? paraId : paraId(i, lines.length);
+      const id = paraId(i, lines.length, tabs[i]);
       return `<hp:p id="${startId + i}" paraPrIDRef="${id}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">${content}</hp:p>`;
     });
   }
@@ -2242,7 +2280,7 @@ ${paraPrEntries}
             rounding = 0;
           }
           const maxFs = para.reduce((max, run) => Math.max(max, textFontSize(run)), 10);
-          const paraId = (line: number, count: number) => p.getParaPrId(
+          const paraId = (line: number, count: number, tabs?: CanvasTextRun[]) => p.getParaPrId(
             layout?.align ?? cell.align ?? "left", adjusted.height ?? spacing?.lineHeightPt,
             metrics && spacing?.lineHeightRule === "atLeast" ? "auto" : spacing?.lineHeightRule,
             metrics?.spacingPct[line] ?? spacing?.lineHeightPct,
@@ -2250,7 +2288,7 @@ ${paraPrEntries}
             line === count - 1 ? layout?.spaceAfterPt : 0, layout?.paragraphIndent, line > 0,
             { gapPt: metrics?.wrappedGapsPt?.[line] ?? metrics?.gapPt,
               breakBeforePicture: metrics?.breakBeforePicture,
-              breakHangulWords: layout?.breakHangulWords });
+              breakHangulWords: layout?.breakHangulWords }, tabs);
           p.characters.calibri.observe(para, innerWidth, layout?.paragraphIndent);
           parasXml.push(...this.renderRunParagraphs(para, paraId, parasXml.length, p.characters, p.renderPicture,
             offsets[index] !== undefined, layout?.wrappedLines?.boxes, para.length ? undefined : layout?.fontSizePt));

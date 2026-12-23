@@ -95,10 +95,17 @@ function verticalPoint(value: number, preserveRow: boolean): string {
 /** Canvas measures the left margin from the outermost line. Word uses the following lines. */
 function paragraphIndentXml(indent: CanvasElement["paragraphIndent"], runs: CanvasTextRun[]) {
   const ruler = runs.find(r => r.listTabWidthPt && r.wordTabStopsPt);
-  const points = ruler?.wordTabStopsPt ?? runs.flatMap(r => r.tabStopPt && r.listTabWidthPt ? [r.tabStopPt] : []);
+  const points = ruler?.wordTabStopsPt ?? runs.flatMap(r => !r.wordPositionTab && r.tabStopPt && r.listTabWidthPt ? [r.tabStopPt] : []);
   const first = ptToTwip(indent?.firstLinePt ?? 0);
   const left = ptToTwip(indent?.leftPt ?? 0) + Math.max(0, -first);
   const positions = new Map(points.map((pt, i) => [ptToTwip(pt) + left, ruler?.wordTabFormats?.[i]]));
+  // Word resolves w:ptab against the page even inside positioned VML
+  // boxes. Use an explicit, box-local tab stop for the measured anchor.
+  for (const r of runs) {
+    if (r.wordPositionTab && r.tabStopPt !== undefined && r.listTabWidthPt) {
+      positions.set(ptToTwip(r.tabStopPt) + left, r.wordPositionTab);
+    }
+  }
   const stops = positions.size ? "<w:tabs>" + [...positions].sort(([a], [b]) => a - b)
     .map(([pos, fmt]) => {
       const leader = fmt?.leader ? ' w:leader="' + escapeXml(fmt.leader) + '"' : "";
@@ -200,7 +207,11 @@ function wordRunXml(
   ${drawing}
 </w:r>`;
   }
-  const textXml = drawing + (run.text || !drawing ? textParts.join("<w:br/>") : "") + (tab ? "<w:tab/>" : "");
+  const symbol = run.wordSymbol;
+  const content = symbol && symbol.text === run.text && /^[0-9A-F]{4}$/.test(symbol.code)
+    ? `<w:sym w:font="${escapeXml(symbol.font)}" w:char="${symbol.code}"/>`
+    : textParts.join("<w:br/>");
+  const textXml = drawing + (run.text || !drawing ? content : "") + (tab ? "<w:tab/>" : "");
 
   return `<w:r>
   <w:rPr>

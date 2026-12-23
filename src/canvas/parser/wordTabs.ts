@@ -36,6 +36,7 @@ export function mergeTabStops(...levels: (WordTabStop[] | undefined)[]) {
 
 // Measure the ruler from the margin. The paragraph and each stop retain their own alignment.
 interface LeftTabStops {
+  rightPt: number;
   positions: number[];
   formats?: CanvasTabFormat[];
   firstLinePt: number;
@@ -85,8 +86,16 @@ export function leftTabStops(style: WordIndent & {
   if (positions.length || (first >= 0 && style.defaultTabPt)) {
     const custom = formats.some(f => f.alignment !== "left" || f.leader);
     return { positions, formats: custom ? formats : undefined, decimalSymbol: style.decimalSymbol,
-      firstLinePt: first / 20, leftPt: left / 20, intervalPt: style.defaultTabPt };
+      firstLinePt: first / 20, leftPt: left / 20, rightPt: (style.rightTwips ?? 0) / 20, intervalPt: style.defaultTabPt };
   }
+}
+
+export function wordPositionTab(tag: string): CanvasTextRun["wordPositionTab"] {
+  const attrs = parseXmlAttributes(tag);
+  const alignment = attrs["w:alignment"], leader = attrs["w:leader"];
+  if (alignment !== "right" && alignment !== "center" && alignment !== "left") return;
+  return { alignment, relativeTo: attrs["w:relativeTo"] === "indent" ? "indent" : "margin",
+    leader: leader === "dot" || leader === "hyphen" || leader === "underscore" || leader === "middleDot" ? leader : undefined };
 }
 
 /** Measure just the field following this token, across Word run boundaries.
@@ -166,6 +175,18 @@ export function measureLeftTabs(
           carry = line;
           from = index;
         }
+      }
+      const position = run.wordPositionTab;
+      if (position && width) {
+        const margin = position.relativeTo === "margin";
+        const start = margin ? -stops.leftPt : 0, end = margin ? width + stops.rightPt : width;
+        const target = position.alignment === "center" ? (start + end) / 2 : position.alignment === "right" ? end : start;
+        const offset = fieldOffset(runs, tabs, index + 1, position);
+        run.text = " ";
+        run.tabStopPt = target;
+        run.listTabWidthPt = Math.max(0.01, target - cursor - offset);
+        cursor += run.listTabWidthPt;
+        continue;
       }
       const stopIndex = stops.positions.findIndex(pt => pt > cursor + 1e-6);
       const explicit = stops.positions[stopIndex];
