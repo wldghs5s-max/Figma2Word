@@ -1,4 +1,5 @@
 import type { CaptionContinuation, CaptionPitch, CanvasCellParagraph, CanvasTextRun } from "../types.js";
+import { equationHeightEm } from "../utils/equation.js";
 import { composeModernHangul, hangulFont, scriptFontRuns, usesWordHangulFallback, wordFontMetrics, wordHangulProjection, wordLayoutProjection } from "../utils/scriptFonts.js";
 
 interface PageLine {
@@ -900,6 +901,8 @@ export function measureWordAutoLines(
 ): CanvasCellParagraph["autoLines"] {
   if (!runs.length) return;
   clearHangulFit(runs);
+  // Text-only font metrics must not replace a tall equation's line box.
+  if (runs.some(run => run.equation)) return;
   if (continuation && continuation.start !== "flow" && continuation.end !== "flow") {
     const fragment = manualPictureLines(runs, lines, pct, breakHangulWords, continuation);
     if (fragment) return fragment;
@@ -1015,6 +1018,9 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
   let runIndex = 0;
   if (!runs.length) return [{ start: 0, end: 0, height: 14 }];
   let widths = runAdvances(runs[0]);
+  const mathHeight = (r: CanvasTextRun) => r.equation && r.lineHeightRule !== "exact"
+    ? equationHeightEm(r.equation) * (r.fontSizePt ?? 10) : 0;
+  let equationHeight = mathHeight(runs[0]);
   let runEnd = runs[0]?.text.length ?? 0;
   let start = 0;
   let used = 0;
@@ -1062,10 +1068,11 @@ export function wordTextLines(source: CanvasTextRun[], width: number, firstWidth
     while (runEnd <= index && runIndex + 1 < runs.length) {
       runEnd += runs[++runIndex].text.length;
       widths = runAdvances(runs[runIndex]);
+      equationHeight = mathHeight(runs[runIndex]);
     }
     const run = runs[runIndex];
     const size = run.fontSizePt || 10;
-    let lh = wordLineHeight(run);
+    let lh = Math.max(equationHeight, wordLineHeight(run));
     const picture = ch === "\uFFFC" ? run.inlinePicture : undefined;
     if (picture && run.lineHeightRule !== "exact") {
       // For picture-only lines the paragraph minimum already reserves the

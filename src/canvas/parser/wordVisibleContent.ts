@@ -87,8 +87,9 @@ export function visibleWordContent(
   const cellDefaults: boolean[] = [];
   const paragraphs: boolean[] = [];
   const paragraph = /\s*<w:pPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:pPr>)/y;
-  const run = /\s*<w:rPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:rPr>)/y;
-  const tokens = /<(\/?)w:(p|r|tc)\b[^>]*>/g;
+  // Office Math can put m:rPr before the normal Word visibility properties.
+  const run = /\s*(?:<m:rPr\b[^>]*?(?:\/>|>[\s\S]*?<\/m:rPr>)\s*)?<w:rPr\b[^>]*?(?:\/>|>[\s\S]*?<\/w:rPr>)/y;
+  const tokens = /<(\/?)(?:w:|m:(?=r\b))(p|r|tc)\b[^>]*>/g;
   return omitSubtrees(xml, tokens, (kind, after, end, start) => {
     if (end) {
       if (kind === "p") paragraphs.pop();

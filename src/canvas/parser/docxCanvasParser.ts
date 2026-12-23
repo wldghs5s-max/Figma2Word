@@ -34,6 +34,8 @@ import { isWordToggleEnabled, parseXmlAttributes, unescapeXmlEntities, wordXmlMa
 import { canonicalWordNames } from "./wordNamespaces.js";
 import { collectWordNotes, markWordNote } from "./wordNotes.js";
 import { expandWordImports, readWordSymbol } from "./wordImportedContent.js";
+import { parseWordEquation } from "./wordEquation.js";
+import { equationText } from "../utils/equation.js";
 import { wordDocumentTitle } from "./wordDocumentTitle.js";
 import { WordCellTextBoxes } from "./wordCellTextBoxes.js";
 import { currentWordProperties, visibleWordContent, withoutHiddenVmlObjects } from "./wordVisibleContent.js";
@@ -857,7 +859,7 @@ function pictureParagraphMark(
   if (style.lineHeightRule !== "auto" || label) return;
   // A tab stop in pPr is not a tab character in a run.
   const content = text.replace(paragraphProperties(text), "");
-  if (/<w:t\b[^>]*>[^<]+<\/w:t>|<w:(?:tab|sym|fldChar|fldSimple|noBreakHyphen|softHyphen)\b/.test(content)) return;
+  if (/<m:oMath\b|<w:t\b[^>]*>[^<]+<\/w:t>|<w:(?:p?tab|sym|fldChar|fldSimple|noBreakHyphen|softHyphen)\b/.test(content)) return;
   return { ...wordRunStyle(paragraphMark(text).mark ?? "", style, sheet), text: "", paragraphMark: true };
 }
 
@@ -2238,6 +2240,9 @@ export class DocxCanvasParser {
 
     const readStoryPart = async (xml: string, source: string, marker?: string) => {
       const story = readWordStory(xml, styleSheet, marker);
+      if (/<m:oMath\b/.test(story.visible)) {
+        warnings.push("[EQUATION] HWPX uses editable linear text for Word equations. Math typesetting is approximate.");
+      }
       for (const [tag] of story.visible.matchAll(/<w:sym\b[^>]*>/g)) {
         if (/[\ue000-\uf8ff]/.test(readWordSymbol(tag).text)) {
           warnings.push("[SYMBOL_FONT] Private character preserved. Display depends on the original symbol font.");
@@ -2863,7 +2868,7 @@ export class DocxCanvasParser {
     // containing solely deletions or hidden runs are legitimate inputs.
     const hasText = pages.some(p => p.elements.some(e => e.textRuns?.some(r => r.text.trim()) ||
       e.tableData?.cells.some(row => row.some(c => c.textRuns.some(r => r.text.trim())))));
-    if (!hasText && Array.from(body.visible.matchAll(/<w:t(?:\s[^>]*)?>([^<]+)<\/w:t>/g))
+    if (!hasText && Array.from(body.visible.matchAll(/<[wm]:t(?:\s[^>]*)?>([^<]+)<\/[wm]:t>/g))
       .some(([, value]) => unescapeXmlEntities(value).trim())) {
       throw new Error("[CONTENT_LOSS] Visible Word body text produced no Canvas text.");
     }
@@ -3506,14 +3511,25 @@ export class DocxCanvasParser {
     tabTokens?: Set<CanvasTextRun>
   ): CanvasTextRun[] {
     const out: CanvasTextRun[] = [];
-    const rRegex = /<w:r[\s>][\s\S]*?<\/w:r>/g;
+    const rRegex = /<w:r\b[^>]*?(?:\/>|>[\s\S]*?<\/w:r>)|<m:oMath\b[^>]*?(?:\/>|>[\s\S]*?<\/m:oMath>)/g;
     const runs = Array.from(pXml.matchAll(rRegex)).map((m) => m[0]);
+    if (pXml.includes("<m:oMath") && (pXml.match(/<m:oMath\b/g)?.length ?? 0) !==
+        runs.filter(r => r.startsWith("<m:oMath")).length) {
+      throw new Error("[CONTENT_LOSS] Word equation missing or malformed in paragraph.");
+    }
     const tabSpaces = "    ";
     const stops = /<w:p?tab/.test(pXml) ? leftTabStops(paragraphStyle) : undefined;
     const tabs = stops && new Set<number>();
     let firstTab: { run: number; offset: number } | undefined;
 
     for (const rXml of runs) {
+      if (rXml.startsWith("<m:oMath")) {
+        const equation = parseWordEquation(rXml);
+        const text = equationText(equation);
+        if (text) out.push({ ...wordRunStyle("", paragraphStyle, styleSheet), text, equation,
+          fontFamily: "Cambria Math", highAnsiFontFamily: "Cambria Math" });
+        continue;
+      }
       const tokenRegex = /<w:t\b[^>]*\/>|<w:t\b[^>]*>([^<]*)<\/w:t>|<w:(?:br|cr|p?tab|sym|noBreakHyphen|softHyphen)\b[^>]*>/g;
       let text = "";
       let tokenMatch: RegExpExecArray | null;
@@ -3604,6 +3620,10 @@ export class DocxCanvasParser {
 
     const jc = resolveWordAlign(pPrXml);
     if (jc) base.align = jc;
+    else if (pXml.includes("<m:oMath") && !/<w:(?:t|drawing|pict|sym|tab|ptab)\b/.test(pXml)) {
+      const mathAlign = parseXmlAttributes(pXml.match(/<m:jc\b[^>]*>/)?.[0] ?? "")["m:val"];
+      base.align = mathAlign === "left" || mathAlign === "right" ? mathAlign : "center";
+    }
     const spacing = parseParagraphSpacing(pPrXml);
     const style = { ...base, ...spacing, ...paragraphBreakProperties(pPrXml), ...wordListProperties(pPrXml), ...wordIndentProperties(pPrXml),
       paragraphStyleId: styleId || styleSheet.defaultParagraphId };

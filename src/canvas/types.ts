@@ -217,8 +217,17 @@ export interface CanvasTabFormat {
   leader?: "dot" | "hyphen" | "underscore" | "heavy" | "middleDot";
 }
 
+/** A formula is separate from its editable linear representation. */
+export type CanvasMathAtom =
+  | { kind: "text"; value: string }
+  | { kind: "fraction"; numerator: CanvasMathAtom[]; denominator: CanvasMathAtom[] }
+  | { kind: "radical"; degree?: CanvasMathAtom[]; body: CanvasMathAtom[] }
+  | { kind: "scripts"; base: CanvasMathAtom[]; sub?: CanvasMathAtom[]; sup?: CanvasMathAtom[] }
+  | { kind: "delimiter"; open: string; close: string; separator: string; items: CanvasMathAtom[][] };
+
 export interface CanvasTextRun {
   text: string;
+  equation?: CanvasMathAtom[];
   /** Original Word glyph. Reuse only while the editable character is unchanged. */
   wordSymbol?: { font: string; code: string; text: string };
   /** Zero-length formatting for the empty line after a terminal Word break. */

@@ -2,6 +2,8 @@ import { resolveEastAsiaFont, wordLayoutProjection } from "../utils/scriptFonts.
 import JSZip from "jszip";
 import { writeXmlPart } from "./xmlPart.js";
 import { wordNestedTable } from "./wordNestedTable.js";
+import { wordEquation } from "./wordEquation.js";
+import { equationText } from "../utils/equation.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { tableCaptionSuffix, tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
@@ -167,6 +169,7 @@ function wordRunXml(
   isTableCell = false, textScalePct = 100, fromFigma = false
 ) {
   if (run.paragraphMark) return "";
+  if (run.equation && run.text === equationText(run.equation)) return wordEquation(run.equation, escapeXml);
   const fontSizeHalfPt = Math.round((run.fontSizePt || 10) * 2);
   const colorHex = cleanHex(run.color, "000000");
 
@@ -1041,7 +1044,11 @@ export class DocxCanvasRenderer {
     // Single-line labels, metrics, chips, badges, button texts, and auto-width elements must NOT wrap,
     // preventing Word DirectWrite font variance from dropping words into invisible/awkward second lines.
     let wrapStyle = "mso-wrap-style:none";
-    if (hasText && elem.vmlTextBox?.wrap) {
+    if (hasText && elem.textRuns?.some(r => r.equation)) {
+      // In a shrink-to-fit VML box, Word breaks even a short standalone
+      // equation at the equals sign and ignores the alignment anchor.
+      wrapStyle = "mso-wrap-style:square";
+    } else if (hasText && elem.vmlTextBox?.wrap) {
       wrapStyle = "mso-wrap-style:" + elem.vmlTextBox.wrap;
     } else if (hasText && (isTableCell || inline)) {
       // In Word, VML nowrap shrinks the rectangle to the text even with fit-to-text off.

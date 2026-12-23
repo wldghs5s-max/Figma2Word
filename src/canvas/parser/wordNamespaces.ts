@@ -3,6 +3,8 @@ import { unescapeXmlEntities } from "./wordXml.js";
 // Downstream readers use canonical qualified names. Resolve aliases at the
 // package boundary, including declarations scoped to a single drawing or run.
 const names = new Map<string, string>([
+  ["http://schemas.openxmlformats.org/officeDocument/2006/math", "m"],
+  ["http://purl.oclc.org/ooxml/officeDocument/math", "m"],
   ["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "w"],
   ["http://purl.oclc.org/ooxml/wordprocessingml/main", "w"],
   ["http://schemas.openxmlformats.org/officeDocument/2006/relationships", "r"],
