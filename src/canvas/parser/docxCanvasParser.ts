@@ -3378,7 +3378,7 @@ export class DocxCanvasParser {
       hwpxFitSingleLine,
       vmlTextBox: hasText ? vmlTextBox : undefined,
       wordBoxWrap,
-      wordLineWidth: wordBoxWrap === "none" && !savedParagraph && widthHint &&
+      wordLineWidth: wordBoxWrap && !savedParagraph && widthHint &&
         ptToHwpu(width) === ptToHwpu(widthHint.lineWidth.boxPt) ? widthHint.lineWidth : undefined,
       unfittedWordWrap,
       singleLine,

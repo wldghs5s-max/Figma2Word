@@ -33,7 +33,7 @@ export function readWordWidthHint(id: string) {
 
 export function wordContentWidth(elem: CanvasElement, boxPt: number) {
   const hint = elem.wordLineWidth;
-  if (hint && elem.wordBoxWrap === "none" && elem.unfittedWordWrap !== undefined &&
+  if (hint && elem.wordBoxWrap && elem.unfittedWordWrap !== undefined &&
       (elem.name || elem.id) === wordParagraphTitle(elem.id) &&
       ptToHwpu(boxPt) === ptToHwpu(hint.boxPt)) return hint.contentPt;
   return boxPt;

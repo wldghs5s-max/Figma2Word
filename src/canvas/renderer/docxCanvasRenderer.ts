@@ -1039,10 +1039,7 @@ export class DocxCanvasRenderer {
     const flowParagraph = !inline && elem.type === "text" && !elem.sourceNodeId &&
       (elem.name || elem.id) === wordParagraphTitle(elem.id);
 
-    // Precision typography wrapping:
-    // Only elements designed as multi-line paragraphs or containing explicit newlines should auto-wrap.
-    // Single-line labels, metrics, chips, badges, button texts, and auto-width elements must NOT wrap,
-    // preventing Word DirectWrite font variance from dropping words into invisible/awkward second lines.
+    // Determine line intent before choosing the physical VML width.
     let wrapStyle = "mso-wrap-style:none";
     if (hasText && elem.textRuns?.some(r => r.equation)) {
       // In a shrink-to-fit VML box, Word breaks even a short standalone
@@ -1080,7 +1077,7 @@ export class DocxCanvasRenderer {
       }
     }
 
-    // Subtle horizontal tolerance buffer for single-line text (wrapStyle === "mso-wrap-style:none"):
+    // Horizontal tolerance for single-line text:
     // Word's DirectWrite / font substitution (e.g. Pretendard -> Malgun Gothic / Arial) can measure glyphs 1-3% wider than Figma.
     // Adding a minor 2.5-5pt buffer avoids accidental single-word wrapping without altering visible design layout.
     // Optical center / right edge compensation: When widening the bounding box, adjust x so the optical
@@ -1135,6 +1132,13 @@ export class DocxCanvasRenderer {
       adjustedX -= restore;
     }
     const effectiveWidth = width + buffer + restore;
+    // In Word, VML "none" shrinks a single-line shape to the glyphs.
+    // Keep our single-line allowance and anchor, then make Word honor
+    // that width. An imported box already has an explicit wrap contract.
+    if (hasText && !elem.vmlTextBox && !elem.wordBoxWrap &&
+        (elem.paragraphAlign === "center" || elem.paragraphAlign === "right")) {
+      wrapStyle = "mso-wrap-style:square";
+    }
     if (buffer > 0) {
       if (elem.paragraphAlign === "center") {
         adjustedX -= buffer / 2;
@@ -1837,7 +1841,7 @@ export class DocxCanvasRenderer {
     // Keep Word's full box and its alignment anchor. The extra width
     // must not make a previously overflowing substitute appear to fit.
     let widthHint = "";
-    if (flowParagraph && !savedBox && wrapStyle === "mso-wrap-style:none" && elem.textRuns?.length) {
+    if (flowParagraph && !savedBox && elem.textRuns?.length && (buffer > 0 || elem.wordLineWidth)) {
       const content = wordContentWidth(elem, width + restore);
       const box = Number(shapeW.toFixed(3));
       const suffix = wordWidthSuffix(content, box);
