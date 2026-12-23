@@ -19,6 +19,8 @@ const header = rel("area","header","header1.xml");
 const image = rel("logo","image","media/logo.png");
 const external = rel("logo","image","https://example.invalid/photo?private-token").replace("Id=", 'TargetMode="External" Id=');
 const relations = (s: string) => "<Relationships>" + s + "</Relationships>";
+const table = (content: string) => "<w:tbl><w:tr><w:tc>" + content + "</w:tc></w:tr></w:tbl>";
+const orphan = "<w:r><w:t>Unplaced</w:t></w:r>";
 async function doc(body: string, links = "", entries: Record<string,string> = {}) {
   const zip = new JSZip().file("word/document.xml", "<w:document><w:body>" + text + body + "</w:body></w:document>")
     .file("word/_rels/document.xml.rels", relations(links));
@@ -28,6 +30,17 @@ async function doc(body: string, links = "", entries: Record<string,string> = {}
 
 it.each([
   ["unplaced run", doc("<w:r><w:t>lost</w:t></w:r>" + text)],
+  ["paragraph in a rowless table", doc("<w:tbl>" + text + "</w:tbl>")],
+  ["paragraph between rows", doc(table(text).replace("</w:tbl>", text + "</w:tbl>"))],
+  ["paragraph outside a cell", doc(table(text).replace("<w:tc>", text + "<w:tc>"))],
+  ["run between cell paragraphs", doc(table(text + orphan + text))],
+  ["unplaced symbol in a nested table", doc(table(text + table('<w:r><w:sym w:char="0041"/></w:r>') + text))],
+  ["unplaced run in an active header table", doc(part("header"), header, {
+    "header1.xml": "<w:hdr>" + table(text + orphan) + "</w:hdr>",
+  })],
+  ["unplaced run in a footnote table", doc(p('<w:footnoteReference w:id="9"/>'), "", {
+    "footnotes.xml": '<w:footnotes><w:footnote w:id="9">' + text + table(orphan) + '</w:footnote></w:footnotes>',
+  })],
   ["missing body image", doc(logo)],
   ["missing image file", doc(logo, image)],
   ["empty image", doc(logo, image, { "media/logo.png": "" })],
@@ -51,6 +64,16 @@ it.each([
     await expect(result.then(() => "unexpected success")).rejects.toThrow(/CONTENT_LOSS/);
     expect(readFileSync(outputPath, "utf8")).toBe("original");
   } finally { rmSync(folder, {recursive:true, force:true}); }
+});
+
+it("accepts wrapped table blocks and ignores deleted, empty or hidden table content", async () => {
+  const wrapped = "<w:sdt><w:sdtContent>" + text + "</w:sdtContent></w:sdt>";
+  const hidden = orphan.replace("<w:r>", "<w:r><w:rPr><w:vanish/></w:rPr>");
+  const input = await doc("<w:tbl/>" + table(hidden + wrapped + "<w:del>" + orphan + "</w:del>"));
+  const out = await new CanvasPipeline().convertDocxToHwpx(input);
+  const hw = await (await JSZip.loadAsync(out.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  expect(hw.match(/Visible/g)).toHaveLength(2);
+  expect(hw).not.toContain("Unplaced");
 });
 
 it("keeps recoverable in-memory diagnostics without disclosing an external target", async () => {
@@ -80,17 +103,21 @@ it("checks actual page selection before reporting a damaged even header", async 
   const two = await doc(p('<w:br w:type="page"/>') + text + part("header","even"), header, entries);
   await expect(parser.parse(two, {requireResolvedParts:true})).rejects.toThrow(/CONTENT_LOSS/);
 });
-it("returns failure for a real CLI batch with a broken picture and converts its healthy neighbor", async () => {
+it("returns failure for a real CLI batch with a broken picture and table, yet converts its healthy neighbor", async () => {
   const folder = mkdtempSync(join(tmpdir(), "word-batch-"));
   try {
     writeFileSync(join(folder, "valid.docx"), await doc(text));
     writeFileSync(join(folder, "invalid.docx"), await doc(logo, external));
+    writeFileSync(join(folder, "table.docx"), await doc(table(text + table(orphan))));
     writeFileSync(join(folder, "invalid.hwpx"), "original");
     const r = spawnSync(process.execPath, [resolve("node_modules/tsx/dist/cli.mjs"), resolve("src/cli.ts"),
-      "--engine", "canvas", "invalid.docx", "valid.docx"], { cwd:folder, encoding:"utf8", timeout:20000 });
+      "--engine", "canvas", "invalid.docx", "table.docx", "valid.docx"], { cwd:folder, encoding:"utf8", timeout:20000 });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("CONTENT_LOSS");
     expect(r.stderr + r.stdout).not.toContain("private-token");
+    expect(r.stderr).toContain("table.docx");
+    expect(r.stderr + r.stdout).not.toContain("Unplaced");
+    expect(() => readFileSync(join(folder, "table.hwpx"))).toThrow(/ENOENT/);
     expect(readFileSync(join(folder, "invalid.hwpx"), "utf8")).toBe("original");
     const good = await JSZip.loadAsync(readFileSync(join(folder, "valid.hwpx")));
     expect(await good.file("Contents/section0.xml")!.async("string")).toContain("Visible");

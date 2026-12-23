@@ -2056,17 +2056,56 @@ interface PageStart {
   first: boolean;
 }
 
-/** Inspect the gaps outside selected top-level paragraphs and tables.
- * A second, valid paragraph must not mask an unplaced run. */
-function hasUnplacedContent(story: ReturnType<typeof readWordStory>) {
-  const visible = (gap: string) => /<w:(?:sym|drawing|pict|footnoteReference|endnoteReference)\b|<m:oMath\b/.test(gap) ||
+function visibleOutsideBlock(gap: string) {
+  return /<w:(?:sym|drawing|pict|footnoteReference|endnoteReference)\b|<m:oMath\b/.test(gap) ||
     Array.from(gap.matchAll(/<w:t\b[^>]*>([^<]+)<\/w:t>/g)).some(([, t]) => unescapeXmlEntities(t).trim());
+}
+
+/** Check the selected story after visibility filtering, before a malformed
+ * grid can be skipped. Content controls and revision wrappers are transparent.
+ * Only a paragraph in a cell can consume runs. Its internal drawings belong
+ * to the paragraph reader, not to the surrounding table. */
+function unplacedTableContent(xml: string) {
+  const path: string[] = [];
+  let paragraphDepth = 0;
+  let start = 0;
+  for (const match of xml.matchAll(/<(\/?)w:(tbl|tr|tc|p)(?:\s[^>]*?)?\/?>/g)) {
+    const [tag, closing, kind] = match;
+    if (paragraphDepth) {
+      if (kind === "p" && !tag.endsWith("/>")) paragraphDepth += closing ? -1 : 1;
+      if (!paragraphDepth) start = match.index + tag.length;
+      continue;
+    }
+    if (visibleOutsideBlock(xml.slice(start, match.index))) return true;
+    start = match.index + tag.length;
+    if (tag.endsWith("/>")) continue;
+    if (closing) {
+      if (path.pop() !== kind) return true;
+      continue;
+    }
+    const parent = path.at(-1);
+    if (kind === "p" && parent === "tc") {
+      paragraphDepth = 1;
+      continue;
+    }
+    if (parent === undefined && kind !== "tbl") return true;
+    if (parent === "tbl" && kind !== "tr") return true;
+    if (parent === "tr" && kind !== "tc") return true;
+    if (parent === "tc" && kind !== "tbl") return true;
+    path.push(kind);
+  }
+  return !!(path.length || paragraphDepth) || visibleOutsideBlock(xml.slice(start));
+}
+
+/** A second, valid paragraph must not mask an unplaced run. */
+function hasUnplacedContent(story: ReturnType<typeof readWordStory>) {
   let start = 0;
   for (const block of story.blocks) {
-    if (visible(story.visible.slice(start, block.start))) return true;
+    if (visibleOutsideBlock(story.visible.slice(start, block.start))) return true;
+    if (block.kind === "tbl" && unplacedTableContent(block.xml)) return true;
     start = block.start + block.xml.length;
   }
-  return visible(story.visible.slice(start));
+  return visibleOutsideBlock(story.visible.slice(start));
 }
 
 export class DocxCanvasParser {
@@ -2288,7 +2327,7 @@ export class DocxCanvasParser {
           part => partTypes.get("/" + part) ?? extensionTypes.get(part.split(".").at(-1)!.toLowerCase()));
         story.blocks = outerWordElements(story.visible, /<\/?w:(p|tbl|sectPr)(?:\s[^>]*?)?\/?>/g);
       }
-      if (hasUnplacedContent(story)) throw new Error("[CONTENT_LOSS] Unplaced visible content outside a Word paragraph or table.");
+      if (hasUnplacedContent(story)) throw new Error("[CONTENT_LOSS] Word content cannot be placed in its paragraph or table structure.");
       return story;
     };
     const body = await readStoryPart(bodyContent, "word/document.xml");
