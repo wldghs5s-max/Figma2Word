@@ -11,6 +11,7 @@ import {
   CanvasDocument,
   CanvasPage,
   CanvasWordParagraph,
+  CanvasWordTableBlock,
   CanvasElement,
   CanvasElementType,
   CanvasTextRun,
@@ -335,13 +336,13 @@ function supportsBodyFlow(
 
 /** Every imported fragment must belong to the same editable paragraph. */
 function bodyParagraph(
-  xml: string, parts: CanvasElement[], style: PartialParagraphStyle, width: number
+  xml: string, parts: CanvasElement[], style: PartialParagraphStyle, width: number, withTable = false
 ): CanvasWordParagraph | undefined {
   const first = parts[0];
   const text = parts.find(e => e.type === "text");
   const { lineHeightRule, spaceBeforePt = 0, spaceAfterPt = 0, keepNext, keepLines, widowControl, wordWrap } = style;
   if (!text || style.contextualSpacing || style.pageBreakBefore || spaceBeforePt < 0 || spaceAfterPt < 0 ||
-      (lineHeightRule !== "exact" && !text.autoLineSpacingPct)) return;
+      (lineHeightRule !== "exact" && !text.autoLineSpacingPct && !(withTable && lineHeightRule === "auto"))) return;
 
   const paragraphId = inlineParagraphId(first);
   if (paragraphId ? parts.some(e => inlineParagraphId(e) !== paragraphId) : parts.length !== 1) return;
@@ -2355,8 +2356,15 @@ export class DocxCanvasParser {
       return wordColumns(s.properties, s.size.width - s.margin.left - s.margin.right, mixedFlow, warnings);
     });
     const bodyFlow: CanvasWordParagraph[] = [];
+    const bodyTables: CanvasWordTableBlock[] = [];
+    // Word auto-sized parent grids are resolved against their children.
+    // Preserve that behavior with surrounding paragraphs when every block
+    // can be accounted for. Positioned and fragmented grids stay on canvas.
+    const mixedTables = bodyBlocks.some(b => b.kind === "tbl" && /<w:tbl\b/.test(b.xml.slice(1))) &&
+      !/<w:(?:tblpPr|tblInd|bidiVisual|drawing|pict)\b/.test(bodyContent);
     const canFlow = !groups.length && sections.length === 1 && columns[0].count === 1 && !runningParts.size && bodyBlocks.length > 1 &&
-      bodyBlocks.every(b => b.kind === "p") && supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin, bodyImages);
+      bodyBlocks.every(b => b.kind === "p" || (mixedTables && b.kind === "tbl")) &&
+      supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin, bodyImages);
     const evenOdd = isWordToggleEnabled(settings, "w:evenAndOddHeaders");
     const stories = new Map<string, ReturnType<typeof readWordStory> & { images: Map<string, string> }>();
     const storyErrors = new Map<string, Error>();
@@ -2580,6 +2588,11 @@ export class DocxCanvasParser {
           }
           const elements = this.tableElements(table, part, bIdx, flowCursorY, nextFlowZ,
             pageStart.number, getActivePageSpec(), relsMap, styleSheet);
+          if (canFlow && !pages.length && elements.length === 1 && elements[0].tableData &&
+              bodyFlow.length + bodyTables.length === bIdx) {
+            bodyTables.push({ index: bIdx, id: elements[0].id, bounds: { ...elements[0].bounds },
+              abovePt: part.above, extentPt: part.extent });
+          }
           currentElements.push(...elements);
           nextFlowZ += elements.length;
           flowCursorY += part.extent;
@@ -2852,9 +2865,9 @@ export class DocxCanvasParser {
         }
       }
 
-      if (canFlow && !pages.length && bodyFlow.length === bIdx && pSegments.length === 1 && !listLabel) {
+      if (canFlow && !pages.length && bodyFlow.length + bodyTables.length === bIdx && pSegments.length === 1 && !listLabel) {
         const width = section.size.width - section.margin.left - section.margin.right;
-        const paragraph = bodyParagraph(rawParagraph, currentElements.slice(start), paragraphStyle, width);
+        const paragraph = bodyParagraph(rawParagraph, currentElements.slice(start), paragraphStyle, width, mixedTables);
         if (paragraph) bodyFlow.push(paragraph);
       }
 
@@ -2943,10 +2956,12 @@ export class DocxCanvasParser {
     }
     // Reflow a measured, variable-height story with following body text.
     // Standalone labels and pages made solely of picture rows keep their positions.
-    if (canFlow && pages.length === 1 && bodyFlow.length === bodyBlocks.length &&
-        firstPage.elements.some(e => e.autoLineSpacingPct) &&
-        firstPage.elements.some(e => !e.inlineRow && e.id !== bodyFlow[0].id)) {
+    if (canFlow && pages.length === 1 && bodyFlow.length && bodyFlow.length + bodyTables.length === bodyBlocks.length &&
+        (bodyTables.length ? firstPage.elements.length === bodyBlocks.length :
+          firstPage.elements.some(e => e.autoLineSpacingPct) &&
+          firstPage.elements.some(e => !e.inlineRow && e.id !== bodyFlow[0].id))) {
       firstPage.wordBody = {
+        ...(bodyTables.length && { tables: bodyTables }),
         marginsPt: section.margin, paragraphs: bodyFlow, compatibilityMode: wordCompatibilityMode(settings),
       };
     }

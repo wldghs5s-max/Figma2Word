@@ -543,13 +543,23 @@ export interface CanvasWordParagraph {
   wordWrap?: boolean;
 }
 
+export interface CanvasWordTableBlock {
+  index: number;
+  id: string;
+  bounds: CanvasBounds;
+  abovePt: number;
+  extentPt: number;
+}
+
 export interface CanvasPage {
   /** A stand-alone Word table containing child grids can remain a native body. */
   wordTableBody?: { id: string; bounds: CanvasBounds; marginsPt: CanvasDocument["marginsPt"]; compatibilityMode?: number };
-  /** Native reflow is safe only when these paragraphs account for the whole page. */
+  /** Native reflow is safe only when the recorded blocks account for the whole page. */
   wordBody?: {
     marginsPt: CanvasDocument["marginsPt"];
     paragraphs: CanvasWordParagraph[];
+    /** Positions in the complete block sequence, including the table blocks themselves. */
+    tables?: CanvasWordTableBlock[];
     /** Word's punctuation wrapping defaults depend on the source layout mode. */
     compatibilityMode?: number;
   };

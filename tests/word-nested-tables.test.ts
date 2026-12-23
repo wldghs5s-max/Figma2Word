@@ -50,12 +50,15 @@ it("retains native child grids and spans inside a single outer cell in both HWPX
   expect(xml).not.toContain("<w:txbxContent>");
   expect(xml).not.toContain('w:type="fixed"');
 });
-it("preserves the nested native grid in a positioned cell on mixed pages", async () => {
+it("preserves the nested native grid in a positioned cell when the following paragraph is moved", async () => {
   const source = await render(wrap(inner) + p("Outside"));
+  const moved = source.doc.pages[0].elements[1];
+  moved.bounds.y += 18;
   const docx = await new DocxCanvasRenderer().renderToBuffer(source.doc);
   const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
   expect(xml).toMatch(/<w:txbxContent>[\s\S]*?<w:tbl>/);
   const path = await render(docx);
+  expect(path.doc.pages[0].elements.find(e => e.textRuns?.some(r => r.text === "Outside"))?.bounds.y).toBeCloseTo(moved.bounds.y);
   expect(path.inner?.cells[1][0].rowSpan).toBe(2);
   expect(path.texts).toEqual([...source.texts]);
 });
@@ -106,4 +109,33 @@ it("does not lose a nested grid when the table is moved after import", async () 
 
 it("rejects an empty nested table without silently removing neighboring content", async () => {
   await expect(render(wrap("<w:tbl/>"))).rejects.toThrow(/CONTENT_LOSS/);
+});
+
+it.each(["before", "after", "both", "two"])("keeps the complete nested table as editable Word blocks with text %s", async placement => {
+  const caption = p("Report").replace("<w:p>", '<w:p><w:pPr><w:keepNext/><w:spacing w:after="120"/></w:pPr>');
+  const summary = p("Summary").replace("<w:p>", '<w:p><w:pPr><w:spacing w:before="60"/></w:pPr>');
+  const body = (placement !== "after" ? caption : "") + wrap(inner) + (placement !== "before" ? summary : "") +
+    (placement === "two" ? wrap(inner) : "");
+  let bytes = await new JSZip().file("word/document.xml", "<w:document><w:body>" + body +
+    "</w:body></w:document>").generateAsync({type:"nodebuffer"});
+  for (let pass = 0; pass < 2; pass++) {
+    const { canvasDocument, hwpxBuffer } = await pipeline.convertDocxToHwpx(bytes);
+    bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+    const xml = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+    expect(xml.match(/<w:tbl>/g)).toHaveLength(placement === "two" ? 4 : 2);
+    expect(xml).not.toContain("<w:txbxContent>");
+    if (placement !== "after") {
+      expect(xml.indexOf("Report")).toBeLessThan(xml.indexOf("<w:tbl>"));
+      expect(xml).toContain('w:after="120"');
+    }
+    if (placement !== "before") {
+      expect(xml.indexOf("Summary")).toBeGreaterThan(xml.indexOf("</w:tbl>"));
+      expect(xml).toContain('w:before="60"');
+    }
+    const hw = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    expect(hw.match(/<hp:tbl\b/g)).toHaveLength(placement === "two" ? 4 : 2);
+    const getTexts = (s: string) => [...s.matchAll(/<(?:w|hp):t\b[^>]*>([^<]*)<\/(?:w|hp):t>/g)].map(m => m[1]).join("");
+    expect(getTexts(xml)).toEqual(getTexts(body));
+    expect(getTexts(hw)).toEqual(getTexts(body));
+  }
 });

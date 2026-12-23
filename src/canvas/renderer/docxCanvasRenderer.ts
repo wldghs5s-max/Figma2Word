@@ -236,6 +236,17 @@ function wordRunXml(
 /** Let Word move following paragraphs on edit. Fall back as a unit if
  * the canvas no longer matches the measured body (e.g. an added shape). */
 function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
+  // A failed attempt must not consume ids from the absolute-positioned export.
+  let drawingId = 0;
+  const nextDrawingId = () => ++drawingId;
+  const cellParagraph = (runs: CanvasTextRun[], layout?: CanvasCellParagraph): string => {
+    if (layout?.nestedTable) return wordNestedTable(layout.nestedTable, cellParagraph);
+    const align = layout?.align === "justify" ? "both" : layout?.align ?? "left";
+    return "<w:p><w:pPr>" + (layout?.breakHangulWords ? '<w:wordWrap w:val="0"/>' : "") +
+      (layout ? cellSpacingXml(layout) : "") + paragraphIndentXml(layout?.paragraphIndent, runs) +
+      '<w:jc w:val="' + align + '"/>' + paragraphMarkXml(runs, layout) + "</w:pPr>" +
+      runs.map(run => wordRunXml(run, images, nextDrawingId, true)).join("") + "</w:p>";
+  };
   const standalone = page.wordTableBody;
   if (standalone && !page.backgroundColor && page.elements.length === 1) {
     const e = page.elements[0];
@@ -245,17 +256,8 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
         Math.abs(e.bounds.height - standalone.bounds.height) < 0.01 && Object.values(m).every(v => v >= 0) &&
         Math.abs(e.tableData.colWidthsPt.reduce((a, b) => a + b, 0) - e.bounds.width) < 0.01 &&
         e.bounds.y + e.bounds.height <= page.bounds.height - m.bottom + 0.01) {
-      let drawingId = 0;
-      const paragraph = (runs: CanvasTextRun[], layout?: CanvasCellParagraph): string => {
-        if (layout?.nestedTable) return wordNestedTable(layout.nestedTable, paragraph);
-        const align = layout?.align === "justify" ? "both" : layout?.align ?? "left";
-        return "<w:p><w:pPr>" + (layout?.breakHangulWords ? '<w:wordWrap w:val="0"/>' : "") +
-          (layout ? cellSpacingXml(layout) : "") + paragraphIndentXml(layout?.paragraphIndent, runs) +
-          '<w:jc w:val="' + align + '"/>' + paragraphMarkXml(runs, layout) + "</w:pPr>" +
-          runs.map(run => wordRunXml(run, images, () => ++drawingId, true)).join("") + "</w:p>";
-      };
       return {
-        content: wordNestedTable(e.tableData, paragraph),
+        content: wordNestedTable(e.tableData, cellParagraph),
         compatibilityMode: standalone.compatibilityMode,
         margins: `w:top="${ptToTwip(m.top)}" w:right="${ptToTwip(m.right)}" w:bottom="${ptToTwip(m.bottom)}" w:left="${ptToTwip(m.left)}"`,
       };
@@ -263,27 +265,42 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
   }
   const body = page.wordBody;
   if (!body || page.backgroundColor) return;
-  // A failed attempt must not consume ids from the absolute-positioned export.
-  let drawingId = 0;
-  const nextDrawingId = () => ++drawingId;
   // VML imports can carry optional style keys with undefined values.
-  if (page.elements.some(e => e.rotation || e.innerPaddingPt || Object.values(e.style).some(v => v !== undefined) ||
+  if (page.elements.some(e => e.rotation || e.innerPaddingPt || (e.type !== "table" && Object.values(e.style).some(v => v !== undefined)) ||
       (e.verticalAlign && e.verticalAlign !== "top") ||
       (e.type === "image" && (!e.imageRef || !images.has(e.imageRef))))) return;
   const elements = [...inlineParagraphs(page.elements)];
-  if (elements.length !== body.paragraphs.length) return;
+  const tables = body.tables ?? [];
+  if (elements.length !== body.paragraphs.length + tables.length) return;
   const m = body.marginsPt;
   const width = page.bounds.width - m.left - m.right;
   let y = m.top;
   const content: string[] = [];
   const toggle = (name: string, value?: boolean) => value === undefined ? "" : `<w:${name} w:val="${value ? 1 : 0}"/>`;
-  for (const [i, p] of body.paragraphs.entries()) {
-    const e = elements[i];
+  let tableIndex = 0, paragraphIndex = 0, after = 0;
+  for (const [i, e] of elements.entries()) {
+    const table = tables[tableIndex];
+    if (table?.index === i) {
+      y += after;
+      if (e.id !== table.id || e.type !== "table" || !e.tableData || e.wordStory ||
+          Math.abs(e.bounds.x - m.left) > 0.01 || Math.abs(e.bounds.y - y - table.abovePt) > 0.01 ||
+          Math.abs(e.bounds.x - table.bounds.x) > 0.01 || Math.abs(e.bounds.y - table.bounds.y) > 0.01 ||
+          Math.abs(e.bounds.height - table.bounds.height) > 0.01 || Math.abs(e.bounds.width - table.bounds.width) > 0.01 ||
+          Math.abs(e.tableData.colWidthsPt.reduce((a, b) => a + b, 0) - e.bounds.width) > 0.01) return;
+      content.push(wordNestedTable(e.tableData, cellParagraph));
+      y += table.extentPt;
+      tableIndex++;
+      after = 0;
+      continue;
+    }
+    const p = body.paragraphs[paragraphIndex++];
+    if (!p) return;
     const runs = e.textRuns;
     if (e.type !== "text" || (inlineParagraphId(e) ?? e.id) !== p.id || !runs?.length ||
         (e.paragraphIndent?.firstLinePt ?? 0) !== p.indent.firstLinePt ||
         runs.some(r => r.inlinePicture && !images.has(r.inlinePicture.imageRef))) return;
-    y += Math.max(p.spaceBeforePt, body.paragraphs[i - 1]?.spaceAfterPt ?? 0);
+    y += Math.max(p.spaceBeforePt, after);
+    after = p.spaceAfterPt;
     if (Math.abs(e.bounds.y - y) > 0.01 || Math.abs(e.bounds.x - m.left - p.indent.leftPt) > 0.01 ||
         Math.abs(e.bounds.width - width + p.indent.leftPt + p.indent.rightPt) > 0.01) return;
     y += e.bounds.height;
