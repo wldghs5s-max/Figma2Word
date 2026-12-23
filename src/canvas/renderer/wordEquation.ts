@@ -8,6 +8,20 @@ export function wordEquation(atoms: CanvasMathAtom[], escape: (s: string) => str
     switch (a.kind) {
       case "text": return '<m:r><m:t xml:space="preserve">' + escape(a.value) + '</m:t></m:r>';
       case "fraction": return "<m:f>" + group("num", a.numerator) + group("den", a.denominator) + "</m:f>";
+      case "matrix": {
+        const groups = a.columns ?? [{ count: a.rows[0].length, align: "center" }];
+        const columns = "<m:mPr><m:mcs>" + groups.map(g => '<m:mc><m:mcPr><m:count m:val="' + g.count +
+          '"/><m:mcJc m:val="' + escape(g.align) + '"/></m:mcPr></m:mc>').join("") + "</m:mcs></m:mPr>";
+        return "<m:m>" + columns + a.rows.map(row =>
+          "<m:mr>" + row.map(cell => group("e", cell)).join("") + "</m:mr>").join("") + "</m:m>";
+      }
+      case "function": return "<m:func>" + group("fName", a.name) + group("e", a.argument) + "</m:func>";
+      case "nary":
+        return '<m:nary><m:naryPr><m:chr m:val="' + escape(a.operator) + '"/>' +
+          (a.placement ? '<m:limLoc m:val="' + escape(a.placement) + '"/>' : "") +
+          (a.lower ? "" : '<m:subHide m:val="1"/>') + (a.upper ? "" : '<m:supHide m:val="1"/>') +
+          "</m:naryPr>" + group("sub", a.lower ?? []) + group("sup", a.upper ?? []) +
+          group("e", a.body) + "</m:nary>";
       case "radical": return "<m:rad>" + (a.degree ? "" : '<m:radPr><m:degHide m:val="1"/></m:radPr>') +
         group("deg", a.degree ?? []) + group("e", a.body) + "</m:rad>";
       case "scripts": {

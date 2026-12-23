@@ -221,6 +221,11 @@ export interface CanvasTabFormat {
 export type CanvasMathAtom =
   | { kind: "text"; value: string }
   | { kind: "fraction"; numerator: CanvasMathAtom[]; denominator: CanvasMathAtom[] }
+  | { kind: "matrix"; rows: CanvasMathAtom[][][];
+      columns?: { count: number; align: "left" | "center" | "right" }[] }
+  | { kind: "function"; name: CanvasMathAtom[]; argument: CanvasMathAtom[] }
+  | { kind: "nary"; operator: string; placement?: "subSup" | "undOvr";
+      lower?: CanvasMathAtom[]; upper?: CanvasMathAtom[]; body: CanvasMathAtom[] }
   | { kind: "radical"; degree?: CanvasMathAtom[]; body: CanvasMathAtom[] }
   | { kind: "scripts"; base: CanvasMathAtom[]; sub?: CanvasMathAtom[]; sup?: CanvasMathAtom[] }
   | { kind: "delimiter"; open: string; close: string; separator: string; items: CanvasMathAtom[][] };

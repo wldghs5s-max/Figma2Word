@@ -45,6 +45,13 @@ function property(node: Node, name: string) {
   return tag ? parseXmlAttributes(tag)["m:val"] ?? "" : undefined;
 }
 
+function hidden(node: Node, key: string): boolean {
+  const value = property(node, key);
+  if (value === undefined || /^(0|off|false)$/i.test(value)) return false;
+  if (/^(1|on|true|)$/i.test(value)) return true;
+  return invalid("invalid visibility property.");
+}
+
 function operands(node: Node, names: string[]): CanvasMathAtom[][] {
   const args = node.children.filter(child => child.name !== node.name + "Pr");
   if (args.length !== names.length || args.some((child, i) => child.name !== "m:" + names[i])) {
@@ -74,10 +81,43 @@ function sequence(node: Node): CanvasMathAtom[] {
         const args = operands(child, ["e", ...(hasSub ? ["sub"] : []), ...(hasSup ? ["sup"] : [])]);
         return [{ kind: "scripts", base: args[0], sub: hasSub ? args[1] : undefined, sup: hasSup ? args.at(-1) : undefined }];
       }
+      case "m:m": {
+        const rows = child.children.filter(c => c.name !== "m:mPr");
+        const columns = rows[0]?.children.length;
+        if (!columns || rows.some(r => r.name !== "m:mr" || r.children.length !== columns)) {
+          invalid("empty or uneven matrix.");
+        }
+        const names = Array<string>(columns).fill("e");
+        const spec = child.children.find(c => c.name === "m:mPr")?.children.find(c => c.name === "m:mcs");
+        const groups = spec?.children.map(c => {
+          const count = Number(property(c, "count") ?? "1");
+          const align = property(c, "mcJc") ?? "center";
+          if (c.name !== "m:mc" || !Number.isSafeInteger(count) || count < 1 ||
+              (align !== "left" && align !== "center" && align !== "right")) invalid("invalid matrix columns.");
+          return { count, align } as const;
+        });
+        if (groups && groups.reduce((n,g) => n + g.count, 0) !== columns) invalid("inconsistent matrix columns.");
+        return [{ kind: "matrix", rows: rows.map(r => operands(r, names)), columns: groups }];
+      }
+      case "m:func": {
+        const [name, argument] = operands(child, ["fName", "e"]);
+        if (!name.length) invalid("missing function name.");
+        return [{ kind: "function", name, argument }];
+      }
+      case "m:nary": {
+        const operator = property(child, "chr") ?? "∫";
+        const value = property(child, "limLoc");
+        if (Array.from(operator).length !== 1 || !operator.trim()) invalid("invalid operator.");
+        const placement = value === "subSup" || value === "undOvr" ? value :
+          value === undefined ? undefined : invalid("invalid limit placement.");
+        const [lower, upper, body] = operands(child, ["sub", "sup", "e"]);
+        return [{ kind: "nary", operator, placement, body,
+          lower: hidden(child, "subHide") ? undefined : lower,
+          upper: hidden(child, "supHide") ? undefined : upper }];
+      }
       case "m:rad": {
         const [degree, body] = operands(child, ["deg", "e"]);
-        const hidden = property(child, "degHide");
-        const show = degree.length && (hidden === undefined || /^(0|off|false)$/i.test(hidden));
+        const show = degree.length && !hidden(child, "degHide");
         return [{ kind: "radical", degree: show ? degree : undefined, body }];
       }
       case "m:d": {

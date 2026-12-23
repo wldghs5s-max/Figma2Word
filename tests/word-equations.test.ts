@@ -87,3 +87,58 @@ it("does not recover hidden math runs or lose following text", async () => {
 it("rejects a truncated formula even if ordinary text would pass the empty document guard", async () => {
   await expect(convert(await source("<w:p>" + label("Before") + "<m:oMath>" + atom("x") + "</w:p>"))).rejects.toThrow(/CONTENT_LOSS/);
 });
+
+const group = (key: string, value: string) => "<m:" + key + ">" + value + "</m:" + key + ">";
+const operator = (properties: string, body: string) => group("nary", group("naryPr",properties) +
+  group("sub",atom("i=1")) + group("sup",atom("n")) + group("e", body));
+const matrixRow = (...cells: string[]) => group("mr", cells.map(cell => group("e",cell)).join(""));
+
+it("preserves the operator, limit placement and structured operands on successive imports", async () => {
+  const sum = operator('<m:chr m:val="∑"/><m:limLoc m:val="undOvr"/>', power);
+  const fn = group("func",group("fName",atom("sin")) + group("e",atom("x")));
+  const a = await convert(await source("<w:p>" + label("Before") + eq(sum + atom("+") + fn) + label("After") + "</w:p>"));
+  for (const r of [a, await convert(a.out)]) {
+    expect(r.text).toBe("Before∑_(i=1)^(n)(x^(2))+sin(x)After");
+    expect(r.word).toContain('<m:chr m:val="∑"/>');
+    expect(r.word).toContain('<m:limLoc m:val="undOvr"/>');
+    expect(r.word).toMatch(/<m:nary>.*<m:sSup>.*<\/m:nary>.*<m:func>.*<m:fName>/s);
+  }
+});
+it("keeps an integral's implicit operator and excludes hidden limits from either export", async () => {
+  const integral = operator('<m:limLoc m:val="subSup"/><m:subHide/><m:supHide m:val="1"/>', atom("x dx"));
+  const a = await convert(await source("<w:p>" + eq(integral) + "</w:p>"));
+  for (const r of [a, await convert(a.out)]) {
+    expect(r.text).toBe("∫(x dx)");
+    expect(r.word).not.toContain("i=1");
+    expect(r.word).not.toContain(">n<");
+    expect(r.word).toContain('<m:subHide m:val="1"/>');
+  }
+});
+it("retains matrix row and column boundaries, empty slots and stacked height", async () => {
+  const m = group("m",matrixRow(atom("1"),"") + matrixRow(atom("3"),power));
+  const a = await convert(await source("<w:p>" + eq(m) + "</w:p><w:p>" + label("Next") + "</w:p>"));
+  for (const r of [a, await convert(a.out)]) {
+    expect(r.text).toBe("[[1, ], [3, x^(2)]]Next");
+    expect(r.word.match(/<m:mr>/g)).toHaveLength(2);
+    expect(r.word.match(/<m:e>/g)).toHaveLength(5);
+    expect(r.word).toContain('<m:count m:val="2"/>');
+    const [first,next] = r.doc.pages[0].elements;
+    expect(next.bounds.y-first.bounds.y).toBeGreaterThanOrEqual(24);
+  }
+});
+it.each([group("m",matrixRow(atom("a")) + matrixRow(atom("b"),atom("c"))), group("m",""),
+  group("nary",group("e",atom("x"))), operator('<m:chr m:val=""/>', atom("x")),
+  operator('<m:limLoc m:val="unknown"/>', atom("x")), group("func",group("e",atom("x"))),
+  group("m",group("mr", atom("x"))),
+])("refuses to guess at an incomplete function, operator or matrix", async expression => {
+  await expect(convert(await source("<w:p>" + eq(expression) + "</w:p>"))).rejects.toThrow(/CONTENT_LOSS/);
+});
+
+it("keeps distinct matrix column alignments and rejects inconsistent declared column counts", async () => {
+  const column = (align: string) => group("mc", group("mcPr", '<m:count m:val="1"/><m:mcJc m:val="' + align + '"/>'));
+  const cols = group("mPr", group("mcs", column("left") + column("right")));
+  const make = (cells: string) => source("<w:p>" + eq(group("m", cols + cells)) + "</w:p>");
+  const a = await convert(await make(matrixRow(atom("a"), atom("b"))));
+  expect((await convert(a.out)).word).toMatch(/<m:mcJc m:val="left".+<m:mcJc m:val="right"/s);
+  await expect(convert(await make(matrixRow(atom("c"))))).rejects.toThrow(/CONTENT_LOSS/);
+});
