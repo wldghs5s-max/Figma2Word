@@ -139,3 +139,40 @@ it.each(["before", "after", "both", "two"])("keeps the complete nested table as 
     expect(getTexts(hw)).toEqual(getTexts(body));
   }
 });
+
+it("fits an auto grid around its nested content in HWPX without changing Word's editable source tracks", async () => {
+  const a = await render(wrap(inner));
+  const via = await render(await new DocxCanvasRenderer().renderToBuffer(a.doc));
+  for (const result of [a, via]) {
+    const widths = [...result.section.matchAll(/<hp:tbl\b[^>]*>\s*<hp:sz width="(\d+)"/g)].map(m => +m[1] / 100);
+    const cells = [...result.section.matchAll(/<hp:cellSz width="(\d+)"/g)].map(m => +m[1] / 100);
+    expect(widths).toHaveLength(2);
+    expect(widths[0]).toBeLessThan(180);
+    expect(cells[0]).toBeCloseTo(widths[1] + 10.8, 1);
+    expect(cells[0] + cells.at(-1)!).toBeCloseTo(widths[0]);
+    expect(cells[1]).toEqual(widths[1]);
+    expect(cells[2] + cells[3]).toBeCloseTo(widths[1]);
+    expect(result.outer.colWidthsPt).toEqual([300,70]);
+    expect(result.inner?.colWidthsPt).toEqual([120,140]);
+  }
+});
+
+it("uses the original allocation for explicit widths and for labels that cannot safely fit", async () => {
+  const fixed = '<w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr>';
+  for (const source of [wrap(inner).replace("<w:tblGrid>", fixed + "<w:tblGrid>"),
+    wrap(inner.replace("<w:tblGrid>", fixed + "<w:tblGrid>")), wrap(inner.replace("Last", "W".repeat(45)))]) {
+    const result = await render(source);
+    const widths = [...result.section.matchAll(/<hp:tbl\b[^>]*>\s*<hp:sz width="(\d+)"/g)].map(m => +m[1] / 100);
+    expect(widths).toEqual([370,260]);
+  }
+});
+
+it("reserves the wide Latin glyph advances in nested cells even with a substituted face", async () => {
+  const a = await render(wrap(inner.replace("Left", "WWWWWW").replace("Value", "MMMMM")));
+  const cells = [...a.section.matchAll(/<hp:cellSz width="(\d+)"/g)].map(m => +m[1] / 100);
+  expect(cells[2]).toBeGreaterThanOrEqual(67.5);
+  expect(cells[3]).toBeGreaterThanOrEqual(52.4);
+  expect(cells[0]).toBeLessThan(160);
+  expect(a.texts).toContain("WWWWWW");
+  expect(a.texts).toContain("MMMMM");
+});

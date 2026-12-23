@@ -1,5 +1,6 @@
 import JSZip from "jszip";
 import { writeXmlPart } from "./xmlPart.js";
+import { nestedAutoWidths } from "./wordAutoGrid.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
@@ -1264,6 +1265,7 @@ ${paraPrEntries}
           w: wHwpu,
           h: hHwpu,
           tableData: elem.tableData,
+          autoWidths: nestedAutoWidths(elem.tableData, wHwpu),
           renderPicture,
           nextId,
           characters,
@@ -2115,6 +2117,7 @@ ${paraPrEntries}
     w: number;
     h: number;
     tableData: CanvasTableData;
+    autoWidths?: Map<CanvasTableData, number[]>;
     renderPicture: (picture: NonNullable<CanvasTextRun["inlinePicture"]>) => string;
     nextId: () => number;
     characters: CharacterStyles;
@@ -2126,22 +2129,16 @@ ${paraPrEntries}
     const colCount = td.colCount || (td.cells[0]?.length ?? 0);
 
     // Compute column widths in HWP units
-    const colWidthsHwpu: number[] = [];
-    if (td.colWidthsPt && td.colWidthsPt.length === colCount) {
-      for (const cw of td.colWidthsPt) {
-        colWidthsHwpu.push(ptToHwpu(cw));
-      }
-    } else {
-      const avgW = Math.round(p.w / Math.max(1, colCount));
-      for (let c = 0; c < colCount; c++) {
-        colWidthsHwpu.push(avgW);
-      }
-    }
+    const fitted = p.autoWidths?.get(td);
+    const colWidthsHwpu = fitted?.slice() ?? (td.colWidthsPt?.length === colCount
+      ? td.colWidthsPt.map(ptToHwpu)
+      : new Array<number>(colCount).fill(Math.round(p.w / Math.max(1, colCount))));
 
     // Adjust last column so sum matches exact table width
     const sumW = colWidthsHwpu.reduce((a, b) => a + b, 0);
-    if (sumW !== p.w && colWidthsHwpu.length > 0) {
-      colWidthsHwpu[colWidthsHwpu.length - 1] += (p.w - sumW);
+    const tableWidth = fitted ? sumW : p.w;
+    if (sumW !== tableWidth && colWidthsHwpu.length > 0) {
+      colWidthsHwpu[colWidthsHwpu.length - 1] += tableWidth - sumW;
     }
 
     // Compute row heights in HWP units
@@ -2320,7 +2317,7 @@ ${trCells.join("\n")}
     }
 
     return `<hp:tbl id="${p.id}" instid="${p.id}" zOrder="${p.zOrder}" numberingType="NONE" textWrap="IN_FRONT_OF_TEXT" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="${td.headerRowCount === 0 ? "0" : "1"}" rowCnt="${rowCount}" colCnt="${colCount}" cellSpacing="0" borderFillIDRef="${tableBorderFillId}">
-  <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
+  <hp:sz width="${tableWidth}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
   <hp:pos ${p.nested ? 'treatAsChar="1" affectLSpacing="1" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA"' : 'treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER"'} vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>
   <hp:inMargin left="0" right="0" top="0" bottom="0"/>
