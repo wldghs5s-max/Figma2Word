@@ -1,0 +1,109 @@
+import { expect, it } from "vitest";
+import JSZip from "jszip";
+import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
+import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
+
+const p = (t: string) => "<w:p><w:r><w:t>" + t + "</w:t></w:r></w:p>";
+const cell = (body: string, pr = "") => "<w:tc><w:tcPr>" + pr + "</w:tcPr>" + body + "</w:tc>";
+const row = (...cells: string[]) => "<w:tr>" + cells.join("") + "</w:tr>";
+const table = (body: string, widths: number[]) => "<w:tbl><w:tblGrid>" + widths.map(w => '<w:gridCol w:w="' + w + '"/>').join("") + "</w:tblGrid>" + body + "</w:tbl>";
+const wrap = (inside: string) => table(row(cell(p("Before") + inside + p("After")),cell(p("Right"))),[6000,1400]);
+const pipeline = new CanvasPipeline();
+async function render(source: string | Buffer) {
+  const buffer = typeof source === "string" ? await new JSZip().file("word/document.xml",
+    "<w:document><w:body>" + source + "</w:body></w:document>").generateAsync({type:"nodebuffer"}) : source;
+  const r = await pipeline.convertDocxToHwpx(buffer);
+  const section = await (await JSZip.loadAsync(r.hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+  const header = await (await JSZip.loadAsync(r.hwpxBuffer!)).file("Contents/header.xml")!.async("string");
+  const texts = [...section.matchAll(/<hp:t(?: [^>]*)?>([^<]+)<\/hp:t>/g)].map(m => m[1]);
+  const outer = r.canvasDocument.pages[0].elements[0].tableData!;
+  const inner = outer.cells[0][0].paragraphLayouts?.[1].nestedTable;
+  return { doc: r.canvasDocument, section, header, texts, outer, inner };
+}
+
+const inner = table(
+  row(cell(p("Heading"),'<w:gridSpan w:val="2"/><w:shd w:fill="88AABB"/>')) +
+  row(cell(p("Left"),'<w:vMerge w:val="restart"/>'),cell(p("Value"))) +
+  row(cell("<w:p/>","<w:vMerge/>"),cell(p("Last"))),[2400,2800]);
+
+it("retains native child grids and spans inside a single outer cell in both HWPX paths", async () => {
+  const direct = await render(wrap(inner));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(direct.doc);
+  const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  for (const { outer, inner: grid, section, texts, header } of [direct, await render(docx)]) {
+    expect(outer.colCount).toBe(2);
+    expect(grid?.colWidthsPt).toEqual([120,140]);
+    expect(grid?.cells[0][0]).toMatchObject({colSpan:2,backgroundColor:"#88AABB"});
+    expect(grid?.cells[1][0].rowSpan).toBe(2);
+    expect(texts).toEqual(["Before","Heading","Left","Value","Last","After","Right"]);
+    expect(section.match(/<hp:tbl\b/g)).toHaveLength(2);
+    expect(section).toMatch(/<hp:tc\b[^>]*>[\s\S]+?<hp:subList\b[\s\S]*?<hp:run\b[^>]*>\s*<hp:tbl\b/);
+    expect(section).toContain('treatAsChar="1"');
+    const paragraphId = section.match(/<hp:subList\b[\s\S]*?<hp:p [^>]*paraPrIDRef="(\d+)"[^>]*><hp:run [^>]*><hp:tbl\b/)?.[1];
+    expect(paragraphId).toBeDefined();
+    const style = header.split('<hh:paraPr id="' + paragraphId + '"')[1]?.split('</hh:paraPr>')[0];
+    expect(style).toContain('<hh:lineSpacing type="PERCENT" value="100"');
+    const ids = [...section.matchAll(/<hp:(?:tc|tbl)\b[^>]*?\bid="(\d+)"/g)].map(m => m[1]);
+    expect(new Set(ids).size).toBe(ids.length);
+  }
+  expect(xml.match(/<w:tbl>/g)).toHaveLength(2);
+  expect(xml).not.toContain("<w:txbxContent>");
+  expect(xml).not.toContain('w:type="fixed"');
+});
+it("preserves the nested native grid in a positioned cell on mixed pages", async () => {
+  const source = await render(wrap(inner) + p("Outside"));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(source.doc);
+  const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  expect(xml).toMatch(/<w:txbxContent>[\s\S]*?<w:tbl>/);
+  const path = await render(docx);
+  expect(path.inner?.cells[1][0].rowSpan).toBe(2);
+  expect(path.texts).toEqual([...source.texts]);
+});
+it("keeps multiple sibling and recursive tables in their original order", async () => {
+  const a = table(row(cell(p("A"))),[1000]);
+  const b = table(row(cell(p("B")+a+p("C"))),[2000]);
+  const result = await render(wrap(a + p("Mid") + b));
+  expect(result.section.match(/<hp:tbl\b/g)).toHaveLength(4);
+  expect(result.texts).toEqual(["Before","A","Mid","B","A","C","After","Right"]);
+});
+
+it("keeps a bordered parent and its nested tables native after repeated imports", async () => {
+  const outlined = wrap(inner).replace("<w:tblGrid>",
+    '<w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4" w:color="006688"/></w:tblBorders></w:tblPr><w:tblGrid>');
+  let result = await render(outlined);
+  const writer = new DocxCanvasRenderer();
+  for (let pass = 0; pass < 3; pass++) {
+    const b = await writer.renderToBuffer(result.doc);
+    const xml = await (await JSZip.loadAsync(b)).file("word/document.xml")!.async("string");
+    expect(xml.match(/<w:tbl>/g)).toHaveLength(2);
+    expect(xml).toContain('w:color="006688"');
+    result = await render(b);
+    expect(result.inner?.cells[1][0].rowSpan).toBe(2);
+    expect(result.texts).toEqual(["Before","Heading","Left","Value","Last","After","Right"]);
+  }
+});
+
+it("keeps source order for a child that is the only nonempty block", async () => {
+  const outer = table(row(cell(inner + "<w:p/>")), [6000]);
+  const direct = await render(outer);
+  const via = await render(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+  for (const result of [direct, via]) {
+    expect(result.section.match(/<hp:tbl\b/g)).toHaveLength(2);
+    expect(result.texts).toEqual(["Heading","Left","Value","Last"]);
+  }
+});
+
+it("does not lose a nested grid when the table is moved after import", async () => {
+  const result = await render(wrap(inner));
+  result.doc.pages[0].elements[0].bounds.y += 16;
+  const b = await new DocxCanvasRenderer().renderToBuffer(result.doc);
+  const xml = await (await JSZip.loadAsync(b)).file("word/document.xml")!.async("string");
+  expect(xml).toContain("<w:txbxContent>");
+  const via = await render(b);
+  expect(via.inner?.colCount).toBe(2);
+  expect(via.doc.pages[0].elements[0].bounds.y).toBeCloseTo(result.doc.pages[0].elements[0].bounds.y);
+});
+
+it("rejects an empty nested table without silently removing neighboring content", async () => {
+  await expect(render(wrap("<w:tbl/>"))).rejects.toThrow(/CONTENT_LOSS/);
+});

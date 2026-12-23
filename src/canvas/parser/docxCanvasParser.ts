@@ -2852,6 +2852,13 @@ export class DocxCanvasParser {
       throw new Error("[CONTENT_LOSS] Visible Word body text produced no Canvas text.");
     }
     const firstPage = pages[0];
+    const only = firstPage.elements[0];
+    if (pages.length === 1 && sections.length === 1 && columns[0].count === 1 && !runningParts.size &&
+        bodyBlocks.length === 1 && bodyBlocks[0].kind === "tbl" && firstPage.elements.length === 1 &&
+        only?.tableData?.cells.some(row => row.some(cell => cell.paragraphLayouts?.some(p => p.nestedTable)))) {
+      firstPage.wordTableBody = { id: only.id, bounds: { ...only.bounds }, marginsPt: section.margin,
+        compatibilityMode: wordCompatibilityMode(settings) };
+    }
     // Reflow a measured, variable-height story with following body text.
     // Standalone labels and pages made solely of picture rows keep their positions.
     if (canFlow && pages.length === 1 && bodyFlow.length === bodyBlocks.length &&
@@ -3172,7 +3179,9 @@ export class DocxCanvasParser {
       else if (anchor === "top") verticalAlign = "top";
     }
 
-    const paragraphs = outerWordElements(shapeXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
+    const nestedCell = tag === "rect" && cellIdPattern.test(elementId) && /<w:tbl\b/.test(shapeXml);
+    const paragraphs = outerWordElements(shapeXml, nestedCell ? /<\/?w:(p|tbl)(?:\s[^>]*?)?\/?>/g :
+      /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
     // Measure the actual Word layout first. Only restore a matching, single
     // Figma paragraph for downstream renderers, never inherited spacing.
     const authored = heightHint && (cellShape || exportedShapeId) && paragraphs.length === 1
@@ -3181,7 +3190,7 @@ export class DocxCanvasParser {
     // Older canvas exports use a single flat label with manual breaks.
     // Preserve those while retaining true cell paragraphs and paragraph marks.
     if (tag === "rect" && cellIdPattern.test(elementId) && paragraphs.length &&
-        (savedCell || (wordCell && cellShape.wrap) || paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
+        (nestedCell || savedCell || (wordCell && cellShape.wrap) || paragraphs.length > 1 || /<wp:inline\b|<w:ind\b/.test(shapeXml) ||
           /<w:rPr\b/.test(paragraphProperties(paragraphs[0])))) {
       const innerWidth = Math.max(1, width - (innerPaddingPt?.left ?? 0) - (innerPaddingPt?.right ?? 0));
       const { content } = this.parseCellParagraphs(paragraphs, innerWidth, styleSheet, relsMap, undefined,
@@ -3943,6 +3952,7 @@ export class DocxCanvasParser {
   private parseCellParagraphs(
     tcParaXmls: string[], innerWidth: number, styleSheet: WordStyleSheet, images: Map<string, string>,
     native?: {
+      depth: number;
       numbering: WordNumbering;
       boxes: CellBoxes;
       inline?: WordCellTextBoxes;
@@ -3957,6 +3967,33 @@ export class DocxCanvasParser {
 
     for (let pIdx = 0; pIdx < tcParaXmls.length; pIdx++) {
       const pXml = tcParaXmls[pIdx];
+      if (/^<w:tbl\b/.test(pXml)) {
+        // Keep the child grid indivisible while fitting its parent's rows.
+        // Use the same numbering context, but measure the child in cell space.
+        const child = this.parseNativeWordTable(pXml, 0, innerWidth, styleSheet,
+          native?.numbering ?? new WordNumbering(""), images, new WordCellTextBoxes({}),
+          undefined, (native?.depth ?? 0) + 1);
+        const fragments = child && [...wordTableFragments(child)];
+        if (fragments?.length !== 1) throw new Error("[CONTENT_LOSS] Nested table cannot be placed as one grid.");
+        const [fragment] = fragments;
+        if (child?.inline || fragment.data.cells.some(row =>
+          row.some(c => c.paragraphLayouts?.some(layout => child?.boxes.has(layout))))) {
+          throw new Error("[CONTENT_LOSS] Nested table contains a floating object or text box that cannot be placed.");
+        }
+        const runs: CanvasTextRun[] = [];
+        for (const row of fragment.data.cells) for (const cell of row) {
+          if (!cell.textRuns.length) continue;
+          if (runs.length) runs.push({ text: "\n" });
+          runs.push(...cell.textRuns);
+        }
+        const heightPt = fragment.extent;
+        if (kept) kept.keepHeightPt = (kept.keepHeightPt ?? kept.heightPt) + heightPt;
+        parts.push({ runs, heightPt, keepLines: true, layout: {
+          nestedTable: fragment.data, align: "left", spaceBeforePt: 0, spaceAfterPt: 0, lineHeightPt: heightPt,
+        } });
+        previous = kept = undefined;
+        continue;
+      }
       const pStyle = this.resolveParagraphStyle(pXml, styleSheet, true, native?.tableTextStyle);
       // Word uses individual character advances in cells without w:kern.
       pStyle.kerningMinPt ??= 0;
@@ -4142,8 +4179,10 @@ export class DocxCanvasParser {
     numbering: WordNumbering,
     images: Map<string, string>,
     inlineBoxes: WordCellTextBoxes,
-    repeatRun?: (run: CanvasTextRun, offset: number) => CanvasTextRun
+    repeatRun?: (run: CanvasTextRun, offset: number) => CanvasTextRun,
+    depth = 0
   ): NativeTable | null {
+    if (depth > 12) throw new Error("[CONTENT_LOSS] Word table nesting exceeds the supported depth.");
     const grid = wordTableGrid(tblXml);
     if (!grid) return null;
     const { tblPrXml, rows, colCount, rawColWidthsPt } = grid;
@@ -4156,6 +4195,9 @@ export class DocxCanvasParser {
     if (colCount * rows.length > 1_000_000) throw new Error("Word table grid exceeds the supported size.");
     const knownWidths = rawColWidthsPt.filter(w => Number.isFinite(w) && w > 0);
     const typicalWidth = knownWidths.length ? knownWidths.reduce((a, b) => a + b, 0) / knownWidths.length : maxWidthPt / colCount;
+    // A child table's tcW cannot turn its parent's auto grid into a fixed grid.
+    const wordAutoWidth = !fixed && !/<w:tblW\b/.test(tblPrXml) &&
+      !rows.some(row => row.cells.some(cell => /<w:tcW\b/.test(cell.tcPr)));
     const widths = (fixed ? fixedGridWidths(grid, maxWidthPt) : undefined) ??
       Array.from({ length: colCount }, (_, c) => rawColWidthsPt[c] > 0 ? rawColWidthsPt[c] : typicalWidth);
     const totalRawW = widths.reduce((a, b) => a + b, 0);
@@ -4246,10 +4288,10 @@ export class DocxCanvasParser {
           { ...inherited, ...wordCellFill(tcPrXml, styleSheet.theme) };
 
         const verticalAlign = wordCellAlign(tcPrXml) ?? styledAlign ?? "top";
-        const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
+        const tcParaXmls = outerWordElements(tcXml, /<\/?w:(p|tbl)(?:\s[^>]*?)?\/?>/g).map(p => p.xml);
         const innerWidth = Math.max(1, spannedW - insets.left - insets.right);
         const { content, height, parts } = this.parseCellParagraphs(tcParaXmls, innerWidth, styleSheet, images, {
-          numbering, boxes, inline, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
+          depth, numbering, boxes, inline, tableTextStyle, repeatRun: r < headerRowCount ? repeatRun : undefined,
         });
         const neededCellH = Math.max(1, height);
         if (!fixedRows.has(r) && !vMergeMatch) rowHeight = Math.max(rowHeight, neededCellH);
@@ -4303,7 +4345,7 @@ export class DocxCanvasParser {
     }
 
     return {
-      x: tableX, width: tableTotalW, boxes, inline,
+      x: tableX, width: tableTotalW, boxes, inline, wordAutoWidth,
       headerRowCount,
       repeatHeader: !dynamicCells.size ? undefined : (count, offset) => {
         const heights = rowHeightsPt.slice(0, count);

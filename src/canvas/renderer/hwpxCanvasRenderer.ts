@@ -2069,6 +2069,7 @@ ${paraPrEntries}
    * Helper: Serializes native KS X 6101 / OWPML <hp:tbl> with rows, cells, margins, spans, and nested paragraphs
    */
   private renderTableXml(p: {
+    nested?: boolean;
     id: number;
     zOrder: number;
     x: number;
@@ -2210,6 +2211,24 @@ ${paraPrEntries}
         let rounding = 0;
         for (const [index, para] of paragraphs.entries()) {
           const layout = cell.paragraphLayouts?.[index];
+          if (layout?.nestedTable) {
+            const tableData = layout.nestedTable;
+            const heights = tableData.rowHeightsPt;
+            if (!heights || heights.length !== tableData.rowCount) {
+              throw new Error("[CONTENT_LOSS] A nested table is missing its measured row heights.");
+            }
+            const nestedXml = this.renderTableXml({
+              ...p, tableData, nested: true, id: p.nextId(), x: 0, y: 0,
+              w: tableData.colWidthsPt.reduce((n, w) => n + ptToHwpu(w), 0),
+              h: heights.reduce((n, h) => n + ptToHwpu(h), 0),
+            });
+            // The inline object's height already includes its rows. Applying
+            // the default 160% line pitch adds 60% of the table below it.
+            const tableParagraph = p.getParaPrId("left", undefined, "auto", 100);
+            parasXml.push(`<hp:p id="${parasXml.length}" paraPrIDRef="${tableParagraph}" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0"><hp:run charPrIDRef="0">${nestedXml}</hp:run></hp:p>`);
+            rounding = 0;
+            continue;
+          }
           const spacing = layout ?? para.find(run => run.lineHeightPt || run.lineHeightRule || run.lineHeightPct);
           const adjusted = cellSpacing(cell, offsets, index);
           const metrics = offsets[index] === undefined ? undefined : layout?.autoLines?.metrics;
@@ -2264,7 +2283,7 @@ ${trCells.join("\n")}
 
     return `<hp:tbl id="${p.id}" instid="${p.id}" zOrder="${p.zOrder}" numberingType="NONE" textWrap="IN_FRONT_OF_TEXT" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="${td.headerRowCount === 0 ? "0" : "1"}" rowCnt="${rowCount}" colCnt="${colCount}" cellSpacing="0" borderFillIDRef="${tableBorderFillId}">
   <hp:sz width="${p.w}" height="${p.h}" widthRelTo="ABSOLUTE" heightRelTo="ABSOLUTE" protect="0"/>
-  <hp:pos treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER" vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
+  <hp:pos ${p.nested ? 'treatAsChar="1" affectLSpacing="1" flowWithText="1" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA"' : 'treatAsChar="0" affectLSpacing="0" flowWithText="0" allowOverlap="1" holdAnchorAndSO="1" vertRelTo="PAPER" horzRelTo="PAPER"'} vertAlign="TOP" horzAlign="LEFT" vertOffset="${p.y}" horzOffset="${p.x}"/>
   <hp:outMargin left="0" right="0" top="0" bottom="0"/>
   <hp:inMargin left="0" right="0" top="0" bottom="0"/>
 ${rowsXml.join("\n")}

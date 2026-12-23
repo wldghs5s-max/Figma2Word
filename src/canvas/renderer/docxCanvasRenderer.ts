@@ -1,6 +1,7 @@
 import { resolveEastAsiaFont, wordLayoutProjection } from "../utils/scriptFonts.js";
 import JSZip from "jszip";
 import { writeXmlPart } from "./xmlPart.js";
+import { wordNestedTable } from "./wordNestedTable.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { tableCaptionSuffix, tableGridSuffix, wordTableId } from "../geometry/vmlTableGrid.js";
@@ -221,6 +222,31 @@ function wordRunXml(
 /** Let Word move following paragraphs on edit. Fall back as a unit if
  * the canvas no longer matches the measured body (e.g. an added shape). */
 function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
+  const standalone = page.wordTableBody;
+  if (standalone && !page.backgroundColor && page.elements.length === 1) {
+    const e = page.elements[0];
+    const m = standalone.marginsPt;
+    if (e.id === standalone.id && e.tableData && !e.rotation && !e.wordStory &&
+        Math.abs(e.bounds.x - m.left) < 0.01 && Math.abs(e.bounds.y - standalone.bounds.y) < 0.01 &&
+        Math.abs(e.bounds.height - standalone.bounds.height) < 0.01 && Object.values(m).every(v => v >= 0) &&
+        Math.abs(e.tableData.colWidthsPt.reduce((a, b) => a + b, 0) - e.bounds.width) < 0.01 &&
+        e.bounds.y + e.bounds.height <= page.bounds.height - m.bottom + 0.01) {
+      let drawingId = 0;
+      const paragraph = (runs: CanvasTextRun[], layout?: CanvasCellParagraph): string => {
+        if (layout?.nestedTable) return wordNestedTable(layout.nestedTable, paragraph);
+        const align = layout?.align === "justify" ? "both" : layout?.align ?? "left";
+        return "<w:p><w:pPr>" + (layout?.breakHangulWords ? '<w:wordWrap w:val="0"/>' : "") +
+          (layout ? cellSpacingXml(layout) : "") + paragraphIndentXml(layout?.paragraphIndent, runs) +
+          '<w:jc w:val="' + align + '"/>' + paragraphMarkXml(runs, layout) + "</w:pPr>" +
+          runs.map(run => wordRunXml(run, images, () => ++drawingId, true)).join("") + "</w:p>";
+      };
+      return {
+        content: wordNestedTable(e.tableData, paragraph),
+        compatibilityMode: standalone.compatibilityMode,
+        margins: `w:top="${ptToTwip(m.top)}" w:right="${ptToTwip(m.right)}" w:bottom="${ptToTwip(m.bottom)}" w:left="${ptToTwip(m.left)}"`,
+      };
+    }
+  }
   const body = page.wordBody;
   if (!body || page.backgroundColor) return;
   // A failed attempt must not consume ids from the absolute-positioned export.
@@ -1715,7 +1741,8 @@ export class DocxCanvasRenderer {
       // In OpenXML ECMA-376 Part 1 §17.3.1.44, disabling word wrap in paragraph properties is <w:wordWrap w:val="0"/>
       // (Note: <w:noWrap/> is only valid in table cell properties w:tcPr per §17.4.38 and causes Word corruption dialogs)
       const shape = !isTableCell && wordShapeParagraphs(elem.textRuns, elem.paragraphAlign);
-      const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph, shapeWrap?: boolean) => {
+      const paragraphXml = (runs: CanvasTextRun[], layout?: CanvasCellParagraph, shapeWrap?: boolean): string => {
+        if (layout?.nestedTable) return wordNestedTable(layout.nestedTable, paragraphXml);
         const disableWrap = isSingleLine || elem.unfittedWordWrap === false || layout?.breakHangulWords || elem.breakHangulWords;
         const wordWrap = shape ? shapeWrap : elem.vmlTextBox ? elem.vmlTextBox.wordWrap : disableWrap ? false : undefined;
         const wordWrapXml = wordWrap === undefined ? "" : `<w:wordWrap w:val="${wordWrap ? 1 : 0}"/>\n              `;

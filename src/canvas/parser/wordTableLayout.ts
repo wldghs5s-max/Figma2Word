@@ -81,6 +81,7 @@ export function wordCellContent(parts: MeasuredCellParagraph[]) {
 type RepeatedHeader = { cells: CanvasTableCell[][]; rowHeightsPt: number[] };
 
 export interface WordTableSource {
+  wordAutoWidth?: boolean;
   repeatHeader?: (count: number, offset: number) => RepeatedHeader;
   x: number;
   width: number;
@@ -493,6 +494,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     cell.heightPt = Math.round(total * 100) / 100;
   }
   const data = {
+    ...(table.wordAutoWidth ? { wordAutoWidth: true } : {}),
     rowCount: cells.length,
     headerRowCount: repeat || Math.max(0, Math.min(end, table.headerRowCount) - start),
     colCount: table.colWidthsPt.length,

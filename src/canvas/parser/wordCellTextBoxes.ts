@@ -74,7 +74,8 @@ export class WordCellTextBoxes {
     let rowTop = origin.y;
     for (const [i, row] of cells.entries()) {
       for (const cell of row) {
-        const parts = (cell.paragraphLayouts ?? []).map(p => this.paragraphs.get(p)!);
+        const parts = (cell.paragraphLayouts ?? []).map(p => p.nestedTable
+          ? { height: p.lineHeightPt ?? 0, items: [] } : this.paragraphs.get(p)!);
         if (!parts.some(p => p.items.length)) continue;
         const padding = cell.innerPaddingPt;
         const x = left[cell.col] + (padding?.left ?? 0);

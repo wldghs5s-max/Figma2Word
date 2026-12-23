@@ -298,6 +298,9 @@ export interface CaptionContinuation {
 }
 
 export interface CanvasCellParagraph {
+  /** A child grid occupies this position in the cell's ordered story.
+   * Its flat runs are a text projection only, not an additional paragraph. */
+  nestedTable?: CanvasTableData;
   /** A picture-only Word paragraph takes its font from the paragraph mark. */
   pictureFonts?: Pick<CanvasTextRun, "fontFamily" | "eastAsiaFontFamily" | "highAnsiFontFamily">;
   paragraphIndent?: CanvasParagraphIndent;
@@ -363,6 +366,8 @@ export interface CanvasTableCell {
 }
 
 export interface CanvasTableData {
+  /** Only the source grid hinted at widths. Let Word fit the text on export. */
+  wordAutoWidth?: boolean;
   rowCount: number;
   /** Consecutive leading rows marked to repeat by the source document. */
   headerRowCount?: number;
@@ -526,6 +531,8 @@ export interface CanvasWordParagraph {
 }
 
 export interface CanvasPage {
+  /** A stand-alone Word table containing child grids can remain a native body. */
+  wordTableBody?: { id: string; bounds: CanvasBounds; marginsPt: CanvasDocument["marginsPt"]; compatibilityMode?: number };
   /** Native reflow is safe only when these paragraphs account for the whole page. */
   wordBody?: {
     marginsPt: CanvasDocument["marginsPt"];
