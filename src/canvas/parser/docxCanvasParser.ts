@@ -336,13 +336,13 @@ function supportsBodyFlow(
 
 /** Every imported fragment must belong to the same editable paragraph. */
 function bodyParagraph(
-  xml: string, parts: CanvasElement[], style: PartialParagraphStyle, width: number, withTable = false
+  xml: string, parts: CanvasElement[], style: PartialParagraphStyle, width: number, allowAuto = false
 ): CanvasWordParagraph | undefined {
   const first = parts[0];
   const text = parts.find(e => e.type === "text");
   const { lineHeightRule, spaceBeforePt = 0, spaceAfterPt = 0, keepNext, keepLines, widowControl, wordWrap } = style;
   if (!text || style.contextualSpacing || style.pageBreakBefore || spaceBeforePt < 0 || spaceAfterPt < 0 ||
-      (lineHeightRule !== "exact" && !text.autoLineSpacingPct && !(withTable && lineHeightRule === "auto"))) return;
+      (lineHeightRule !== "exact" && !text.autoLineSpacingPct && !(allowAuto && lineHeightRule === "auto"))) return;
 
   const paragraphId = inlineParagraphId(first);
   if (paragraphId ? parts.some(e => inlineParagraphId(e) !== paragraphId) : parts.length !== 1) return;
@@ -472,7 +472,8 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
   const direct = styleSheet.fonts.read(rXml);
   const eastAsiaFontFamily = direct.eastAsiaFontFamily ?? inherited.eastAsiaFontFamily;
   const highAnsiFontFamily = direct.highAnsiFontFamily ?? inherited.highAnsiFontFamily;
-  const fontFamily = direct.fontFamily ?? inherited.fontFamily ?? highAnsiFontFamily ?? eastAsiaFontFamily ?? "Pretendard";
+  const specifiedFont = direct.fontFamily ?? inherited.fontFamily ?? highAnsiFontFamily ?? eastAsiaFontFamily;
+  const fontFamily = specifiedFont ?? "Pretendard";
 
   const szMatch = rXml.match(/<w:sz\b[\s\S]*?>/) || rXml.match(/<w:szCs\b[\s\S]*?>/);
   let fontSizePt = inherited?.fontSizePt ?? 10;
@@ -501,6 +502,7 @@ function wordRunStyle(rXml: string, paragraphStyle: PartialParagraphStyle, style
 
   return {
     fontFamily,
+    ...(!specifiedFont && { wordImplicitFont: fontFamily }),
     eastAsiaFontFamily,
     highAnsiFontFamily,
     fontSizePt,
@@ -2401,6 +2403,8 @@ export class DocxCanvasParser {
     // for. Positioned and fragmented grids stay on the canvas.
     const mixedTables = bodyBlocks.some(b => b.kind === "tbl") &&
       !/<w:(?:tblpPr|tblInd|bidiVisual|drawing|pict)\b/.test(bodyContent);
+    const textBody = bodyBlocks.every(b => b.kind === "p") &&
+      !/<w:(?:drawing|pict|ptab|br|cr|object)\b/.test(bodyContent);
     const canFlow = !groups.length && sections.length === 1 && columns[0].count === 1 && !runningParts.size && bodyBlocks.length > 1 &&
       bodyBlocks.every(b => b.kind === "p" || (mixedTables && b.kind === "tbl")) &&
       supportsBodyFlow(bodyContent, finalProperties, sections[0].size, sections[0].margin, bodyImages);
@@ -2906,7 +2910,7 @@ export class DocxCanvasParser {
 
       if (canFlow && !pages.length && bodyFlow.length + bodyTables.length === bIdx && pSegments.length === 1 && !listLabel) {
         const width = section.size.width - section.margin.left - section.margin.right;
-        const paragraph = bodyParagraph(rawParagraph, currentElements.slice(start), paragraphStyle, width, mixedTables);
+        const paragraph = bodyParagraph(rawParagraph, currentElements.slice(start), paragraphStyle, width, mixedTables || textBody);
         if (paragraph) bodyFlow.push(paragraph);
       }
 
@@ -2993,10 +2997,10 @@ export class DocxCanvasParser {
       firstPage.wordTableBody = { id: only.id, bounds: { ...only.bounds }, marginsPt: section.margin,
         compatibilityMode: wordCompatibilityMode(settings) };
     }
-    // Reflow a measured, variable-height story with following body text.
-    // Standalone labels and pages made solely of picture rows keep their positions.
+    // Preserve plain text stories too. A default or exact line height
+    // does not by itself require absolute placement.
     if (canFlow && pages.length === 1 && bodyFlow.length && bodyFlow.length + bodyTables.length === bodyBlocks.length &&
-        (bodyTables.length ? firstPage.elements.length === bodyBlocks.length :
+        (bodyTables.length || textBody ? firstPage.elements.length === bodyBlocks.length :
           firstPage.elements.some(e => e.autoLineSpacingPct) &&
           firstPage.elements.some(e => !e.inlineRow && e.id !== bodyFlow[0].id))) {
       firstPage.wordBody = {

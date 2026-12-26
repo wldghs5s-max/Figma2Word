@@ -22,7 +22,17 @@ it("retains a physical measure for right and centered Word text even when only a
   const source = await new JSZip().file("word/document.xml", "<w:document><w:body>" + body +
     '<w:sectPr><w:pgSz w:w="10000" w:h="15000"/><w:pgMar w:left="1000" w:right="1000"/></w:sectPr></w:body></w:document>')
     .generateAsync({ type: "nodebuffer" });
-  const first = await renderer.renderToBuffer((await pipeline.convertDocxToHwpx(source)).canvasDocument);
+  const { canvasDocument } = await pipeline.convertDocxToHwpx(source);
+  const native = await renderer.renderToBuffer(canvasDocument);
+  expect(await readBoxes(native)).toHaveLength(0);
+  const reimport = await pipeline.convertDocxToHwpx(native);
+  const rows = reimport.canvasDocument.pages[0].elements;
+  expect(rows.map(e => [e.paragraphAlign, e.bounds.x, e.bounds.width])).toEqual([
+    ["left",50,400],["center",50,400],["right",50,400],
+  ]);
+  // Explicit movement still requires positioned text boxes.
+  rows[0].bounds.y += 2;
+  const first = await renderer.renderToBuffer(reimport.canvasDocument);
   const second = await renderer.renderToBuffer((await pipeline.convertDocxToHwpx(first)).canvasDocument);
   for (const buffer of [first, second]) {
     const [left, center, right] = await readBoxes(buffer);

@@ -232,6 +232,8 @@ export type CanvasMathAtom =
 
 export interface CanvasTextRun {
   text: string;
+  /** Canvas fallback used when Word did not specify any typeface. */
+  wordImplicitFont?: string;
   equation?: CanvasMathAtom[];
   /** Original Word glyph. Reuse only while the editable character is unchanged. */
   wordSymbol?: { font: string; code: string; text: string };

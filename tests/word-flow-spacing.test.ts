@@ -34,6 +34,8 @@ it("applies the font substitution allowance only on the first export of a positi
   const writer = new DocxCanvasRenderer();
   const pipeline = new CanvasPipeline();
   let doc = start.canvasDocument;
+  // Exercise width allowance only when a moved paragraph requires VML.
+  doc.pages[0].elements.at(-1)!.bounds.y += 6;
   for (let i = 0; i < 5; i++) {
     const bytes = await writer.renderToBuffer(doc);
     const result = await pipeline.convertDocxToHwpx(bytes);
@@ -54,6 +56,7 @@ it("limits the first width allowance to available paper without moving the text 
   const writer = new DocxCanvasRenderer();
   const pipeline = new CanvasPipeline();
   let { canvasDocument } = await pipeline.convertDocxToHwpx(await zip.generateAsync({ type: "nodebuffer" }));
+  canvasDocument.pages[0].elements.at(-1)!.bounds.y += 6;
   for (let i = 0; i < 2; i++) {
     const bytes = await writer.renderToBuffer(canvasDocument);
     canvasDocument = (await pipeline.convertDocxToHwpx(bytes)).canvasDocument;

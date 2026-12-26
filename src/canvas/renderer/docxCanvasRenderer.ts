@@ -165,9 +165,14 @@ function paragraphMarkXml(runs: CanvasTextRun[], layout?: CanvasCellParagraph) {
     Math.round((mark.fontSizePt ?? 10) * 2) + '"/></w:rPr>';
 }
 
+function implicitFont(run: CanvasTextRun) {
+  return !!run.wordImplicitFont && run.fontFamily === run.wordImplicitFont &&
+    !run.eastAsiaFontFamily && !run.highAnsiFontFamily;
+}
+
 function wordRunXml(
   run: CanvasTextRun, imageRelMap: Map<string, string>, nextDrawingId: () => number,
-  isTableCell = false, textScalePct = 100, fromFigma = false
+  { isTableCell = false, textScalePct = 100, fromFigma = false, inheritFonts = false } = {}
 ) {
   if (run.paragraphMark) return "";
   if (run.equation && run.text === equationText(run.equation)) return wordEquation(run.equation, escapeXml);
@@ -219,7 +224,7 @@ function wordRunXml(
 
   return `<w:r>
   <w:rPr>
-    ${runFontsXml(run, fromFigma)}
+    ${inheritFonts && implicitFont(run) ? "" : runFontsXml(run, fromFigma)}
     <w:sz w:val="${fontSizeHalfPt}"${run.fontSizePt ? fontSizeHint(run.fontSizePt) : ""}/>
     <w:szCs w:val="${fontSizeHalfPt}"/>
     <w:color w:val="${colorHex}"/>
@@ -253,7 +258,7 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
     return "<w:p><w:pPr>" + (layout?.breakHangulWords ? '<w:wordWrap w:val="0"/>' : "") +
       (layout ? cellSpacingXml(layout) : "") + paragraphIndentXml(layout?.paragraphIndent, runs) +
       '<w:jc w:val="' + align + '"/>' + paragraphMarkXml(runs, layout) + "</w:pPr>" +
-      runs.map(run => wordRunXml(run, images, nextDrawingId, true)).join("") + "</w:p>";
+      runs.map(run => wordRunXml(run, images, nextDrawingId, { isTableCell: true })).join("") + "</w:p>";
   };
   const standalone = page.wordTableBody;
   if (standalone && !page.backgroundColor && page.elements.length === 1) {
@@ -280,6 +285,8 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
       (e.type === "image" && (!e.imageRef || !images.has(e.imageRef))))) return;
   const elements = [...inlineParagraphs(page.elements)];
   const tables = body.tables ?? [];
+  const inheritFonts = !tables.length && elements.every(e => e.type === "text" && !e.inlineRow &&
+    !e.textRuns?.some(r => r.inlinePicture)) && elements.some(e => e.textRuns?.some(implicitFont));
   if (elements.length !== body.paragraphs.length + tables.length) return;
   const m = body.marginsPt;
   const width = page.bounds.width - m.left - m.right;
@@ -325,11 +332,12 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
       ${toggle("wordWrap", p.wordWrap)}<w:autoSpaceDE w:val="0"/><w:autoSpaceDN w:val="0"/>
       <w:spacing w:before="${ptToTwip(p.spaceBeforePt)}" w:after="${ptToTwip(p.spaceAfterPt)}" w:line="${line}" w:lineRule="${rule}"/>
       ${paragraphIndentXml(p.indent, runs)}<w:jc w:val="${align === "justify" ? "both" : align}"/>
-    ${paragraphMarkXml(runs)}</w:pPr>${runs.map(r => wordRunXml(r, images, nextDrawingId)).join("")}</w:p>`);
+    ${paragraphMarkXml(runs)}</w:pPr>${runs.map(r => wordRunXml(r, images, nextDrawingId, { inheritFonts })).join("")}</w:p>`);
   }
   if (y > page.bounds.height - m.bottom + 0.01) return;
   return {
     content: content.join("\n"),
+    inheritFonts,
     compatibilityMode: body.compatibilityMode,
     margins: `w:top="${ptToTwip(m.top)}" w:right="${ptToTwip(m.right)}" w:bottom="${ptToTwip(m.bottom)}" w:left="${ptToTwip(m.left)}"`,
   };
@@ -690,10 +698,7 @@ export class DocxCanvasRenderer {
     writeXmlPart(zip, "docProps/core.xml", this.buildCorePropsXml(doc));
     writeXmlPart(zip, "docProps/app.xml", this.buildAppPropsXml(doc));
 
-    // 4. word/styles.xml
-    writeXmlPart(zip, "word/styles.xml", this.buildStylesXml(doc.defaultLanguages));
-
-    // 5. word/media/
+    // 4. word/media/
     const imageRelMap = new Map<string, string>(); // resourceId -> rId
     let rIdCounter = 2; // rId1 is styles.xml
 
@@ -703,11 +708,12 @@ export class DocxCanvasRenderer {
       zip.file(`word/media/${resId}`, res.data);
     }
 
-    // 6. word/_rels/document.xml.rels
+    // 5. word/_rels/document.xml.rels
     writeXmlPart(zip, "word/_rels/document.xml.rels", this.buildDocumentRelsXml(imageRelMap));
 
-    // 7. Settings must describe the chosen layout, including after a fallback.
+    // 6. Styles and settings must describe the chosen layout, including after a fallback.
     const body = doc.pages.length === 1 ? wordBodyXml(doc.pages[0], imageRelMap) : undefined;
+    writeXmlPart(zip, "word/styles.xml", this.buildStylesXml(doc.defaultLanguages, body?.inheritFonts));
     writeXmlPart(zip, "word/settings.xml", this.buildSettingsXml(body?.compatibilityMode, doc.wordDefaultTabPt, doc.wordDecimalSymbol));
     writeXmlPart(zip, "word/document.xml", this.buildDocumentXml(doc, imageRelMap, body));
 
@@ -794,7 +800,7 @@ export class DocxCanvasRenderer {
 </Properties>`.trim();
   }
 
-  private buildStylesXml(languages: CanvasDocument["defaultLanguages"] = { latin: "ko-KR" }): string {
+  private buildStylesXml(languages: CanvasDocument["defaultLanguages"] = { latin: "ko-KR" }, inheritFonts = false): string {
     // A Word document with no Latin default must not inherit the Figma export
     // default here. Word would substitute the East Asian face in mixed textboxes.
     const latin = languages.latin ? ` w:val="${escapeXml(languages.latin)}"` : "";
@@ -805,7 +811,7 @@ export class DocxCanvasRenderer {
   <w:docDefaults>
     <w:rPrDefault>
       <w:rPr>
-        <w:rFonts w:ascii="Inter" w:hAnsi="Inter" w:eastAsia="맑은 고딕" w:cs="Inter"/>
+        ${inheritFonts ? "" : '<w:rFonts w:ascii="Inter" w:hAnsi="Inter" w:eastAsia="맑은 고딕" w:cs="Inter"/>'}
         <w:sz w:val="${defaultHalfPoints}"/>
         <w:szCs w:val="${defaultHalfPoints}"/>
         <w:lang${latin} w:eastAsia="${eastAsia}" w:bidi="${bidi}"/>
@@ -1753,7 +1759,7 @@ export class DocxCanvasRenderer {
         : 100;
 
       const renderRun = (run: CanvasTextRun) =>
-        wordRunXml(run, imageRelMap, nextDrawingId, isTableCell, textScalePct, !!elem.sourceNodeType);
+        wordRunXml(run, imageRelMap, nextDrawingId, { isTableCell, textScalePct, fromFigma: !!elem.sourceNodeType });
 
       // Auto-fit height for pure text elements (or elements with auto-resize), fixed height for cards/buttons
       // For vertically centered elements (v-text-anchor:middle), keep fixed height so Word anchors to middle
