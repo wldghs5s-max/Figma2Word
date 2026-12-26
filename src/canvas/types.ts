@@ -386,6 +386,8 @@ export interface CanvasTableCell {
 export interface CanvasTableData {
   /** Only the source grid hinted at widths. Let Word fit the text on export. */
   wordAutoWidth?: boolean;
+  /** Original hints, separate from the editable column tracks. */
+  wordAutoGridPt?: number[];
   /** A complete Word grid can reuse the authored rules while the measured
    * heights are unchanged. Canvas heights also include margins and borders. */
   wordRowRules?: {

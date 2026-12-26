@@ -495,7 +495,7 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
     cell.heightPt = Math.round(total * 100) / 100;
   }
   const data = {
-    ...(table.wordAutoWidth ? { wordAutoWidth: true } : {}),
+    ...(table.wordAutoWidth ? { wordAutoWidth: true, wordAutoGridPt: [...table.colWidthsPt] } : {}),
     ...(table.rowRules && !start && end === table.cells.length && !slice && !repeat && !continued && {
       wordRowRules: table.rowRules.map((rule, i) => ({ ...rule, measuredPt: rowHeightsPt[i] })),
     }),

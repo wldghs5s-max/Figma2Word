@@ -1,6 +1,6 @@
 import JSZip from "jszip";
 import { writeXmlPart } from "./xmlPart.js";
-import { nestedAutoWidths } from "./wordAutoGrid.js";
+import { wordAutoWidths } from "./wordAutoGrid.js";
 import { lineEndpoints } from "../geometry/lineGeometry.js";
 import { strokePathBounds } from "../geometry/strokePathBounds.js";
 import { imageDimensions, imageFormat } from "../utils/imageMetadata.js";
@@ -1149,6 +1149,15 @@ ${paraPrEntries}
       }
 
       // 2. Render all elements
+      const bodyTables = new Set<CanvasTableData>();
+      for (const block of page.wordBody?.tables ?? []) {
+        const e = page.elements[block.index];
+        if (e?.id === block.id && e.tableData && !e.rotation &&
+            e.bounds.x === block.bounds.x && e.bounds.y === block.bounds.y &&
+            e.bounds.width === block.bounds.width && e.bounds.height === block.bounds.height) {
+          bodyTables.add(e.tableData);
+        }
+      }
       const elements = renderPageRuns(page.elements, elem => {
         const rendered = this.renderElement(
           nextId,
@@ -1158,7 +1167,8 @@ ${paraPrEntries}
           elem.sourceNodeId ? figmaCharacters : characters,
           getParaPrId,
           getBorderFillId,
-          doc.resources
+          doc.resources,
+          !!elem.tableData && bodyTables.has(elem.tableData)
         );
         return rendered.map(shape => `<hp:run>${shape}</hp:run>`);
       });
@@ -1228,7 +1238,8 @@ ${paraPrEntries}
     characters: CharacterStyles,
     getParaPrId: ParagraphId,
     getBorderFillId: (params: BorderFillParams) => number,
-    resources?: Record<string, CanvasResource>
+    resources?: Record<string, CanvasResource>,
+    bodyTable = false
   ): string[] {
     const pathBounds = strokePathBounds(elem);
     const xHwpu = ptToHwpu(pathBounds.x);
@@ -1265,7 +1276,7 @@ ${paraPrEntries}
           w: wHwpu,
           h: hHwpu,
           tableData: elem.tableData,
-          autoWidths: nestedAutoWidths(elem.tableData, wHwpu),
+          autoWidths: wordAutoWidths(elem.tableData, wHwpu, bodyTable),
           renderPicture,
           nextId,
           characters,

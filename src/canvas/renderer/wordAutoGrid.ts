@@ -1,6 +1,32 @@
 import { ptToHwpu, type CanvasTableData, type CanvasTextRun } from "../types.js";
 import { wordTextWidth } from "../parser/wordTextLayout.js";
 
+// Upper envelope of the measured ASCII glyph advances in Hancom's
+// Hamchorom Batang and Dotum, regular and bold (U+0020..U+007E, 1/1000 em).
+// These are fallback estimates, independent of the fonts on the converter host.
+const hancomAscii = [
+  300, 333, 339, 686, 626, 853, 761, 320, 320, 320, 550, 550, 320, 550, 320, 550,
+  550, 550, 550, 550, 550, 550, 550, 550, 550, 550, 320, 320, 600, 550, 600, 570,
+  865, 706, 664, 685, 719, 627, 617, 683, 734, 317, 515, 664, 605, 839, 734, 732,
+  660, 705, 683, 627, 664, 731, 706, 910, 705, 705, 626, 338, 550, 329, 562, 550,
+  373, 569, 597, 552, 597, 567, 356, 563, 635, 287, 288, 582, 287, 919, 635, 588,
+  597, 597, 478, 513, 356, 635, 563, 760, 542, 543, 486, 372, 342, 372, 550,
+];
+
+function viewerWidth(run: CanvasTextRun) {
+  const size = run.fontSizePt || 10;
+  const spacing = Math.max(0, run.letterSpacingPt ?? 0);
+  let twips = 0;
+  for (const ch of run.text) {
+    if (/\p{M}/u.test(ch)) continue;
+    const advance = hancomAscii[ch.codePointAt(0)! - 32] ?? 1000;
+    // Round outwards at the source grid precision. A rounded-down fraction
+    // at the end of a line can push its final glyph to the next line.
+    twips += Math.ceil(size * advance / 50 + spacing * 20);
+  }
+  return twips / 20;
+}
+
 function contentWidth(runs: CanvasTextRun[]) {
   // Averaged advances cannot bound wide glyphs (e.g. W or M) when
   // a face is substituted. Check the Latin and Korean fallback metrics
@@ -9,21 +35,28 @@ function contentWidth(runs: CanvasTextRun[]) {
   for (const run of runs) {
     const withFace = (fontFamily: string) => wordTextWidth([{ ...run, fontFamily,
       highAnsiFontFamily: fontFamily, eastAsiaFontFamily: "맑은 고딕" }]);
-    width += Math.max(wordTextWidth([run]), withFace("Arial"), withFace("맑은 고딕"));
+    width += Math.max(wordTextWidth([run]), withFace("Arial"), withFace("맑은 고딕"), viewerWidth(run));
   }
   return Math.ceil(width * 100 - 1e-6);
+}
+
+export function usesWordAutoWidth(table: CanvasTableData) {
+  const hints = table.wordAutoGridPt;
+  return table.wordAutoWidth && table.colWidthsPt.length === table.colCount &&
+    (!hints || (hints.length === table.colCount && hints.every((w,i) => w === table.colWidthsPt[i])));
 }
 
 /** Word can disregard tblGrid when no preferred widths are specified.
  * Hancom needs absolute tracks. Measure the complete tree bottom-up, using
  * integer HWP units. Abandon the trial if any track would need to grow.
  * Keep the source IR intact for edits and subsequent Word exports. */
-export function nestedAutoWidths(table: CanvasTableData, width: number) {
-  if (!table.wordAutoWidth || !table.cells.some(row => row.some(cell =>
+export function wordAutoWidths(table: CanvasTableData, width: number, bodyTable: boolean) {
+  if (!table.wordAutoWidth) return;
+  if (!bodyTable && !table.cells.some(row => row.some(cell =>
     cell.paragraphLayouts?.some(layout => layout.nestedTable)))) return;
   const widths = new Map<CanvasTableData, number[]>();
   function fit(grid: CanvasTableData): number | undefined {
-    if (!grid.wordAutoWidth || grid.colWidthsPt.length !== grid.colCount) return;
+    if (!usesWordAutoWidth(grid)) return;
     const original = grid.colWidthsPt.map(ptToHwpu);
     const tracks = new Array<number>(grid.colCount).fill(0);
     const spans: { col: number; count: number; needed: number }[] = [];

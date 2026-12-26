@@ -1,4 +1,5 @@
 import { ptToTwip, type CanvasCellParagraph, type CanvasTableCell, type CanvasTableData, type CanvasTextRun } from "../types.js";
+import { usesWordAutoWidth } from "./wordAutoGrid.js";
 
 const sides = ["top", "left", "bottom", "right"] as const;
 const styles = { SOLID: "single", DOT: "dotted", DASH: "dashed", DOUBLE_SLIM: "double", NONE: "nil" };
@@ -34,6 +35,7 @@ export function wordNestedTable(
   paragraph: (runs: CanvasTextRun[], layout?: CanvasCellParagraph) => string
 ): string {
   let width = 0;
+  const autoWidth = usesWordAutoWidth(data);
   const edges = [0];
   const grid = data.colWidthsPt.map(w => {
     width += w;
@@ -58,7 +60,7 @@ export function wordNestedTable(
       else active.delete(col);
       const content = carried ? "<w:p/>" : (cell.paragraphs ?? [cell.textRuns])
         .map((runs, i) => paragraph(runs, cell.paragraphLayouts?.[i])).join("");
-      parts.push("<w:tc>" + properties(cell, !!carried, data.wordAutoWidth ? undefined : edges[end] - edges[col]) +
+      parts.push("<w:tc>" + properties(cell, !!carried, autoWidth ? undefined : edges[end] - edges[col]) +
         (content || "<w:p/>") + (content.endsWith("</w:tbl>") ? "<w:p/>" : "") + "</w:tc>");
       col = end;
     }
@@ -74,7 +76,7 @@ export function wordNestedTable(
     const header = r < (data.headerRowCount ?? 0) ? "<w:tblHeader/>" : "";
     return "<w:tr><w:trPr>" + before + after + keep + size + header + "</w:trPr>" + parts.join("") + "</w:tr>";
   });
-  const sizing = data.wordAutoWidth ? "" : '<w:tblW w:w="' + edges.at(-1) + '" w:type="dxa"/><w:tblLayout w:type="fixed"/>';
+  const sizing = autoWidth ? "" : '<w:tblW w:w="' + edges.at(-1) + '" w:type="dxa"/><w:tblLayout w:type="fixed"/>';
   return '<w:tbl><w:tblPr>' + sizing +
     '</w:tblPr><w:tblGrid>' + grid.join("") + '</w:tblGrid>' + rows.join("") + '</w:tbl>';
 }

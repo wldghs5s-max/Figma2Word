@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import JSZip from "jszip";
 import { CanvasPipeline } from "../src/canvas/pipeline/canvasPipeline.js";
 import { DocxCanvasRenderer } from "../src/canvas/renderer/docxCanvasRenderer.js";
+import { HwpxCanvasRenderer } from "../src/canvas/renderer/hwpxCanvasRenderer.js";
 
 const p = (t: string) => "<w:p><w:r><w:t>" + t + "</w:t></w:r></w:p>";
 const cell = (body: string, pr = "") => "<w:tc><w:tcPr>" + pr + "</w:tcPr>" + body + "</w:tc>";
@@ -235,4 +236,49 @@ it.each([2, 63, 102, 205])("prevents automatic expansion beyond the page when co
   const via = await render(docx);
   expect(via.outer.cells[0]).toHaveLength(n);
   expect(via.texts).toEqual(a.texts);
+});
+
+
+it("fits only unpositioned automatic body grids in HWPX and keeps column boundaries after reimport", async () => {
+  const source = inner + p("Summary");
+  const direct = await render(source);
+  const via = await render(await new DocxCanvasRenderer().renderToBuffer(direct.doc));
+  const cells = (xml: string) => [...xml.matchAll(/<hp:cellSz width="(\d+)"/g)].map(m => +m[1] / 100);
+  for (const r of [direct, via]) {
+    const widths = cells(r.section);
+    expect(widths[0]).toBeLessThan(100);
+    expect(widths[0]).toBeCloseTo(widths[1] + widths[2]);
+    expect(widths[3]).toBe(widths[2]);
+    expect(r.outer.colWidthsPt).toEqual([120,140]);
+  }
+  expect(cells(via.section)).toEqual(cells(direct.section));
+  const fixed = source.replace("<w:tblGrid>", '<w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>');
+  expect(cells((await render(fixed)).section)).toEqual([260,120,140,140]);
+  const preferred = source.replace("<w:tcPr>", '<w:tcPr><w:tcW w:type="dxa" w:w="5200"/>');
+  expect(cells((await render(preferred)).section)).toEqual([260,120,140,140]);
+});
+
+
+it("keeps room for substituted header glyphs and respects manual movement and track edits", async () => {
+  const source = table(row(cell(p("Count")),cell(p("Number")),cell(p("Name"))),[2000,2000,2000]);
+  const a = await render(source + p("Summary"));
+  const cells = (xml: string) => [...xml.matchAll(/<hp:cellSz width="(\d+)"/g)].map(m => +m[1] / 100);
+  const widths = cells(a.section);
+  expect(widths[0]).toBeGreaterThanOrEqual(29 + 10.8);
+  expect(widths[1]).toBeGreaterThanOrEqual(38.87 + 10.8);
+  expect(widths[2]).toBeGreaterThanOrEqual(27.77 + 10.8);
+  expect(Math.max(...widths)).toBeLessThan(60);
+  const edited = async () => {
+    const b = await new HwpxCanvasRenderer().renderToBuffer(a.doc);
+    return cells(await (await JSZip.loadAsync(b)).file("Contents/section0.xml")!.async("string"));
+  };
+  const tableBox = a.doc.pages[0].elements[0].bounds;
+  tableBox.x += 10;
+  expect(await edited()).toEqual([100,100,100]);
+  tableBox.x -= 10;
+  a.outer.colWidthsPt = [80,120,100];
+  expect(await edited()).toEqual([80,120,100]);
+  const reopened = await render(await new DocxCanvasRenderer().renderToBuffer(a.doc));
+  expect(reopened.outer.colWidthsPt).toEqual([80,120,100]);
+  expect(cells(reopened.section)).toEqual([80,120,100]);
 });
