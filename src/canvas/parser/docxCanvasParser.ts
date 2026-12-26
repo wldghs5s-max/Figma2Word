@@ -2396,10 +2396,10 @@ export class DocxCanvasParser {
     });
     const bodyFlow: CanvasWordParagraph[] = [];
     const bodyTables: CanvasWordTableBlock[] = [];
-    // Word auto-sized parent grids are resolved against their children.
-    // Preserve that behavior with surrounding paragraphs when every block
-    // can be accounted for. Positioned and fragmented grids stay on canvas.
-    const mixedTables = bodyBlocks.some(b => b.kind === "tbl" && /<w:tbl\b/.test(b.xml.slice(1))) &&
+    // Word resolves automatic widths against both text and nested grids.
+    // Keep each complete table in the body when all blocks are accounted
+    // for. Positioned and fragmented grids stay on the canvas.
+    const mixedTables = bodyBlocks.some(b => b.kind === "tbl") &&
       !/<w:(?:tblpPr|tblInd|bidiVisual|drawing|pict)\b/.test(bodyContent);
     const canFlow = !groups.length && sections.length === 1 && columns[0].count === 1 && !runningParts.size && bodyBlocks.length > 1 &&
       bodyBlocks.every(b => b.kind === "p" || (mixedTables && b.kind === "tbl")) &&
@@ -4373,6 +4373,7 @@ export class DocxCanvasParser {
     const headerMinima: number[] = [];
     const dynamicCells = new Map<CanvasTableCell, MeasuredCellParagraph[]>();
     const rowMarginsPt: WordTableSource["rowMarginsPt"] = [];
+    const rowRules: NonNullable<WordTableSource["rowRules"]> = [];
     const fixedRows = new Set<number>();
     const splittableRows = new Set<number>();
 
@@ -4385,7 +4386,9 @@ export class DocxCanvasParser {
         ? requested : 0;
       if (r < headerRowCount) headerMinima.push(explicitRowHPt);
       if (explicitRowHPt && trHeight["w:hRule"] === "exact") fixedRows.add(r);
-      if (!fixedRows.has(r) && !isWordToggleEnabled(trPrXml, "w:cantSplit")) splittableRows.add(r);
+      const cantSplit = isWordToggleEnabled(trPrXml, "w:cantSplit");
+      if (!fixedRows.has(r) && !cantSplit) splittableRows.add(r);
+      rowRules.push({ heightPt: explicitRowHPt || undefined, exact: fixedRows.has(r), cantSplit });
 
       const rowCells: CanvasTableCell[] = [];
       let colCursor = row.before;
@@ -4502,7 +4505,7 @@ export class DocxCanvasParser {
     }
 
     return {
-      x: tableX, width: tableTotalW, boxes, inline, wordAutoWidth,
+      x: tableX, width: tableTotalW, boxes, inline, wordAutoWidth, rowRules,
       headerRowCount,
       repeatHeader: !dynamicCells.size ? undefined : (count, offset) => {
         const heights = rowHeightsPt.slice(0, count);

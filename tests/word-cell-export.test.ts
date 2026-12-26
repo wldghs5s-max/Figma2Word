@@ -838,6 +838,10 @@ it.each([2, 102, 205])("keeps VML shape ids distinct across a %i-cell table, its
   const pkg = new JSZip().file("word/document.xml", "<w:document><w:body>" + body + "</w:body></w:document>");
   const pipe = new CanvasPipeline();
   const { canvasDocument } = await pipe.convertDocxToHwpx(await pkg.generateAsync({ type: "nodebuffer" }));
+  // Moving the summary makes this a positioned document even for a small
+  // table that now normally exports as native Word rows.
+  const summary = canvasDocument.pages[0].elements.at(-1)!;
+  summary.bounds.y += 12;
   const render = () => new DocxCanvasRenderer().renderToBuffer(canvasDocument);
   const read = async (buffer: Buffer) => (await JSZip.loadAsync(buffer)).file("word/document.xml")!.async("string");
   const docx = await render();
@@ -852,6 +856,7 @@ it.each([2, 102, 205])("keeps VML shape ids distinct across a %i-cell table, its
   const elements = reopened.canvasDocument.pages.flatMap(page => page.elements);
   expect(elements[0].tableData!.cells[0]).toHaveLength(count);
   expect(elements.at(-1)!.textRuns![0].text).toBe("Summary");
+  expect(elements.at(-1)!.bounds.y).toBeCloseTo(summary.bounds.y);
 });
 
 function sparseGrid(rows: string[]) {

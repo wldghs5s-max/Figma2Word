@@ -21,6 +21,7 @@ import {
   CanvasImageCrop,
   CanvasTextRun,
   CanvasTableCell,
+  CanvasTableData,
   CanvasCellParagraph,
   CanvasResource,
   CanvasBounds,
@@ -235,6 +236,13 @@ function wordRunXml(
 
 /** Let Word move following paragraphs on edit. Fall back as a unit if
  * the canvas no longer matches the measured body (e.g. an added shape). */
+// Word can expand tiny grid hints, but a row whose margins alone exceed
+// the printable width can spill cells off the page or generate extra pages.
+function fitsWordMargins(table: CanvasTableData, width: number) {
+  return table.cells.every(row => row.reduce((total, c) => total +
+    (c.innerPaddingPt?.left ?? 0) + (c.innerPaddingPt?.right ?? 0), 0) < width);
+}
+
 function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
   // A failed attempt must not consume ids from the absolute-positioned export.
   let drawingId = 0;
@@ -252,6 +260,7 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
     const e = page.elements[0];
     const m = standalone.marginsPt;
     if (e.id === standalone.id && e.tableData && !e.rotation && !e.wordStory &&
+        fitsWordMargins(e.tableData, page.bounds.width - m.left - m.right) &&
         Math.abs(e.bounds.x - m.left) < 0.01 && Math.abs(e.bounds.y - standalone.bounds.y) < 0.01 &&
         Math.abs(e.bounds.height - standalone.bounds.height) < 0.01 && Object.values(m).every(v => v >= 0) &&
         Math.abs(e.tableData.colWidthsPt.reduce((a, b) => a + b, 0) - e.bounds.width) < 0.01 &&
@@ -283,6 +292,7 @@ function wordBodyXml(page: CanvasPage, images: Map<string, string>) {
     if (table?.index === i) {
       y += after;
       if (e.id !== table.id || e.type !== "table" || !e.tableData || e.wordStory ||
+          !fitsWordMargins(e.tableData, width) ||
           Math.abs(e.bounds.x - m.left) > 0.01 || Math.abs(e.bounds.y - y - table.abovePt) > 0.01 ||
           Math.abs(e.bounds.x - table.bounds.x) > 0.01 || Math.abs(e.bounds.y - table.bounds.y) > 0.01 ||
           Math.abs(e.bounds.height - table.bounds.height) > 0.01 || Math.abs(e.bounds.width - table.bounds.width) > 0.01 ||

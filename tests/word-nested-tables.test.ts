@@ -17,7 +17,7 @@ async function render(source: string | Buffer) {
   const header = await (await JSZip.loadAsync(r.hwpxBuffer!)).file("Contents/header.xml")!.async("string");
   const texts = [...section.matchAll(/<hp:t(?: [^>]*)?>([^<]+)<\/hp:t>/g)].map(m => m[1]);
   const outer = r.canvasDocument.pages[0].elements[0].tableData!;
-  const inner = outer.cells[0][0].paragraphLayouts?.[1].nestedTable;
+  const inner = outer.cells[0][0].paragraphLayouts?.[1]?.nestedTable;
   return { doc: r.canvasDocument, section, header, texts, outer, inner };
 }
 
@@ -175,4 +175,64 @@ it("reserves the wide Latin glyph advances in nested cells even with a substitut
   expect(cells[0]).toBeLessThan(160);
   expect(a.texts).toContain("WWWWWW");
   expect(a.texts).toContain("MMMMM");
+});
+
+it.each(["auto", "fixed", "multiple"])("keeps ordinary %s tables editable with surrounding paragraphs", async mode => {
+  const grid = mode === "auto" ? inner : inner.replace("<w:tblGrid>",
+    '<w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>');
+  const source = p("Title") + grid + (mode === "multiple" ? p("Next") + grid : "") + p("Summary");
+  let bytes = await new JSZip().file("word/document.xml", "<w:document><w:body>" + source +
+    "</w:body></w:document>").generateAsync({type:"nodebuffer"});
+  for (let pass = 0; pass < 2; pass++) {
+    const {canvasDocument, hwpxBuffer} = await pipeline.convertDocxToHwpx(bytes);
+    bytes = await new DocxCanvasRenderer().renderToBuffer(canvasDocument);
+    const xml = await (await JSZip.loadAsync(bytes)).file("word/document.xml")!.async("string");
+    const hw = await (await JSZip.loadAsync(hwpxBuffer!)).file("Contents/section0.xml")!.async("string");
+    const count = mode === "multiple" ? 2 : 1;
+    expect(xml.match(/<w:tbl>/g)).toHaveLength(count);
+    expect(xml).not.toContain("<w:txbxContent>");
+    expect(xml.match(/<w:gridSpan w:val="2"/g)).toHaveLength(count);
+    expect(xml.match(/<w:vMerge w:val="restart"/g)).toHaveLength(count);
+    expect(xml.match(/<w:vMerge\/>/g)).toHaveLength(count);
+    expect(xml.includes('<w:tblLayout w:type="fixed"')).toBe(mode !== "auto");
+    expect(hw.match(/<hp:tbl\b/g)).toHaveLength(count);
+    const texts = (s: string) => [...s.matchAll(/<(?:w|hp):t\b[^>]*>([^<]+)</g)].map(m => m[1]);
+    expect(texts(xml)).toEqual(texts(source));
+    expect(texts(hw)).toEqual(texts(source));
+  }
+});
+
+
+it("preserves authored height rules, cell padding and unsplittable rows across repeated imports", async () => {
+  const withRule = (rule: string, title: string) => '<w:tr><w:trPr>' + rule +
+    '</w:trPr>' + cell(p(title), '<w:tcMar><w:top w:type="dxa" w:w="40"/><w:bottom w:type="dxa" w:w="60"/></w:tcMar>') + '</w:tr>';
+  const grid = table(withRule('<w:cantSplit/><w:trHeight w:val="600" w:hRule="exact"/>', "Exact") +
+    withRule('<w:trHeight w:val="460" w:hRule="atLeast"/>', "Minimum") + withRule("", "Auto"), [2400]);
+  let a = await render(grid + p("Summary"));
+  const heights = a.outer.rowHeightsPt;
+  for (let pass = 0; pass < 3; pass++) {
+    const b = await new DocxCanvasRenderer().renderToBuffer(a.doc);
+    const xml = await (await JSZip.loadAsync(b)).file("word/document.xml")!.async("string");
+    expect(xml.match(/<w:trHeight[^>]+>/g)).toEqual([
+      '<w:trHeight w:val="600" w:hRule="exact"/>',
+      '<w:trHeight w:val="460" w:hRule="atLeast"/>',
+    ]);
+    expect(xml.match(/<w:cantSplit\/>/g)).toHaveLength(1);
+    a = await render(b);
+    expect(a.outer.rowHeightsPt).toEqual(heights);
+    expect(a.texts).toEqual(["Exact", "Minimum", "Auto", "Summary"]);
+  }
+});
+
+
+it.each([2, 63, 102, 205])("prevents automatic expansion beyond the page when column padding alone cannot fit (%i)", async n => {
+  const grid = table(row(...Array.from({ length: n }, (_, i) => cell(p("A" + i)))), Array(n).fill(50));
+  const a = await render(grid + p("Summary"));
+  const docx = await new DocxCanvasRenderer().renderToBuffer(a.doc);
+  const xml = await (await JSZip.loadAsync(docx)).file("word/document.xml")!.async("string");
+  if (n === 2) expect(xml).toContain("<w:tbl>");
+  else expect(xml.match(/<v:rect\b/g)).toHaveLength(n + 1);
+  const via = await render(docx);
+  expect(via.outer.cells[0]).toHaveLength(n);
+  expect(via.texts).toEqual(a.texts);
 });

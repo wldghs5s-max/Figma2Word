@@ -82,6 +82,7 @@ type RepeatedHeader = { cells: CanvasTableCell[][]; rowHeightsPt: number[] };
 
 export interface WordTableSource {
   wordAutoWidth?: boolean;
+  rowRules?: Omit<NonNullable<CanvasTableData["wordRowRules"]>[number], "measuredPt">[];
   repeatHeader?: (count: number, offset: number) => RepeatedHeader;
   x: number;
   width: number;
@@ -495,6 +496,9 @@ function measure(table: WordTableSource, start: number, end: number, repeat: num
   }
   const data = {
     ...(table.wordAutoWidth ? { wordAutoWidth: true } : {}),
+    ...(table.rowRules && !start && end === table.cells.length && !slice && !repeat && !continued && {
+      wordRowRules: table.rowRules.map((rule, i) => ({ ...rule, measuredPt: rowHeightsPt[i] })),
+    }),
     rowCount: cells.length,
     headerRowCount: repeat || Math.max(0, Math.min(end, table.headerRowCount) - start),
     colCount: table.colWidthsPt.length,

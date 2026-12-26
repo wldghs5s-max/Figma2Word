@@ -64,10 +64,15 @@ export function wordNestedTable(
     }
     const before = first > 0 ? '<w:gridBefore w:val="' + first + '"/>' : "";
     const after = end < data.colCount ? '<w:gridAfter w:val="' + (data.colCount - end) + '"/>' : "";
-    const height = data.rowHeightsPt?.[r];
-    const size = height ? '<w:trHeight w:val="' + ptToTwip(height) + '" w:hRule="atLeast"/>' : "";
+    const measured = data.rowHeightsPt?.[r];
+    const source = data.wordRowRules?.[r];
+    const rule = source && source.measuredPt === measured ? source : undefined;
+    const height = rule ? rule.heightPt : measured;
+    const size = height ? '<w:trHeight w:val="' + ptToTwip(height) +
+      '" w:hRule="' + (rule?.exact ? "exact" : "atLeast") + '"/>' : "";
+    const keep = source?.cantSplit ? "<w:cantSplit/>" : "";
     const header = r < (data.headerRowCount ?? 0) ? "<w:tblHeader/>" : "";
-    return "<w:tr><w:trPr>" + before + after + size + header + "</w:trPr>" + parts.join("") + "</w:tr>";
+    return "<w:tr><w:trPr>" + before + after + keep + size + header + "</w:trPr>" + parts.join("") + "</w:tr>";
   });
   const sizing = data.wordAutoWidth ? "" : '<w:tblW w:w="' + edges.at(-1) + '" w:type="dxa"/><w:tblLayout w:type="fixed"/>';
   return '<w:tbl><w:tblPr>' + sizing +
